@@ -2,16 +2,19 @@
   import SettingsGroup from '@/components/settings/SettingsGroup.svelte'
   import SettingsPage from '@/components/settings/SettingsPage.svelte'
   import { useQueryClient } from '@tanstack/svelte-query'
+  import { searchParams } from 'sv-router'
   import Button from '@/components/ui/Button.svelte'
   import EmptyState from '@/components/ui/EmptyState.svelte'
   import QueryState from '@/components/ui/QueryState.svelte'
   import SkeletonRows from '@/components/ui/SkeletonRows.svelte'
   import { fly } from '@/lib/motion'
   import { navigate, route } from '@/router'
-  import { tabFromPath } from '@/lib/route-tabs'
+  import { isUnder, tabFromPath } from '@/lib/route-tabs'
+  import { useIsAdmin, useSession } from '@/lib/session'
   import { MCP_TABS } from '@/lib/settings-nav'
   import McpAddServerModal from './McpAddServerModal.svelte'
   import McpMarketplaceModal from './McpMarketplaceModal.svelte'
+  import McpRepoModal from './McpRepoModal.svelte'
   import McpServerCard from './McpServerCard.svelte'
   import { isInternalServer, useMcpServers } from './mcp'
 
@@ -40,7 +43,33 @@
 
   const qc = useQueryClient()
   const serversQuery = useMcpServers()
+  const sessionQuery = useSession()
+  const isAdmin = $derived(useIsAdmin(sessionQuery.data))
   let adding = $state<null | 'marketplace' | 'custom'>(null)
+
+  // INSTALL FROM A REPOSITORY IS A LINK: /mcp?install=<repository>&ref=<ref>
+  // opens "Install from a repository" with the repository filled in and read
+  // (McpRepoModal) — so a server can be handed to an admin as one URL. The
+  // dialog is open exactly while `install` is in the URL (UI-CONVENTIONS,
+  // "Deep links"): the button writes the param, closing removes it, and a
+  // read writes back what was read, so the address bar is the share link.
+  // It lives on the external tab, where the installed server will appear; a
+  // link to /mcp is healed there with a REPLACE.
+  const param = (k: string): string | null => {
+    const v = searchParams.get(k)
+    return v == null ? null : String(v)
+  }
+  const install = $derived(param('install'))
+  const installRef = $derived(param('ref') || null)
+  const openRepo = (url: string, ref: string | null, replace = false) => {
+    const search: Record<string, string> = { install: url }
+    if (ref) search.ref = ref
+    void navigate('/mcp/:tab', { params: { tab: 'external' }, search, replace })
+  }
+  const closeRepo = () => void navigate('/mcp/:tab', { params: { tab: 'external' } })
+  $effect(() => {
+    if (install != null && tab !== 'external' && isUnder(route.pathname, '/mcp')) openRepo(install, installRef, true)
+  })
 </script>
 
 <!-- The OAuth popup announces completion — refresh connection states live. -->
@@ -64,6 +93,9 @@
              arrive with the deployment and cannot be registered by hand. -->
         {#if tab === 'external'}
           <Button size="sm" variant="ghost" onclick={() => (adding = 'custom')}>Custom server</Button>
+          <!-- A repository install runs third-party code on this deployment:
+               admins only, as the api's package install is. -->
+          {#if isAdmin}<Button size="sm" variant="ghost" onclick={() => openRepo('', null)}>From a repository</Button>{/if}
           <Button size="sm" onclick={() => (adding = 'marketplace')}>Browse marketplace</Button>
         {/if}
       {/snippet}
@@ -126,4 +158,7 @@
 
     {#if adding === 'marketplace'}<McpMarketplaceModal onClose={() => (adding = null)} onCustom={() => (adding = 'custom')} />{/if}
     {#if adding === 'custom'}<McpAddServerModal onClose={() => (adding = null)} />{/if}
+    {#if install != null && tab === 'external'}
+      <McpRepoModal url={install} gitRef={installRef} onClose={closeRepo} onResolved={(url, ref) => openRepo(url, ref, true)} />
+    {/if}
 </SettingsPage>

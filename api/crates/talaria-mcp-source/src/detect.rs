@@ -1,0 +1,874 @@
+// What a checkout says about how to run it — asked of the repository and of
+// the registries it publishes to, never guessed from a list we keep. In
+// order, the first that answers wins:
+//
+//   1. `server.json` — the MCP registry's own manifest, the publisher's word
+//      on how the server runs (its packages, or its hosted endpoint). Read by
+//      the same classifier the marketplace reads registry entries with.
+//   2. A published package: package.json's name on npm, or pyproject's on
+//      PyPI, whose registry page points back at THIS repository (a name
+//      alone could be anybody's package). Runs as the marketplace's npm/pypi
+//      packages do — no build on this deployment.
+//   3. The repository's own Dockerfile (or Containerfile), built here.
+//   4. A container Talaria generates for the source: Node from package.json's
+//      bin/main, Python from pyproject's console scripts.
+//
+// Every step that is passed over says why in `notes`, so the admin reads
+// what was found, not just what was picked.
+
+use std::path::Path;
+
+use serde_json::Value;
+use talaria_mcp_library::{LibraryPackage, LibraryServer, Tier, classify_manifest};
+
+use crate::build::{Recipe, RepoBuild, script_name_ok};
+use crate::link::{RepoLink, path_ok, points_back};
+
+/// Which answer the repository gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    ServerJson,
+    Npm,
+    Pypi,
+    Dockerfile,
+    Node,
+    Python,
+}
+
+impl How {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            How::ServerJson => "server.json",
+            How::Npm => "npm",
+            How::Pypi => "pypi",
+            How::Dockerfile => "dockerfile",
+            How::Node => "node",
+            How::Python => "python",
+        }
+    }
+}
+
+pub struct Found {
+    pub how: How,
+    pub entry: LibraryServer,
+    pub notes: Vec<String>,
+}
+
+/// The package registries a checkout may publish to. Live: `LiveRegistries`;
+/// the tests stand in their own answers.
+pub trait Registries: Sync {
+    /// npm's manifest of the latest version of `name`, or None.
+    fn npm_latest(&self, name: &str) -> impl std::future::Future<Output = Option<Value>> + Send;
+    /// PyPI's JSON document for `name`, or None.
+    fn pypi(&self, name: &str) -> impl std::future::Future<Output = Option<Value>> + Send;
+}
+
+pub struct LiveRegistries;
+
+async fn get_json(url: &str) -> Option<Value> {
+    let res = talaria_safe_fetch::safe_fetch(
+        url,
+        talaria_safe_fetch::SafeFetch {
+            headers: vec![("accept", "application/json")],
+            timeout_ms: Some(10_000),
+            max_bytes: Some(8 * 1024 * 1024),
+            ..Default::default()
+        },
+    )
+    .await
+    .ok()?;
+    (res.status == 200)
+        .then(|| serde_json::from_slice(&res.body).ok())
+        .flatten()
+}
+
+impl Registries for LiveRegistries {
+    async fn npm_latest(&self, name: &str) -> Option<Value> {
+        get_json(&format!(
+            "https://registry.npmjs.org/{}/latest",
+            name.replace('/', "%2F")
+        ))
+        .await
+    }
+    async fn pypi(&self, name: &str) -> Option<Value> {
+        get_json(&format!("https://pypi.org/pypi/{name}/json")).await
+    }
+}
+
+/// The largest manifest read from a checkout.
+const MAX_MANIFEST: u64 = 1024 * 1024;
+
+fn read_small(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_MANIFEST {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn npm_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 214
+        && !name.starts_with('.')
+        && !name.starts_with('_')
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'-' | b'.' | b'_' | b'~' | b'@' | b'/')
+        })
+}
+
+fn pypi_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+/// PEP 503: runs of `-_.` are one `-`, lowercased.
+fn pep503(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if matches!(c, '-' | '_' | '.') {
+            if !out.ends_with('-') {
+                out.push('-');
+            }
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// npm's name without its scope — the bin `npx <name>` runs.
+fn unscoped(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
+}
+
+/// The script a package's `bin` field runs: a string, the only entry, the
+/// entry named like the package, one with "mcp" in its name, else the first
+/// by name. Answers (bin name, path, picked among several).
+fn pick_bin(bin: &Value, package_name: &str) -> Option<(String, String, bool)> {
+    match bin {
+        Value::String(path) => Some((unscoped(package_name).to_string(), path.clone(), false)),
+        Value::Object(map) => {
+            let mut names: Vec<&String> = map.keys().collect();
+            names.sort();
+            let pick = names
+                .iter()
+                .find(|n| n.as_str() == unscoped(package_name))
+                .or_else(|| names.iter().find(|n| n.contains("mcp")))
+                .or_else(|| names.first())?;
+            let path = map.get(pick.as_str())?.as_str()?.to_string();
+            Some((pick.to_string(), path, names.len() > 1))
+        }
+        _ => None,
+    }
+}
+
+/// A script path from package.json, as a plain path inside the package.
+fn clean_entry(path: &str) -> Option<String> {
+    let p = path.trim().trim_start_matches("./");
+    path_ok(p).then(|| p.to_string()).filter(|p| !p.is_empty())
+}
+
+/// What pyproject.toml declares: name, description, console scripts
+/// (PEP 621 `[project]`, else Poetry's `[tool.poetry]`).
+struct PyProject {
+    name: Option<String>,
+    description: Option<String>,
+    scripts: Vec<String>,
+}
+
+fn read_pyproject(text: &str) -> Option<PyProject> {
+    let doc: toml_edit::DocumentMut = text.parse().ok()?;
+    let project = doc.get("project");
+    let poetry = doc.get("tool").and_then(|t| t.get("poetry"));
+    let field = |key: &str| {
+        project
+            .and_then(|p| p.get(key))
+            .or_else(|| poetry.and_then(|p| p.get(key)))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let scripts_table = project
+        .and_then(|p| p.get("scripts"))
+        .or_else(|| poetry.and_then(|p| p.get("scripts")))
+        .and_then(|s| s.as_table_like());
+    let mut scripts: Vec<String> = scripts_table
+        .map(|t| t.iter().map(|(k, _)| k.to_string()).collect())
+        .unwrap_or_default();
+    scripts.sort();
+    Some(PyProject {
+        name: field("name"),
+        description: field("description"),
+        scripts,
+    })
+}
+
+/// The console script a Python build runs: the only one, the one named like
+/// the project, one with "mcp" in its name, else the first by name.
+fn pick_script(scripts: &[String], name: Option<&str>) -> Option<(String, bool)> {
+    let want = name.map(pep503);
+    let pick = scripts
+        .iter()
+        .find(|s| want.as_deref() == Some(pep503(s).as_str()))
+        .or_else(|| scripts.iter().find(|s| s.contains("mcp")))
+        .or_else(|| scripts.first())?;
+    Some((pick.clone(), scripts.len() > 1))
+}
+
+/// The base every non-server.json entry shares.
+fn entry(
+    link: &RepoLink,
+    title: &str,
+    description: Option<String>,
+    package: LibraryPackage,
+) -> LibraryServer {
+    let folder = if link.path.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", link.path)
+    };
+    LibraryServer {
+        registry_name: format!("repo:{}/{}{folder}", link.src.host, link.src.repo),
+        title: title.to_string(),
+        description,
+        url: String::new(),
+        domain: (!link.src.host.is_empty()).then(|| link.src.host.clone()),
+        icon: None,
+        tier: Tier::Community,
+        required_headers: Vec::new(),
+        package: Some(package),
+    }
+}
+
+fn stdio_package(
+    kind: &str,
+    identifier: &str,
+    version: Option<String>,
+    image: &str,
+    build: Option<Value>,
+) -> LibraryPackage {
+    LibraryPackage {
+        kind: kind.to_string(),
+        identifier: identifier.to_string(),
+        version,
+        runtime_hint: None,
+        transport: "stdio".into(),
+        container_port: None,
+        transport_path: None,
+        image: image.to_string(),
+        run_args: Vec::new(),
+        declared_env: Vec::new(),
+        build,
+    }
+}
+
+/// A build entry is pinned to one commit, and its registry name says which:
+/// two installs of different commits never read as the same entry.
+fn build_entry(
+    link: &RepoLink,
+    sha: &str,
+    title: &str,
+    description: Option<String>,
+    b: RepoBuild,
+) -> LibraryServer {
+    let image = b.image();
+    let build = serde_json::to_value(&b).unwrap_or(Value::Null);
+    let mut e = entry(
+        link,
+        title,
+        description,
+        stdio_package("oci", &image, None, &image, Some(build)),
+    );
+    e.registry_name = format!("{}@{}", e.registry_name, &sha[..sha.len().min(12)]);
+    e
+}
+
+/// Ask the checkout. `repo_root` is the checkout; the server lives at
+/// `repo_root/link.path`.
+pub async fn detect(
+    regs: &impl Registries,
+    repo_root: &Path,
+    link: &RepoLink,
+    sha: &str,
+) -> Result<Found, String> {
+    let dir = repo_root.join(&link.path);
+    let mut notes: Vec<String> = Vec::new();
+    let folder_name = if link.path.is_empty() {
+        link.src.name().to_string()
+    } else {
+        link.path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&link.path)
+            .to_string()
+    };
+
+    // 1. server.json — the publisher's own manifest.
+    if let Some(text) = read_small(&dir.join("server.json")) {
+        match serde_json::from_str::<Value>(&text) {
+            Ok(doc) => match classify_manifest(&doc) {
+                Some(entry) => {
+                    return Ok(Found {
+                        how: How::ServerJson,
+                        entry,
+                        notes,
+                    });
+                }
+                None => notes.push(
+                    "server.json declares no package or https endpoint Talaria can run (npm, PyPI, a container image, or a streamable-http remote)".into(),
+                ),
+            },
+            Err(e) => notes.push(format!("server.json is not valid JSON ({e})")),
+        }
+    }
+
+    let package_json = read_small(&dir.join("package.json"))
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .filter(Value::is_object);
+    let pyproject = read_small(&dir.join("pyproject.toml")).and_then(|t| read_pyproject(&t));
+
+    // 2. A published package that points back here.
+    if let Some(pkg) = &package_json
+        && let Some(name) = pkg.get("name").and_then(Value::as_str)
+        && npm_name_ok(name)
+        && pkg.get("private").and_then(Value::as_bool) != Some(true)
+    {
+        match regs.npm_latest(name).await {
+            Some(manifest) => {
+                let repo = manifest
+                    .get("repository")
+                    .and_then(|r| r.as_str().or_else(|| r.get("url").and_then(Value::as_str)))
+                    .unwrap_or_default();
+                let version = manifest
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let runnable = manifest
+                    .get("bin")
+                    .and_then(|b| pick_bin(b, name))
+                    .is_some_and(|(bin, _, several)| !several || bin == unscoped(name));
+                if !points_back(repo, link) {
+                    notes.push(format!(
+                        "npm has a package named {name}, but it does not point back to this repository, so it was not used"
+                    ));
+                } else if !runnable {
+                    notes.push(format!(
+                        "the npm package {name} has no command npx can run on its own"
+                    ));
+                } else {
+                    let description = manifest
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    return Ok(Found {
+                        how: How::Npm,
+                        entry: entry(
+                            link,
+                            unscoped(name),
+                            description,
+                            stdio_package("npm", name, version, "", None),
+                        ),
+                        notes,
+                    });
+                }
+            }
+            None => notes.push(format!("{name} is not published on npm")),
+        }
+    }
+    if let Some(py) = &pyproject
+        && let Some(name) = py.name.as_deref()
+        && pypi_name_ok(name)
+    {
+        match regs.pypi(name).await {
+            Some(doc) => {
+                let info = doc.get("info").cloned().unwrap_or(Value::Null);
+                let mut urls: Vec<&str> = info
+                    .get("project_urls")
+                    .and_then(Value::as_object)
+                    .map(|m| m.values().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                if let Some(home) = info.get("home_page").and_then(Value::as_str) {
+                    urls.push(home);
+                }
+                let version = info
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                // `uv tool run <name>` runs the executable named like the
+                // package; a differently named script needs a build.
+                let runnable =
+                    py.scripts.is_empty() || py.scripts.iter().any(|s| pep503(s) == pep503(name));
+                if !urls.iter().any(|u| points_back(u, link)) {
+                    notes.push(format!(
+                        "PyPI has a project named {name}, but it does not point back to this repository, so it was not used"
+                    ));
+                } else if !runnable {
+                    notes.push(format!(
+                        "the PyPI project {name} has no command named {name} for uvx to run"
+                    ));
+                } else {
+                    let description = info
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| py.description.clone());
+                    return Ok(Found {
+                        how: How::Pypi,
+                        entry: entry(
+                            link,
+                            name,
+                            description,
+                            stdio_package("pypi", name, version, "", None),
+                        ),
+                        notes,
+                    });
+                }
+            }
+            None => notes.push(format!("{name} is not published on PyPI")),
+        }
+    }
+
+    let description = package_json
+        .as_ref()
+        .and_then(|p| p.get("description"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| pyproject.as_ref().and_then(|p| p.description.clone()));
+    let base = |recipe, dockerfile, context: &str, entry: Option<String>| RepoBuild {
+        url: link.src.url.clone(),
+        git_ref: link.git_ref.clone(),
+        sha: sha.to_string(),
+        path: link.path.clone(),
+        recipe,
+        dockerfile,
+        context: context.to_string(),
+        entry,
+    };
+
+    // 3. The repository's own Dockerfile.
+    for file in ["Dockerfile", "Containerfile"] {
+        let Some(text) = read_small(&dir.join(file)) else {
+            continue;
+        };
+        let rel = if link.path.is_empty() {
+            file.to_string()
+        } else {
+            format!("{}/{file}", link.path)
+        };
+        // A monorepo's per-server Dockerfile is often written to be built
+        // from the repository root (`COPY src/<server> …`); one that names its
+        // own folder gets the root as its context.
+        let context = if !link.path.is_empty() && text.contains(&link.path) {
+            notes.push(format!(
+                "{rel} names its own folder, so it builds from the repository root"
+            ));
+            ""
+        } else {
+            link.path.as_str()
+        };
+        return Ok(Found {
+            how: How::Dockerfile,
+            entry: build_entry(
+                link,
+                sha,
+                &folder_name,
+                description,
+                base(Recipe::Dockerfile, Some(rel), context, None),
+            ),
+            notes,
+        });
+    }
+
+    // 4. A generated container for the source.
+    if let Some(pkg) = &package_json {
+        let name = pkg
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&folder_name);
+        let picked = pkg
+            .get("bin")
+            .and_then(|b| pick_bin(b, name))
+            .and_then(|(bin, path, several)| {
+                if several {
+                    notes.push(format!(
+                        "package.json declares several commands; running \"{bin}\""
+                    ));
+                }
+                clean_entry(&path)
+            })
+            .or_else(|| {
+                pkg.get("main")
+                    .and_then(Value::as_str)
+                    .and_then(clean_entry)
+            });
+        match picked {
+            Some(script) => {
+                return Ok(Found {
+                    how: How::Node,
+                    entry: build_entry(
+                        link,
+                        sha,
+                        unscoped(name),
+                        description,
+                        base(Recipe::Node, None, &link.path, Some(script)),
+                    ),
+                    notes,
+                });
+            }
+            None => notes.push("package.json declares no bin or main script to run".into()),
+        }
+    }
+    if let Some(py) = &pyproject {
+        match pick_script(&py.scripts, py.name.as_deref()) {
+            Some((script, several)) if script_name_ok(&script) => {
+                if several {
+                    notes.push(format!(
+                        "pyproject.toml declares several commands; running \"{script}\""
+                    ));
+                }
+                let title = py.name.clone().unwrap_or_else(|| folder_name.clone());
+                return Ok(Found {
+                    how: How::Python,
+                    entry: build_entry(
+                        link,
+                        sha,
+                        &title,
+                        description,
+                        base(Recipe::Python, None, &link.path, Some(script)),
+                    ),
+                    notes,
+                });
+            }
+            _ => notes.push("pyproject.toml declares no console script to run".into()),
+        }
+    }
+
+    let mut why = format!(
+        "{}{} has no server.json, no npm or PyPI package that points back to it, no Dockerfile, and no Node or Python entry point Talaria could build",
+        link.src.repo,
+        if link.path.is_empty() {
+            String::new()
+        } else {
+            format!("/{}", link.path)
+        },
+    );
+    if !notes.is_empty() {
+        why.push_str(&format!(" ({})", notes.join("; ")));
+    }
+    Err(why)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[derive(Default)]
+    struct Stub {
+        npm: HashMap<String, Value>,
+        pypi: HashMap<String, Value>,
+    }
+
+    impl Registries for Stub {
+        async fn npm_latest(&self, name: &str) -> Option<Value> {
+            self.npm.get(name).cloned()
+        }
+        async fn pypi(&self, name: &str) -> Option<Value> {
+            self.pypi.get(name).cloned()
+        }
+    }
+
+    struct Checkout(std::path::PathBuf);
+
+    impl Checkout {
+        fn new(files: &[(&str, &str)]) -> Checkout {
+            let dir = crate::build::scratch();
+            for (path, text) in files {
+                let p = dir.join(path);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, text).unwrap();
+            }
+            std::fs::create_dir_all(&dir).unwrap();
+            Checkout(dir)
+        }
+    }
+
+    impl Drop for Checkout {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn link(raw: &str) -> RepoLink {
+        crate::link::parse_link(raw, None).unwrap()
+    }
+
+    async fn found(stub: &Stub, files: &[(&str, &str)], raw: &str) -> Result<Found, String> {
+        let c = Checkout::new(files);
+        detect(stub, &c.0, &link(raw), SHA).await
+    }
+
+    fn build_of(f: &Found) -> RepoBuild {
+        RepoBuild::from_value(f.entry.package.as_ref().unwrap().build.as_ref().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn server_json_is_the_publishers_word_and_wins() {
+        let server = r#"{"name":"io.github.o/weather","title":"Weather","description":"Forecasts",
+            "packages":[{"registryType":"npm","identifier":"@o/weather-mcp","version":"1.2.0",
+            "transport":{"type":"stdio"},"environmentVariables":[{"name":"API_KEY","isRequired":true,"isSecret":true}]}]}"#;
+        let f = found(
+            &Stub::default(),
+            &[
+                ("server.json", server),
+                ("Dockerfile", "FROM scratch"),
+                ("package.json", r#"{"name":"x","bin":"a.js"}"#),
+            ],
+            "o/r",
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.how, How::ServerJson);
+        assert_eq!(f.entry.registry_name, "io.github.o/weather");
+        let p = f.entry.package.unwrap();
+        assert_eq!(
+            (p.kind.as_str(), p.identifier.as_str(), p.version.as_deref()),
+            ("npm", "@o/weather-mcp", Some("1.2.0"))
+        );
+        assert_eq!(p.declared_env[0].name, "API_KEY");
+        assert!(p.build.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_published_npm_package_that_points_back_runs_without_a_build() {
+        let mut stub = Stub::default();
+        stub.npm.insert(
+            "@o/weather-mcp".into(),
+            json!({"version":"2.0.1","repository":{"url":"git+https://github.com/o/r.git"},"bin":{"weather-mcp":"dist/index.js"},"description":"Forecasts"}),
+        );
+        let f = found(
+            &stub,
+            &[
+                (
+                    "package.json",
+                    r#"{"name":"@o/weather-mcp","bin":{"weather-mcp":"dist/index.js"}}"#,
+                ),
+                ("Dockerfile", "FROM node"),
+            ],
+            "o/r",
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.how, How::Npm);
+        let p = f.entry.package.unwrap();
+        assert_eq!(
+            (p.kind.as_str(), p.identifier.as_str(), p.version.as_deref()),
+            ("npm", "@o/weather-mcp", Some("2.0.1"))
+        );
+        assert_eq!(f.entry.title, "weather-mcp");
+        assert_eq!(f.entry.registry_name, "repo:github.com/o/r");
+    }
+
+    #[tokio::test]
+    async fn a_same_named_package_from_another_repository_is_not_used() {
+        let mut stub = Stub::default();
+        stub.npm.insert(
+            "weather".into(),
+            json!({"version":"9.9.9","repository":"github:squatter/weather","bin":"x.js"}),
+        );
+        let f = found(
+            &stub,
+            &[(
+                "package.json",
+                r#"{"name":"weather","bin":"dist/cli.js","scripts":{"build":"tsc"}}"#,
+            )],
+            "o/r",
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.how, How::Node);
+        assert!(
+            f.notes.iter().any(|n| n.contains("does not point back")),
+            "{:?}",
+            f.notes
+        );
+        let b = build_of(&f);
+        assert_eq!(
+            (b.recipe, b.entry.as_deref()),
+            (Recipe::Node, Some("dist/cli.js"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pypi_project_in_a_monorepo_folder_points_back_through_its_tree_link() {
+        let mut stub = Stub::default();
+        stub.pypi.insert(
+            "mcp-server-fetch".into(),
+            json!({"info":{"version":"2026.11.27","summary":"Fetch","project_urls":{"Repository":"https://github.com/modelcontextprotocol/servers/tree/main/src/fetch"}}}),
+        );
+        let py = "[project]\nname = \"mcp-server-fetch\"\n[project.scripts]\nmcp-server-fetch = \"mcp_server_fetch:main\"\n";
+        let f = found(
+            &stub,
+            &[
+                ("src/fetch/pyproject.toml", py),
+                ("src/fetch/Dockerfile", "FROM python"),
+            ],
+            "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch",
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.how, How::Pypi);
+        let p = f.entry.package.unwrap();
+        assert_eq!(
+            (p.kind.as_str(), p.identifier.as_str()),
+            ("pypi", "mcp-server-fetch")
+        );
+        assert_eq!(
+            f.entry.registry_name,
+            "repo:github.com/modelcontextprotocol/servers/src/fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_repositorys_dockerfile_builds_from_its_folder_or_the_root_it_names() {
+        let f = found(
+            &Stub::default(),
+            &[("Dockerfile", "FROM golang\nCOPY . .")],
+            "o/r",
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.how, How::Dockerfile);
+        let b = build_of(&f);
+        assert_eq!(
+            (b.dockerfile.as_deref(), b.context.as_str(), b.sha.as_str()),
+            (Some("Dockerfile"), "", SHA)
+        );
+        let p = f.entry.package.as_ref().unwrap();
+        assert_eq!((p.kind.as_str(), p.transport.as_str()), ("oci", "stdio"));
+        assert_eq!(p.image, b.image());
+        assert_eq!(p.identifier, b.image());
+        assert!(f.entry.registry_name.ends_with("@0123456789ab"));
+
+        let root = found(
+            &Stub::default(),
+            &[(
+                "src/fs/Dockerfile",
+                "FROM node\nCOPY src/fs /app/src/fs\nCOPY tsconfig.json /app",
+            )],
+            "https://github.com/o/r/tree/main/src/fs",
+        )
+        .await
+        .unwrap();
+        let b = build_of(&root);
+        assert_eq!(
+            (b.dockerfile.as_deref(), b.context.as_str(), b.path.as_str()),
+            (Some("src/fs/Dockerfile"), "", "src/fs")
+        );
+        let own = found(
+            &Stub::default(),
+            &[("src/fetch/Dockerfile", "FROM python\nCOPY . /app")],
+            "https://github.com/o/r/tree/main/src/fetch",
+        )
+        .await
+        .unwrap();
+        assert_eq!(build_of(&own).context, "src/fetch");
+    }
+
+    #[tokio::test]
+    async fn unpublished_python_source_builds_with_its_console_script() {
+        let py = "[project]\nname = \"weather_mcp\"\ndescription = \"Forecasts\"\n[project.scripts]\nhelper = \"x:y\"\nweather-mcp = \"weather_mcp:main\"\n";
+        let f = found(&Stub::default(), &[("pyproject.toml", py)], "o/r")
+            .await
+            .unwrap();
+        assert_eq!(f.how, How::Python);
+        let b = build_of(&f);
+        assert_eq!(
+            (b.recipe, b.entry.as_deref()),
+            (Recipe::Python, Some("weather-mcp"))
+        );
+        assert_eq!(f.entry.description.as_deref(), Some("Forecasts"));
+        assert!(
+            f.notes.iter().any(|n| n.contains("not published on PyPI")),
+            "{:?}",
+            f.notes
+        );
+        assert!(
+            f.notes.iter().any(|n| n.contains("several commands")),
+            "{:?}",
+            f.notes
+        );
+        // Poetry declares the same things under tool.poetry.
+        let poetry = "[tool.poetry]\nname = \"p\"\n[tool.poetry.scripts]\np-mcp = \"p:main\"\n";
+        let f = found(&Stub::default(), &[("pyproject.toml", poetry)], "o/r")
+            .await
+            .unwrap();
+        assert_eq!(build_of(&f).entry.as_deref(), Some("p-mcp"));
+    }
+
+    #[tokio::test]
+    async fn node_source_without_a_bin_runs_its_main() {
+        let f = found(
+            &Stub::default(),
+            &[(
+                "package.json",
+                r#"{"name":"x","private":true,"main":"./server.js"}"#,
+            )],
+            "o/r",
+        )
+        .await
+        .unwrap();
+        assert_eq!(build_of(&f).entry.as_deref(), Some("server.js"));
+        assert!(
+            f.notes.is_empty(),
+            "a private package is never looked up: {:?}",
+            f.notes
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repository_with_nothing_runnable_says_what_was_looked_for() {
+        let err = found(
+            &Stub::default(),
+            &[
+                ("README.md", "hi"),
+                ("package.json", r#"{"name":"x","private":true}"#),
+            ],
+            "o/r",
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.starts_with("o/r has no server.json"), "{err}");
+        assert!(err.contains("no bin or main"), "{err}");
+    }
+
+    #[test]
+    fn bins_are_picked_by_name_then_by_mcp() {
+        assert_eq!(
+            pick_bin(&json!("cli.js"), "@s/x").unwrap(),
+            ("x".into(), "cli.js".into(), false)
+        );
+        let many = json!({"zeta":"z.js","x-mcp":"m.js","alpha":"a.js"});
+        assert_eq!(pick_bin(&many, "@s/x").unwrap().0, "x-mcp");
+        assert_eq!(
+            pick_bin(&json!({"alpha":"a.js","x":"x.js"}), "x")
+                .unwrap()
+                .0,
+            "x"
+        );
+        assert_eq!(pep503("Weather__MCP.server"), "weather-mcp-server");
+    }
+}

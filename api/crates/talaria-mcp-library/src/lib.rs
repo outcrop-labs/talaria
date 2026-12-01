@@ -266,6 +266,11 @@ pub struct LibraryPackage {
     /// Declared environment variables — the SAME Input schema as remote
     /// headers, driving the same install form.
     pub declared_env: Vec<LibraryHeader>,
+    /// A repository install's build recipe (talaria-mcp-source): the image
+    /// is built on this deployment from one commit, never pulled. Absent on
+    /// every registry entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -487,7 +492,15 @@ fn classify_package(server: &Value) -> Option<LibraryPackage> {
         image,
         run_args,
         declared_env,
+        build: None,
     })
+}
+
+/// A repository's own `server.json` — the registry's server document, not
+/// wrapped in a registry answer — read by the same rules as the catalog.
+/// talaria-mcp-source asks it of a checkout.
+pub fn classify_manifest(server: &Value) -> Option<LibraryServer> {
+    classify(&serde_json::json!({ "server": server }))
 }
 
 /// One registry entry → one shelf entry, or None to drop it (not official-

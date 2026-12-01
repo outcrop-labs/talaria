@@ -286,6 +286,28 @@ fn package_member(obj: &Map<String, Value>) -> Result<Option<Value>, String> {
         normalized.insert("declaredEnv".into(), Value::Array(Vec::new()));
     }
     normalized.insert("runArgs".into(), Value::Array(run_args));
+    // A repository install (POST /api/mcp/library/repo): the recipe is
+    // checked, and the image it names is derived here from the recipe —
+    // never taken from the body — so the tag always says what was built.
+    if let Some(b) = doc.get("build").filter(|b| !b.is_null()) {
+        if kind != "oci" {
+            return Err("Invalid input: a package built from a repository is an oci image".into());
+        }
+        let build = talaria_api_facades::mcp::source::RepoBuild::from_value(b)?;
+        let image = build.image();
+        normalized.insert("identifier".into(), Value::String(image.clone()));
+        normalized.insert("image".into(), Value::String(image));
+        normalized.insert("version".into(), Value::Null);
+        normalized.remove("imageDigest");
+        normalized.insert(
+            "pull".into(),
+            json!({ "state": "building", "error": null, "digest": null }),
+        );
+        normalized.insert(
+            "build".into(),
+            serde_json::to_value(&build).map_err(|e| e.to_string())?,
+        );
+    }
     Ok(Some(Value::Object(normalized)))
 }
 
@@ -639,8 +661,20 @@ pub async fn post(
         Err(e) => return Ok(bad_request(&e)),
     };
     // A package install's image pull runs behind the response — the row's
-    // pull.state is the progress the card reads.
-    if let Some(doc) = &server.package {
+    // pull.state is the progress the card reads. A repository install builds
+    // its image instead, then lists the tools the install could not ask for
+    // while there was nothing to run.
+    let built = server
+        .package
+        .as_ref()
+        .is_some_and(|d| d.get("build").is_some_and(|b| !b.is_null()));
+    if built {
+        let (pg, sb, id) = (state.pg.clone(), sb.clone(), server.id.clone());
+        let actor = created_by.clone();
+        tokio::spawn(async move {
+            talaria_api_facades::mcp::pkg::build_and_pin(&pg, &sb, &id, &actor, true).await;
+        });
+    } else if let Some(doc) = &server.package {
         let pg = state.pg.clone();
         let id = server.id.clone();
         let image = match doc.get("kind").and_then(Value::as_str) {

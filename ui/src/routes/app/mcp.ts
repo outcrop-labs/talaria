@@ -49,6 +49,8 @@ export {
   type StandInRow,
 } from '@/lib/mcp-catalog'
 import type { HeaderDecl } from '@/lib/mcp-headers'
+export { repoFoundLine, repoInstallLink, type RepoHow } from '@/lib/mcp-repo'
+import type { RepoHow } from '@/lib/mcp-repo'
 
 /** A marketplace package install (npm/pypi/oci): how the runtime container
  *  is built. Declarations only — env values are sealed server-side. */
@@ -63,6 +65,26 @@ export interface LibraryPackageRow {
   image: string
   runArgs: Array<{ type?: string; name?: string; value?: string; default?: string | null; placeholder?: string | null; description?: string | null; isRequired?: boolean }>
   declaredEnv: LibraryHeaderRow[]
+  /** Set when the image is built on this instance from a repository rather
+   *  than pulled or downloaded (`resolveRepo`). The api re-validates it and
+   *  names the image itself. */
+  build?: RepoBuildRow
+}
+
+/** How a repository install builds its image: the repository at one pinned
+ *  commit, built from its own Dockerfile or from a container Talaria writes
+ *  for a Node or Python project. */
+export interface RepoBuildRow {
+  url: string
+  ref: string | null
+  sha: string
+  /** The subdirectory the server lives in; "" = the repository root. */
+  path: string
+  recipe: 'dockerfile' | 'node' | 'python'
+  dockerfile: string | null
+  context: string
+  /** What the built container runs (node/python recipes). */
+  entry: string | null
 }
 
 /** Where the OAuth app gets created, for providers the api has a row for. */
@@ -115,7 +137,7 @@ export interface McpServerRow {
   requiredHeaders: HeaderDecl[]
   /** Package installs: the stored declarations doc (never env values). */
   package: LibraryPackageRow | null
-  /** Package runtime state: pulling | error | ready | idle | stopped. */
+  /** Package runtime state: pulling | building | error | ready | idle | stopped. */
   pkgStatus: string | null
   /** OAuth org connection state (null for header-auth servers). */
   orgConnected: boolean | null
@@ -288,6 +310,10 @@ export interface InstallOutcome {
   /** Discovery's refusal, verbatim — a 401 here is "needs credentials". */
   discoveryError: string | null
   needsCredentials: boolean
+  /** A repository install whose image is building on this instance: there
+   *  are no tools to discover yet — the api discovers them when the build
+   *  finishes. */
+  building?: boolean
 }
 
 /** What the marketplace knows about an entry it installed in this sitting:
@@ -323,6 +349,12 @@ export async function installLibraryServer(l: LibraryServerRow, opts: InstallOpt
   const meta = server.oauthMeta
   const oauthApp = needsOauthApp(meta)
   const connect = !!meta && !oauthApp
+  // A repository build runs behind the POST's answer; asking for tools now
+  // would only answer "still building". The api discovers them itself once
+  // the image is built.
+  if (l.package?.build) {
+    return { serverId: server.id, oauthMeta: meta, needsOauthApp: false, needsConnect: false, discoveryError: null, needsCredentials: false, building: true }
+  }
   // An OAuth server cannot be asked for its tools before it is connected;
   // discovery would only answer the 401 the card already explains.
   const discoveryError = connect || oauthApp ? null : await patchServer(server.id, { refreshTools: true })
@@ -335,6 +367,27 @@ export async function installLibraryServer(l: LibraryServerRow, opts: InstallOpt
     needsCredentials: !!discoveryError && /requires authentication/i.test(discoveryError) && !meta,
   }
 }
+
+/** What a repository link resolved to: the commit it was read at, how the
+ *  server will run, and the catalog-shaped entry the install dialog takes. */
+export interface RepoResolution {
+  repo: {
+    url: string
+    ref: string | null
+    sha: string
+    /** The subdirectory the server lives in; "" = the repository root. */
+    path: string
+    how: RepoHow
+    notes: string[]
+  }
+  entry: LibraryServerRow
+}
+
+/** Admin: read a repository at one commit and say how its MCP server runs.
+ *  A real shallow fetch — seconds, not milliseconds. The api's refusal (git's
+ *  own words when the fetch fails) throws verbatim. */
+export const resolveRepo = (url: string, ref?: string) =>
+  postJson<RepoResolution>('/api/mcp/library/repo', { url, ref: ref?.trim() ? ref.trim() : undefined })
 
 /** A catalog tier's name. `word` is the settings area's, a quiet word on the
  *  publisher's line; `label` and `cls` are the mono chip the agent dialog

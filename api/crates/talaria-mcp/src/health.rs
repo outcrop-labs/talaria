@@ -510,7 +510,7 @@ async fn check_server(pg: &PgPool, sb: &SecretBox, s: &McpServer) -> Verdict {
     // and discovery ask it (`refresh_mcp_tools` shadows the row the same way).
     let resolved;
     let s = match s.package.as_ref().and_then(PkgSpec::of) {
-        Some(spec) => match crate::pkg::ensure_http(sb, s, &spec).await {
+        Some(spec) => match crate::pkg::ensure_http(pg, sb, s, &spec).await {
             Ok(url) => {
                 resolved = McpServer { url, ..s.clone() };
                 &resolved

@@ -254,6 +254,52 @@ self-register shows the OAuth-app setup. Every server card carries the last disc
 (`probe`: ok, auth-required, unreachable, error, with the server's own words) and a
 **Credentials** editor that merges keys (`mergeHeaders`: set/remove, never echo) and re-tests.
 
+## Installing from a repository
+
+A server the registry does not list installs from its repository link: **From a repository**
+on Manage → MCP → External (admins only — it runs third-party code on this deployment), or a
+link anyone can hand an admin, `/mcp?install=<repository>&ref=<branch, tag or commit>`. The
+dialog is open exactly while `install` is in the URL, so the address bar is always the share
+link. The link may be a repository page, its `.git` clone URL, `git@github.com:owner/repo`,
+bare `owner/repo`, or a folder in a monorepo (`…/tree/<ref>/<folder>`, GitLab's
+`…/-/tree/<ref>/<folder>`); a `?tab=` or `#readme` is dropped.
+
+`POST /api/mcp/library/repo` (`talaria-mcp-source`) fetches the repository at that ref, through
+the app installer's git path (`talaria-apps`): https only, a private repository read with the
+registered git host's read-only, repo-scoped login, the credential never in argv or a URL. It
+then asks the checkout how the server runs, and the first answer wins:
+
+1. **`server.json`** — the MCP registry's manifest, read by the catalog's own classifier: the
+   publisher's packages or hosted endpoint, installed exactly as the marketplace entry would be.
+2. **A published package that points back** — package.json's name on npm (`/<name>/latest`) or
+   pyproject's on PyPI, but only when the registry's `repository` / project URLs name *this*
+   repository (a same-named package from elsewhere is reported and skipped). Runs as a
+   marketplace npm or PyPI package; nothing is built.
+3. **The repository's Dockerfile** (or Containerfile) in the linked folder. A monorepo
+   Dockerfile that names its own folder (`COPY src/fs …`) builds from the repository root.
+4. **A generated container** — Node: install with the lockfile's manager (npm ci, pnpm, yarn),
+   run the `build` script when there is one, start package.json's `bin` (the one named like the
+   package, else one with "mcp" in it) or `main`. Python: `uv tool install` the checkout and run
+   its console script (PEP 621 or Poetry).
+
+Every step passed over leaves a note (no package of that name, one that points elsewhere, which
+of several commands was picked) and the dialog shows them; a repository with nothing runnable is
+refused with the list of what was looked for. The answer is a shelf entry, installed through the
+ordinary `POST /api/mcp/servers` and install dialog (env, run flags, the third-party
+acknowledgement).
+
+Steps 3 and 4 install an **oci package whose image is built here**, not pulled. The row stores
+the recipe as `package.build` — repository URL, the exact commit, folder, `dockerfile` /
+`node` / `python`, context and entry — and the POST re-checks it and derives the image name from
+it (`talaria-mcp-src/<repo>:<commit12>-<recipe hash>`), never from the body. The build runs
+behind the POST's answer: `pull.state` reads `building`, then `ready` (and discovery runs, since
+the install could not ask a server that did not exist yet) or `error` with the build's last
+lines on the card. A build is a fresh fetch of that commit, one at a time per api, with the
+repository's own build steps and network — what the image *runs* gets every package's
+posture regardless (below). A built image the daemon has lost (pruned, a moved deployment) is
+rebuilt from its recipe on the next spawn; that call is told so. A newer commit is a new
+install.
+
 ## Health checks
 
 Discovery runs when a person asks, so a revoked key or a dead host used to keep reading

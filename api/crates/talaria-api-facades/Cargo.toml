@@ -62,6 +62,7 @@ talaria-mcp-library = { workspace = true }
 talaria-mcp-oauth = { workspace = true }
 talaria-mcp-probe = { workspace = true }
 talaria-mcp-service = { workspace = true }
+talaria-mcp-source = { workspace = true }
 talaria-model-access = { workspace = true }
 talaria-model-catalog = { workspace = true }
 talaria-model-efforts = { workspace = true }

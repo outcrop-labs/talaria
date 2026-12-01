@@ -363,6 +363,9 @@ pub struct PkgSpec {
     pub image_digest: Option<String>,
     pub run_args: Vec<Value>,
     pub pull_state: String,
+    /// A repository install's recipe: the image is built here from one
+    /// commit (talaria-mcp-source), never pulled.
+    pub build: Option<talaria_mcp_source::RepoBuild>,
 }
 
 impl PkgSpec {
@@ -416,6 +419,12 @@ impl PkgSpec {
                 .and_then(Value::as_str)
                 .unwrap_or("pulling")
                 .to_string(),
+            // A recipe that no longer reads is a broken document — not a
+            // package, rather than an image nobody can build.
+            build: match obj.get("build") {
+                None | Some(Value::Null) => None,
+                Some(b) => Some(talaria_mcp_source::RepoBuild::from_value(b).ok()?),
+            },
         })
     }
 
@@ -913,6 +922,11 @@ async fn ensure_child(
             match fresh_spec(pg, &server.id).await?.map(|s| s.pull_state) {
                 Some(state) => match state.as_str() {
                     "ready" => break,
+                    "error" if spec.build.is_some() => {
+                        return Err(
+                            "this server's image failed to build — check the server card".into(),
+                        );
+                    }
                     "error" => {
                         return Err(
                             "this package's image failed to pull — check the server card".into(),
@@ -926,9 +940,16 @@ async fn ensure_child(
             waited += 1_000;
         }
         if waited >= 30_000 {
-            return Err("this package's image is still pulling; try again shortly".into());
+            return Err(match &spec.build {
+                Some(b) => format!(
+                    "this server's image is still building from {}; try again in a few minutes",
+                    b.describe()
+                ),
+                None => "this package's image is still pulling; try again shortly".into(),
+            });
         }
     }
+    rebuild_if_gone(pg, sb, server, spec).await?;
     // The pull may have pinned a digest while we waited.
     let spec = match fresh_spec(pg, &server.id).await {
         Ok(Some(fresh)) => fresh,
@@ -991,6 +1012,7 @@ pub async fn pkg_call(
 /// and return the URL this api relays to (container DNS from the image or a
 /// devbox, the loopback publish on the host; `dials_by_name`).
 pub async fn ensure_http(
+    pg: &PgPool,
     sb: &SecretBox,
     server: &McpServer,
     spec: &PkgSpec,
@@ -1006,6 +1028,7 @@ pub async fn ensure_http(
     .map(|(out, _)| out.trim() == "true")
     .unwrap_or(false);
     if !running {
+        rebuild_if_gone(pg, sb, server, spec).await?;
         let _ =
             talaria_fleet_docker::docker(&["rm", "-f", &container], Duration::from_secs(30)).await;
         let sealed = match &server.env_enc {
@@ -1090,6 +1113,19 @@ pub async fn pull_and_pin(pg: &PgPool, server_id: &str, image: &str) {
             }
             Err(e) => ("error", None, Some(e)),
         };
+    write_pull(pg, server_id, state, error.as_deref(), digest.as_deref()).await;
+}
+
+/// Merge `pull: {state, error, digest}` (and a pinned digest) into the
+/// stored package document (raw-Value rule: read, modify, write — pg owns
+/// key order).
+async fn write_pull(
+    pg: &PgPool,
+    server_id: &str,
+    state: &str,
+    error: Option<&str>,
+    digest: Option<&str>,
+) {
     let row = sqlx::query_as::<_, (Option<Value>,)>(
         "select package from mcp_servers where id::text = $1",
     )
@@ -1098,16 +1134,14 @@ pub async fn pull_and_pin(pg: &PgPool, server_id: &str, image: &str) {
     .await
     .ok()
     .flatten();
-    // Merge into the stored document (raw-Value rule: read, modify, write —
-    // pg owns key order).
     if let Some((Some(mut package),)) = row {
         if let Some(obj) = package.as_object_mut() {
             obj.insert(
                 "pull".into(),
                 json!({ "state": state, "error": error, "digest": digest }),
             );
-            if let Some(d) = &digest {
-                obj.insert("imageDigest".into(), Value::String(d.clone()));
+            if let Some(d) = digest {
+                obj.insert("imageDigest".into(), Value::String(d.to_string()));
             }
         }
         let _ = sqlx::query(
@@ -1118,6 +1152,70 @@ pub async fn pull_and_pin(pg: &PgPool, server_id: &str, image: &str) {
         .execute(pg)
         .await;
     }
+}
+
+/// Build a repository install's image (install time, or a rebuild when the
+/// daemon lost it) — the build's counterpart of `pull_and_pin`, reporting
+/// through the same `pull.state` ("building", then "ready" or "error" with
+/// the build's last lines). A built image has no RepoDigest: its tag is
+/// already a function of the commit and the recipe. With `discover`, a
+/// successful build goes on to list the server's tools, which the install
+/// could not do while there was nothing to run.
+pub async fn build_and_pin(
+    pg: &PgPool,
+    sb: &SecretBox,
+    server_id: &str,
+    actor: &str,
+    discover: bool,
+) {
+    let Ok(Some(spec)) = fresh_spec(pg, server_id).await else {
+        return;
+    };
+    let Some(build) = spec.build else {
+        return;
+    };
+    write_pull(pg, server_id, "building", None, None).await;
+    let creds = talaria_apps::lifecycle::PlatformCredentials { pg, sb, actor };
+    match talaria_mcp_source::build_image(&creds, &build).await {
+        Ok(_) => {
+            write_pull(pg, server_id, "ready", None, None).await;
+            if discover && let Err(e) = crate::registry::refresh_mcp_tools(pg, sb, server_id).await
+            {
+                tracing::info!(
+                    "[mcp/pkg] discovery after building {}: {e}",
+                    build.describe()
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!("[mcp/pkg] building {} failed: {e}", build.describe());
+            write_pull(pg, server_id, "error", Some(&e), None).await;
+        }
+    }
+}
+
+/// A built image this daemon no longer has (pruned, or the deployment moved
+/// hosts) is rebuilt from its recipe in the background; the call that found
+/// it gone is told so rather than handed docker's "pull access denied".
+async fn rebuild_if_gone(
+    pg: &PgPool,
+    sb: &SecretBox,
+    server: &McpServer,
+    spec: &PkgSpec,
+) -> Result<(), String> {
+    let Some(build) = &spec.build else {
+        return Ok(());
+    };
+    if talaria_mcp_source::image_present(&spec.image).await {
+        return Ok(());
+    }
+    write_pull(pg, &server.id, "building", None, None).await;
+    let (pg, sb, id) = (pg.clone(), sb.clone(), server.id.clone());
+    tokio::spawn(async move { build_and_pin(&pg, &sb, &id, "talaria", false).await });
+    Err(format!(
+        "this server's image is gone from this host; rebuilding it from {} — try again in a few minutes",
+        build.describe()
+    ))
 }
 
 /// Desired-state pass: remove strays a previous api life left (stdio
@@ -1186,6 +1284,7 @@ pub async fn reconcile(pg: &PgPool) {
 pub async fn pkg_status(spec: &PkgSpec, server_name: &str) -> String {
     match spec.pull_state.as_str() {
         "pulling" => return "pulling".into(),
+        "building" => return "building".into(),
         "error" => return "error".into(),
         _ => {}
     }

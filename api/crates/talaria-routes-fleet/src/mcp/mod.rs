@@ -34,6 +34,7 @@ pub mod mcp_gw_server;
 pub mod mcp_health;
 pub mod mcp_icon;
 pub mod mcp_library;
+pub mod mcp_library_repo;
 pub mod mcp_oauth_callback;
 pub mod mcp_oauth_start;
 pub mod mcp_servers;
