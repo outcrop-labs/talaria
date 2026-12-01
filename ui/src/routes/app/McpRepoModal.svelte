@@ -243,7 +243,7 @@
 
       {#if resolving}
         <div class="flex items-center gap-2 font-sans text-[13px] leading-5 text-muted">
-          <WaitingMark site="mcp/repo" size={12} />
+          <WaitingMark site="mcp/search" size={12} />
           Reading the repository. This takes a few seconds.
         </div>
       {/if}

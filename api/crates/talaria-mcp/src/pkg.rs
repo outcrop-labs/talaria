@@ -1161,37 +1161,44 @@ async fn write_pull(
 /// already a function of the commit and the recipe. With `discover`, a
 /// successful build goes on to list the server's tools, which the install
 /// could not do while there was nothing to run.
-pub async fn build_and_pin(
-    pg: &PgPool,
-    sb: &SecretBox,
-    server_id: &str,
-    actor: &str,
+///
+/// Boxed, with its Send named: discovery can reach `rebuild_if_gone`, which
+/// spawns this very function, and a cycle of `async fn`s leaves the compiler
+/// unable to work out whether the spawned future is Send.
+pub fn build_and_pin<'a>(
+    pg: &'a PgPool,
+    sb: &'a SecretBox,
+    server_id: &'a str,
+    actor: &'a str,
     discover: bool,
-) {
-    let Ok(Some(spec)) = fresh_spec(pg, server_id).await else {
-        return;
-    };
-    let Some(build) = spec.build else {
-        return;
-    };
-    write_pull(pg, server_id, "building", None, None).await;
-    let creds = talaria_apps::lifecycle::PlatformCredentials { pg, sb, actor };
-    match talaria_mcp_source::build_image(&creds, &build).await {
-        Ok(_) => {
-            write_pull(pg, server_id, "ready", None, None).await;
-            if discover && let Err(e) = crate::registry::refresh_mcp_tools(pg, sb, server_id).await
-            {
-                tracing::info!(
-                    "[mcp/pkg] discovery after building {}: {e}",
-                    build.describe()
-                );
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        let Ok(Some(spec)) = fresh_spec(pg, server_id).await else {
+            return;
+        };
+        let Some(build) = spec.build else {
+            return;
+        };
+        write_pull(pg, server_id, "building", None, None).await;
+        let creds = talaria_apps::lifecycle::PlatformCredentials { pg, sb, actor };
+        match talaria_mcp_source::build_image(&creds, &build).await {
+            Ok(_) => {
+                write_pull(pg, server_id, "ready", None, None).await;
+                if discover
+                    && let Err(e) = crate::registry::refresh_mcp_tools(pg, sb, server_id).await
+                {
+                    tracing::info!(
+                        "[mcp/pkg] discovery after building {}: {e}",
+                        build.describe()
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!("[mcp/pkg] building {} failed: {e}", build.describe());
+                write_pull(pg, server_id, "error", Some(&e), None).await;
             }
         }
-        Err(e) => {
-            tracing::warn!("[mcp/pkg] building {} failed: {e}", build.describe());
-            write_pull(pg, server_id, "error", Some(&e), None).await;
-        }
-    }
+    })
 }
 
 /// A built image this daemon no longer has (pruned, or the deployment moved
