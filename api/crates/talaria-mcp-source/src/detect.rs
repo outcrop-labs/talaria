@@ -223,6 +223,42 @@ fn pick_script(scripts: &[String], name: Option<&str>) -> Option<(String, bool)>
     Some((pick.clone(), scripts.len() > 1))
 }
 
+/// Does a Dockerfile COPY or ADD from `folder` — the mark of one written to
+/// be built from the repository root? Only build-context sources count: a
+/// `--from=<stage>` copy names another stage's filesystem, and the
+/// destination is the image's, so `WORKDIR /app` or `COPY . /app` never
+/// makes a folder named `app` look like a root-context build.
+fn copies_from(dockerfile: &str, folder: &str) -> bool {
+    let joined = dockerfile.replace("\\\r\n", " ").replace("\\\n", " ");
+    joined.lines().any(|line| {
+        let line = line.trim();
+        let Some((word, rest)) = line.split_once(char::is_whitespace) else {
+            return false;
+        };
+        if !word.eq_ignore_ascii_case("COPY") && !word.eq_ignore_ascii_case("ADD") {
+            return false;
+        }
+        let rest = rest.trim();
+        let tokens: Vec<String> = if rest.starts_with('[') {
+            serde_json::from_str::<Vec<String>>(rest).unwrap_or_default()
+        } else {
+            rest.split_whitespace().map(str::to_string).collect()
+        };
+        if tokens.iter().any(|t| t.starts_with("--from")) {
+            return false;
+        }
+        let args: Vec<&String> = tokens.iter().filter(|t| !t.starts_with("--")).collect();
+        let Some((_, sources)) = args.split_last() else {
+            return false;
+        };
+        sources.iter().any(|s| {
+            let s = s.trim_matches(|c| c == '"' || c == '\'');
+            let s = s.strip_prefix("./").unwrap_or(s).trim_end_matches('/');
+            s == folder || s.starts_with(&format!("{folder}/"))
+        })
+    })
+}
+
 /// The base every non-server.json entry shares.
 fn entry(
     link: &RepoLink,
@@ -465,9 +501,9 @@ pub async fn detect(
             format!("{}/{file}", link.path)
         };
         // A monorepo's per-server Dockerfile is often written to be built
-        // from the repository root (`COPY src/<server> …`); one that names its
-        // own folder gets the root as its context.
-        let context = if !link.path.is_empty() && text.contains(&link.path) {
+        // from the repository root (`COPY src/<server> …`); one that copies
+        // from its own folder gets the root as its context.
+        let context = if !link.path.is_empty() && copies_from(&text, &link.path) {
             notes.push(format!(
                 "{rel} names its own folder, so it builds from the repository root"
             ));
@@ -853,6 +889,44 @@ mod tests {
         .unwrap();
         assert!(err.starts_with("o/r has no server.json"), "{err}");
         assert!(err.contains("no bin or main"), "{err}");
+    }
+
+    #[test]
+    fn only_a_copy_source_marks_a_root_context_dockerfile() {
+        // The archived reference servers: built from the repository root.
+        let root = "FROM node:22.12-alpine AS builder\nCOPY src/github /app\nCOPY tsconfig.json /tsconfig.json\nWORKDIR /app\n";
+        assert!(copies_from(root, "src/github"));
+        assert!(copies_from("ADD --chown=1000 ./src/x/ /srv\n", "src/x"));
+        assert!(copies_from(
+            "COPY [\"src/x/package.json\", \"/app/\"]\n",
+            "src/x"
+        ));
+        assert!(copies_from("COPY \\\n  src/x/a.txt \\\n  /app/\n", "src/x"));
+        // A folder named like the image's paths is not named by them.
+        let own = "FROM python:3.12\nWORKDIR /app\nCOPY . /app\nRUN pip install .\n";
+        assert!(!copies_from(own, "app"));
+        assert!(!copies_from(
+            "COPY --from=builder app/dist /app/dist\n",
+            "app"
+        ));
+        assert!(!copies_from("COPY apps/other /app\n", "app"));
+        assert!(!copies_from("RUN cp -r src/x /tmp\n", "src/x"));
+    }
+
+    #[tokio::test]
+    async fn a_folder_named_like_its_workdir_builds_from_itself() {
+        let f = found(
+            &Stub::default(),
+            &[(
+                "app/Dockerfile",
+                "FROM python:3.12\nWORKDIR /app\nCOPY . /app\n",
+            )],
+            "https://github.com/o/r/tree/main/app",
+        )
+        .await
+        .unwrap();
+        assert_eq!(build_of(&f).context, "app");
+        assert!(f.notes.is_empty(), "{:?}", f.notes);
     }
 
     #[test]

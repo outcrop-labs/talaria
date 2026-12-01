@@ -1173,6 +1173,9 @@ pub fn build_and_pin<'a>(
     discover: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
+        let Some(_building) = Building::claim(server_id) else {
+            return; // this api is already building it
+        };
         let Ok(Some(spec)) = fresh_spec(pg, server_id).await else {
             return;
         };
@@ -1199,6 +1202,72 @@ pub fn build_and_pin<'a>(
             }
         }
     })
+}
+
+/// The rows this api is building right now. A row that reads "building"
+/// and is not in here was left so by a previous life of the api (a restart
+/// or a deploy mid-build): `resume_builds` starts it again rather than let
+/// it read "building" forever.
+fn building() -> &'static Mutex<HashSet<String>> {
+    static BUILDING: LazyLock<Mutex<HashSet<String>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    &BUILDING
+}
+
+/// One row's claim on `building()`, released however the build ends.
+struct Building(String);
+
+impl Building {
+    fn claim(server_id: &str) -> Option<Building> {
+        let mut set = building().lock().unwrap_or_else(|p| p.into_inner());
+        set.insert(server_id.to_string())
+            .then(|| Building(server_id.to_string()))
+    }
+}
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        building()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Start again every build a previous life of this api left reading
+/// "building". The scheduled pass runs it (30 s after boot, then every
+/// 5 min); a row written in the last minute is skipped, since its own
+/// install is about to claim it.
+pub async fn resume_builds(pg: &PgPool, sb: &SecretBox) {
+    let rows: Vec<(String,)> = match sqlx::query_as(
+        "select id::text from mcp_servers \
+          where package->'build' is not null \
+            and package->'build' <> 'null'::jsonb \
+            and package->'pull'->>'state' = 'building' \
+            and updated_at < now() - interval '1 minute'",
+    )
+    .fetch_all(pg)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("[mcp/pkg] build resume read failed: {e}");
+            return;
+        }
+    };
+    for (id,) in rows {
+        let idle = !building()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&id);
+        if idle {
+            tracing::info!(
+                "[mcp/pkg] resuming the image build of {id}, left building by a previous api"
+            );
+            let (pg, sb) = (pg.clone(), sb.clone());
+            tokio::spawn(async move { build_and_pin(&pg, &sb, &id, "talaria", true).await });
+        }
+    }
 }
 
 /// A built image this daemon no longer has (pruned, or the deployment moved
@@ -1323,8 +1392,9 @@ pub async fn pkg_status(spec: &PkgSpec, server_name: &str) -> String {
 }
 
 /// The scheduled desired-state pass (5 min; per-instance — the containers
-/// being reconciled belong to this deployment's own daemon).
-pub fn register_pkg_reconcile_job(pg: PgPool) {
+/// being reconciled belong to this deployment's own daemon), and the builds
+/// a previous life of the api left half done (`resume_builds`).
+pub fn register_pkg_reconcile_job(pg: PgPool, sb: SecretBox) {
     talaria_scheduler::register_job(talaria_scheduler::JobSpec {
         name: talaria_scheduler::JobName::McpPkgReconcile,
         every_ms: 5 * 60_000,
@@ -1332,9 +1402,10 @@ pub fn register_pkg_reconcile_job(pg: PgPool) {
         max_run_ms: Some(60_000),
         per_instance: true,
         run: Arc::new(move || {
-            let pg = pg.clone();
+            let (pg, sb) = (pg.clone(), sb.clone());
             Box::pin(async move {
                 reconcile(&pg).await;
+                resume_builds(&pg, &sb).await;
                 Ok(None)
             })
         }),
