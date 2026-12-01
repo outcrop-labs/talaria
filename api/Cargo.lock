@@ -4116,6 +4116,7 @@ dependencies = [
  "talaria-mcp-oauth",
  "talaria-mcp-probe",
  "talaria-mcp-service",
+ "talaria-mcp-source",
  "talaria-model-access",
  "talaria-model-catalog",
  "talaria-model-efforts",
