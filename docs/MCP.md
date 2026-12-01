@@ -275,8 +275,12 @@ then asks the checkout how the server runs, and the first answer wins:
    pyproject's on PyPI, but only when the registry's `repository` / project URLs name *this*
    repository (a same-named package from elsewhere is reported and skipped). The version is
    the one the commit declares when the registry has it — a link to a tag installs that tag's
-   release — else the latest, with a note. Runs as a marketplace npm or PyPI package; nothing
-   is built.
+   release — else the latest, with a note. An older release installs as the registry resolves
+   it today, so a release whose dependencies were never bounded can fail to start (every 2025
+   `mcp-server-time` dies importing `mcp` 2.x); the resolver says so before the install, and
+   the card quotes the server's own error. Whose project it is reads from the release's
+   document and the project's latest one, since an old release may carry no project links.
+   Runs as a marketplace npm or PyPI package; nothing is built.
 3. **The repository's Dockerfile** (or Containerfile) in the linked folder. A monorepo
    Dockerfile that names its own folder (`COPY src/fs …`) builds from the repository root.
 4. **A generated container** — Node: install with the lockfile's manager (npm ci, pnpm, yarn),
@@ -303,7 +307,11 @@ the legacy builder refuses `RUN --mount`) — what the image *runs* gets every p
 posture regardless (below). A built image the daemon has lost (pruned, a moved deployment) is
 rebuilt from its recipe on the next spawn; that call is told so. A build an api restart cut
 short is started again by the package pass (`resume_builds`, 30 s after boot, then every 5 min).
-A newer commit is a new install.
+The api lists a built server's tools itself once the image is ready and leaves the verdict on
+the card; a server that dies at startup is quoted there in its own last stderr lines, with
+every sealed value it was given cut out. The image runs as uid 65534 on a read-only root like
+every package, so a Dockerfile that only works as root (an interpreter under `/root`) fails
+with "permission denied" in its own words. A newer commit is a new install.
 
 ## Health checks
 

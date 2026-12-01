@@ -139,7 +139,19 @@ where
     if let Some(v) = declared
         && let Some(doc) = lookup(Some(v.to_string())).await
     {
-        return Some((doc, lookup(None).await));
+        let latest = lookup(None).await;
+        // An older release installs as the registry resolves it TODAY: its
+        // own lower-bounded dependencies take whatever is newest, which an
+        // old release may not import (every 2025 mcp-server-time fails on
+        // mcp 2.x). Said before the install rather than learned after it.
+        if let Some(l) = latest.as_ref().and_then(&latest_version)
+            && l != v
+        {
+            notes.push(format!(
+                "{name} {v} is the release this commit declares; the latest is {l}. An older release's dependencies resolve against today's packages, so it may not start — the server card says why if it does not"
+            ));
+        }
+        return Some((doc, latest));
     }
     let latest = lookup(None).await?;
     if let (Some(v), Some(l)) = (declared, latest_version(&latest))
@@ -828,7 +840,14 @@ mod tests {
         .unwrap();
         let p = pinned.entry.package.unwrap();
         assert_eq!(p.version.as_deref(), Some("1.0.0"));
-        assert!(pinned.notes.is_empty(), "{:?}", pinned.notes);
+        assert!(
+            pinned
+                .notes
+                .iter()
+                .any(|n| n.contains("the latest is 2.0.0")),
+            "{:?}",
+            pinned.notes
+        );
         // A version npm never had: the latest, and the note that says so.
         let ahead = found(
             &stub,

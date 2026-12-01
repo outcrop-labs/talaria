@@ -1281,18 +1281,26 @@ impl Drop for Building {
     }
 }
 
+/// When this api process started (the package pass is registered at boot):
+/// a row last written before it was written by a previous life.
+static STARTED_MS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+
 /// Start again every build a previous life of this api left reading
 /// "building". The scheduled pass runs it (30 s after boot, then every
-/// 5 min); a row written in the last minute is skipped, since its own
-/// install is about to claim it.
+/// 5 min). A row last written before this process started is a previous
+/// life's, whatever its age; one written since then and within the last
+/// minute is skipped, since its own install is about to claim it.
 pub async fn resume_builds(pg: &PgPool, sb: &SecretBox) {
+    let started = *STARTED_MS.get_or_init(now_ms);
     let rows: Vec<(String,)> = match sqlx::query_as(
         "select id::text from mcp_servers \
           where package->'build' is not null \
             and package->'build' <> 'null'::jsonb \
             and package->'pull'->>'state' = 'building' \
-            and updated_at < now() - interval '1 minute'",
+            and (updated_at < to_timestamp($1::float8 / 1000) \
+                 or updated_at < now() - interval '1 minute')",
     )
+    .bind(started as f64)
     .fetch_all(pg)
     .await
     {
@@ -1442,6 +1450,7 @@ pub async fn pkg_status(spec: &PkgSpec, server_name: &str) -> String {
 /// being reconciled belong to this deployment's own daemon), and the builds
 /// a previous life of the api left half done (`resume_builds`).
 pub fn register_pkg_reconcile_job(pg: PgPool, sb: SecretBox) {
+    STARTED_MS.get_or_init(now_ms);
     talaria_scheduler::register_job(talaria_scheduler::JobSpec {
         name: talaria_scheduler::JobName::McpPkgReconcile,
         every_ms: 5 * 60_000,
