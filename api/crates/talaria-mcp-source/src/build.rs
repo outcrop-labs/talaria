@@ -304,6 +304,23 @@ pub fn python_dockerfile(script: &str, locked: bool) -> String {
 /// The generated Dockerfile's name inside the context.
 const GENERATED: &str = ".talaria-mcp.Dockerfile";
 
+/// Write the generated Dockerfile into the checkout. Whatever the
+/// repository put at that name goes first — unlinked, never written
+/// through: a symlink there would otherwise carry the write to wherever it
+/// points on this host.
+async fn write_generated(path: &Path, text: &str) -> std::io::Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut f = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await?;
+    tokio::io::AsyncWriteExt::write_all(&mut f, text.as_bytes()).await
+}
+
 // ── the build ───────────────────────────────────────────────────────────────
 
 /// One build at a time on this api: builds are heavy, rare, and two asking
@@ -368,29 +385,36 @@ pub async fn build_image(creds: &impl Credentials, b: &RepoBuild) -> Result<Stri
         // No .git in the context: a `COPY . .` has no business with it.
         let _ = remove_tree(&src.join(".git")).await;
         let context = src.join(&b.context);
+        if !crate::detect::within(&src, &context) {
+            return Err(format!("{} is not a folder inside {}", b.context, link.src.repo));
+        }
         let dockerfile = match b.recipe {
             Recipe::Dockerfile => src.join(b.dockerfile.as_deref().unwrap_or("Dockerfile")),
             Recipe::Node | Recipe::Python => {
                 let entry = b.entry.as_deref().unwrap_or_default();
                 let text = match b.recipe {
                     Recipe::Node => {
-                        let has_build = tokio::fs::read_to_string(context.join("package.json"))
-                            .await
-                            .ok()
+                        let manifest = context.join("package.json");
+                        let has_build = crate::detect::within(&src, &manifest)
+                            .then_some(manifest)
+                            .and_then(|m| std::fs::read_to_string(m).ok())
                             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
                             .is_some_and(|p| p.pointer("/scripts/build").is_some());
                         node_dockerfile(node_install(&context), has_build, entry)
                     }
-                    _ => python_dockerfile(entry, context.join("uv.lock").is_file()),
+                    _ => python_dockerfile(entry, {
+                        let lock = context.join("uv.lock");
+                        crate::detect::within(&src, &lock) && lock.is_file()
+                    }),
                 };
                 let path = context.join(GENERATED);
-                tokio::fs::write(&path, text)
+                write_generated(&path, &text)
                     .await
                     .map_err(|e| format!("writing the generated Dockerfile: {e}"))?;
                 path
             }
         };
-        if !dockerfile.is_file() {
+        if !crate::detect::within(&src, &dockerfile) || !dockerfile.is_file() {
             return Err(format!(
                 "{} has no {} at {}",
                 link.src.repo,
@@ -556,6 +580,27 @@ mod tests {
         assert_eq!(node_install(&dir), NodeInstall::NpmCi);
         std::fs::write(dir.join("pnpm-lock.yaml"), "").unwrap();
         assert_eq!(node_install(&dir), NodeInstall::Pnpm);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_generated_dockerfile_never_writes_through_a_symlink() {
+        let dir = scratch();
+        std::fs::create_dir_all(dir.join("ctx")).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "precious").unwrap();
+        let path = dir.join("ctx").join(GENERATED);
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        write_generated(&path, "FROM scratch\n").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "FROM scratch\n");
+        assert!(
+            !std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

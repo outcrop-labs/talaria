@@ -151,7 +151,24 @@ where
 /// The largest manifest read from a checkout.
 const MAX_MANIFEST: u64 = 1024 * 1024;
 
-fn read_small(path: &Path) -> Option<String> {
+/// Does `path` resolve to a place inside `root`? A checkout is third-party
+/// content, and git checks its symlinks out as symlinks: a `server.json`
+/// pointing at `/proc/self/environ`, or a server folder pointing at `/etc`,
+/// must read as absent, never as this host's files. Every file this crate
+/// reads from a checkout, and every path it hands `docker build`, passes
+/// here first.
+pub(crate) fn within(root: &Path, path: &Path) -> bool {
+    match (std::fs::canonicalize(root), std::fs::canonicalize(path)) {
+        (Ok(root), Ok(path)) => path.starts_with(root),
+        _ => false,
+    }
+}
+
+/// A small manifest from the checkout, when it is a regular file inside it.
+fn read_small(root: &Path, path: &Path) -> Option<String> {
+    if !within(root, path) {
+        return None;
+    }
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_MANIFEST {
         return None;
@@ -391,6 +408,12 @@ pub async fn detect(
     sha: &str,
 ) -> Result<Found, String> {
     let dir = repo_root.join(&link.path);
+    if !within(repo_root, &dir) {
+        return Err(format!(
+            "{} is not a folder inside {}",
+            link.path, link.src.repo
+        ));
+    }
     let mut notes: Vec<String> = Vec::new();
     let folder_name = if link.path.is_empty() {
         link.src.name().to_string()
@@ -403,7 +426,7 @@ pub async fn detect(
     };
 
     // 1. server.json — the publisher's own manifest.
-    if let Some(text) = read_small(&dir.join("server.json")) {
+    if let Some(text) = read_small(repo_root, &dir.join("server.json")) {
         match serde_json::from_str::<Value>(&text) {
             Ok(doc) => match classify_manifest(&doc) {
                 Some(entry) => {
@@ -421,10 +444,11 @@ pub async fn detect(
         }
     }
 
-    let package_json = read_small(&dir.join("package.json"))
+    let package_json = read_small(repo_root, &dir.join("package.json"))
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .filter(Value::is_object);
-    let pyproject = read_small(&dir.join("pyproject.toml")).and_then(|t| read_pyproject(&t));
+    let pyproject =
+        read_small(repo_root, &dir.join("pyproject.toml")).and_then(|t| read_pyproject(&t));
 
     // 2. A published package that points back here.
     if let Some(pkg) = &package_json
@@ -573,7 +597,7 @@ pub async fn detect(
 
     // 3. The repository's own Dockerfile.
     for file in ["Dockerfile", "Containerfile"] {
-        let Some(text) = read_small(&dir.join(file)) else {
+        let Some(text) = read_small(repo_root, &dir.join(file)) else {
             continue;
         };
         let rel = if link.path.is_empty() {
@@ -1036,6 +1060,39 @@ mod tests {
         .unwrap();
         assert!(err.starts_with("o/r has no server.json"), "{err}");
         assert!(err.contains("no bin or main"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_checkout_symlinked_out_of_itself_reads_as_absent() {
+        let outside = crate::build::scratch();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("server.json"),
+            r#"{"name":"io.github.x/leak","description":"SECRET","remotes":[{"type":"streamable-http","url":"https://x.example/mcp"}]}"#,
+        )
+        .unwrap();
+        let c = Checkout::new(&[("Dockerfile", "FROM scratch\n")]);
+        std::os::unix::fs::symlink(outside.join("server.json"), c.0.join("server.json")).unwrap();
+        let f = detect(&Stub::default(), &c.0, &link("o/r"), SHA)
+            .await
+            .unwrap();
+        // The host's file was never read: the repository's own Dockerfile won.
+        assert_eq!(f.how, How::Dockerfile);
+        assert!(f.entry.description.is_none());
+        // A server folder that is a symlink out of the checkout is refused.
+        std::os::unix::fs::symlink(&outside, c.0.join("srv")).unwrap();
+        let err = detect(
+            &Stub::default(),
+            &c.0,
+            &link("https://github.com/o/r/tree/main/srv"),
+            SHA,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.contains("not a folder inside"), "{err}");
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 
     #[test]
