@@ -35,6 +35,10 @@ COPY --from=docker.io/docker:cli /usr/local/bin/docker /usr/local/bin/docker
 # the former (the path the docs canonically bless).
 COPY --from=docker.io/docker:cli /usr/local/libexec/docker/cli-plugins/docker-compose \
      /usr/local/lib/docker/cli-plugins/docker-compose
+# buildx, so `docker build` (an MCP server installed from a repository) runs on
+# BuildKit rather than the legacy builder, which refuses `RUN --mount`.
+COPY --from=docker.io/docker:cli /usr/local/libexec/docker/cli-plugins/docker-buildx \
+     /usr/local/lib/docker/cli-plugins/docker-buildx
 
 # Bun, pinned to the repo's packageManager version, from the official debian
 # image — same glibc build the repo develops against, and node:22-bookworm-slim

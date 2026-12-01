@@ -111,13 +111,16 @@ LABEL org.opencontainers.image.title="Talaria" \
       org.opencontainers.image.created="${CREATED}"
 
 # docker CLI + compose v2: the app drives the host daemon through the mounted
-# socket (fleet render/up, docker exec for agent memory/media).
+# socket (fleet render/up, docker exec for agent memory/media). buildx: an MCP
+# server installed from a repository is built here (`docker build`), and the
+# CLI without its buildx plugin falls back to the legacy builder, which
+# refuses the `RUN --mount` most current Dockerfiles carry.
 # git: app installs (git clone from the marketplace). tzdata: the app renders
 # local times. libgcc + libstdc++: the bun binary links them (they come free
 # with the node-based build stages but not with bare alpine — same set the
 # oven/bun alpine image itself carries). Nothing else — every runtime
 # dependency is pure JS.
-RUN apk add --no-cache docker-cli docker-cli-compose git ca-certificates tzdata libgcc libstdc++
+RUN apk add --no-cache docker-cli docker-cli-compose docker-cli-buildx git ca-certificates tzdata libgcc libstdc++
 
 COPY --from=oven/bun:1.4.0-alpine /usr/local/bin/bun /usr/local/bin/bun
 # The api binary: server-entry.ts spawns it at boot (adopting any instance

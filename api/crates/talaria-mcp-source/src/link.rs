@@ -67,6 +67,14 @@ pub fn parse_link(raw: &str, git_ref: Option<&str>) -> Result<RepoLink, String> 
     };
     let url = url.split(['?', '#']).next().unwrap_or_default();
     let parsed = url::Url::parse(url).map_err(|_| format!("that is not a link: {SHAPE}"))?;
+    // Refused here, before the URL is rebuilt from its parts (which would
+    // drop the credential silently): a token belongs to the registered git
+    // host, never in a link that is recorded and shared.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "the link carries a credential: remove it — a private repository is read with the registered git host's login".into(),
+        );
+    }
     let host = parsed.host_str().unwrap_or_default().to_lowercase();
     let segments: Vec<&str> = parsed
         .path()
