@@ -57,10 +57,19 @@ pub struct Found {
 /// The package registries a checkout may publish to. Live: `LiveRegistries`;
 /// the tests stand in their own answers.
 pub trait Registries: Sync {
-    /// npm's manifest of the latest version of `name`, or None.
-    fn npm_latest(&self, name: &str) -> impl std::future::Future<Output = Option<Value>> + Send;
-    /// PyPI's JSON document for `name`, or None.
-    fn pypi(&self, name: &str) -> impl std::future::Future<Output = Option<Value>> + Send;
+    /// npm's manifest of `name` at `version` ("latest" for the latest), or
+    /// None.
+    fn npm(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> impl std::future::Future<Output = Option<Value>> + Send;
+    /// PyPI's JSON document for `name` (at `version` when given), or None.
+    fn pypi(
+        &self,
+        name: &str,
+        version: Option<&str>,
+    ) -> impl std::future::Future<Output = Option<Value>> + Send;
 }
 
 pub struct LiveRegistries;
@@ -83,16 +92,60 @@ async fn get_json(url: &str) -> Option<Value> {
 }
 
 impl Registries for LiveRegistries {
-    async fn npm_latest(&self, name: &str) -> Option<Value> {
+    async fn npm(&self, name: &str, version: &str) -> Option<Value> {
         get_json(&format!(
-            "https://registry.npmjs.org/{}/latest",
+            "https://registry.npmjs.org/{}/{version}",
             name.replace('/', "%2F")
         ))
         .await
     }
-    async fn pypi(&self, name: &str) -> Option<Value> {
-        get_json(&format!("https://pypi.org/pypi/{name}/json")).await
+    async fn pypi(&self, name: &str, version: Option<&str>) -> Option<Value> {
+        match version {
+            Some(v) => get_json(&format!("https://pypi.org/pypi/{name}/{v}/json")).await,
+            None => get_json(&format!("https://pypi.org/pypi/{name}/json")).await,
+        }
     }
+}
+
+/// A version string a manifest declares, as one that can sit in a registry
+/// URL: semver and PEP 440 characters only.
+fn version_ok(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 64
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'!'))
+}
+
+/// The registry's document for the version this commit declares, when the
+/// registry has it; else its latest, with the note that says so. A link to
+/// a tag means that tag's release, not whatever was published since.
+async fn declared_or_latest<F, Fut>(
+    lookup: F,
+    registry: &str,
+    name: &str,
+    declared: Option<&str>,
+    latest_version: impl Fn(&Value) -> Option<String>,
+    notes: &mut Vec<String>,
+) -> Option<Value>
+where
+    F: Fn(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Option<Value>>,
+{
+    let declared = declared.filter(|v| version_ok(v));
+    if let Some(v) = declared
+        && let Some(doc) = lookup(Some(v.to_string())).await
+    {
+        return Some(doc);
+    }
+    let latest = lookup(None).await?;
+    if let (Some(v), Some(l)) = (declared, latest_version(&latest))
+        && v != l
+    {
+        notes.push(format!(
+            "{registry} has no {name} {v}, the version this commit declares, so the latest published one, {l}, is installed"
+        ));
+    }
+    Some(latest)
 }
 
 /// The largest manifest read from a checkout.
@@ -181,6 +234,7 @@ fn clean_entry(path: &str) -> Option<String> {
 /// (PEP 621 `[project]`, else Poetry's `[tool.poetry]`).
 struct PyProject {
     name: Option<String>,
+    version: Option<String>,
     description: Option<String>,
     scripts: Vec<String>,
 }
@@ -206,6 +260,7 @@ fn read_pyproject(text: &str) -> Option<PyProject> {
     scripts.sort();
     Some(PyProject {
         name: field("name"),
+        version: field("version"),
         description: field("description"),
         scripts,
     })
@@ -377,7 +432,20 @@ pub async fn detect(
         && npm_name_ok(name)
         && pkg.get("private").and_then(Value::as_bool) != Some(true)
     {
-        match regs.npm_latest(name).await {
+        let declared = pkg.get("version").and_then(Value::as_str);
+        let found =
+            declared_or_latest(
+                |v: Option<String>| async move {
+                    regs.npm(name, v.as_deref().unwrap_or("latest")).await
+                },
+                "npm",
+                name,
+                declared,
+                |m| m.get("version").and_then(Value::as_str).map(str::to_string),
+                &mut notes,
+            )
+            .await;
+        match found {
             Some(manifest) => {
                 let repo = manifest
                     .get("repository")
@@ -423,7 +491,20 @@ pub async fn detect(
         && let Some(name) = py.name.as_deref()
         && pypi_name_ok(name)
     {
-        match regs.pypi(name).await {
+        let found = declared_or_latest(
+            |v: Option<String>| async move { regs.pypi(name, v.as_deref()).await },
+            "PyPI",
+            name,
+            py.version.as_deref(),
+            |d| {
+                d.pointer("/info/version")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            },
+            &mut notes,
+        )
+        .await;
+        match found {
             Some(doc) => {
                 let info = doc.get("info").cloned().unwrap_or(Value::Null);
                 let mut urls: Vec<&str> = info
@@ -617,12 +698,16 @@ mod tests {
         pypi: HashMap<String, Value>,
     }
 
+    // Keyed `name@version`, `name@latest` for npm's latest and PyPI's
+    // unversioned document.
     impl Registries for Stub {
-        async fn npm_latest(&self, name: &str) -> Option<Value> {
-            self.npm.get(name).cloned()
+        async fn npm(&self, name: &str, version: &str) -> Option<Value> {
+            self.npm.get(&format!("{name}@{version}")).cloned()
         }
-        async fn pypi(&self, name: &str) -> Option<Value> {
-            self.pypi.get(name).cloned()
+        async fn pypi(&self, name: &str, version: Option<&str>) -> Option<Value> {
+            self.pypi
+                .get(&format!("{name}@{}", version.unwrap_or("latest")))
+                .cloned()
         }
     }
 
@@ -688,10 +773,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tag_installs_the_release_it_declares_when_the_registry_has_it() {
+        let back = json!({"url": "git+https://github.com/o/r.git"});
+        let mut stub = Stub::default();
+        stub.npm.insert(
+            "w@1.0.0".into(),
+            json!({"version":"1.0.0","repository":back,"bin":"a.js"}),
+        );
+        stub.npm.insert(
+            "w@latest".into(),
+            json!({"version":"2.0.0","repository":back,"bin":"a.js"}),
+        );
+        let pinned = found(
+            &stub,
+            &[("package.json", r#"{"name":"w","version":"1.0.0"}"#)],
+            "o/r",
+        )
+        .await
+        .unwrap();
+        let p = pinned.entry.package.unwrap();
+        assert_eq!(p.version.as_deref(), Some("1.0.0"));
+        assert!(pinned.notes.is_empty(), "{:?}", pinned.notes);
+        // A version npm never had: the latest, and the note that says so.
+        let ahead = found(
+            &stub,
+            &[("package.json", r#"{"name":"w","version":"1.1.0"}"#)],
+            "o/r",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ahead.entry.package.unwrap().version.as_deref(),
+            Some("2.0.0")
+        );
+        assert!(
+            ahead.notes.iter().any(|n| n.contains("npm has no w 1.1.0")),
+            "{:?}",
+            ahead.notes
+        );
+        // PyPI the same way, from pyproject's version.
+        let mut stub = Stub::default();
+        let urls = json!({"Source": "https://github.com/o/r"});
+        stub.pypi.insert(
+            "t@2025.7.1".into(),
+            json!({"info":{"version":"2025.7.1","project_urls":urls}}),
+        );
+        stub.pypi.insert(
+            "t@latest".into(),
+            json!({"info":{"version":"2026.1.1","project_urls":urls}}),
+        );
+        let py =
+            "[project]\nname = \"t\"\nversion = \"2025.7.1\"\n[project.scripts]\nt = \"t:main\"\n";
+        let f = found(&stub, &[("pyproject.toml", py)], "o/r")
+            .await
+            .unwrap();
+        assert_eq!(f.how, How::Pypi);
+        assert_eq!(
+            f.entry.package.unwrap().version.as_deref(),
+            Some("2025.7.1")
+        );
+    }
+
+    #[tokio::test]
     async fn a_published_npm_package_that_points_back_runs_without_a_build() {
         let mut stub = Stub::default();
         stub.npm.insert(
-            "@o/weather-mcp".into(),
+            "@o/weather-mcp@latest".into(),
             json!({"version":"2.0.1","repository":{"url":"git+https://github.com/o/r.git"},"bin":{"weather-mcp":"dist/index.js"},"description":"Forecasts"}),
         );
         let f = found(
@@ -721,7 +868,7 @@ mod tests {
     async fn a_same_named_package_from_another_repository_is_not_used() {
         let mut stub = Stub::default();
         stub.npm.insert(
-            "weather".into(),
+            "weather@latest".into(),
             json!({"version":"9.9.9","repository":"github:squatter/weather","bin":"x.js"}),
         );
         let f = found(
@@ -751,7 +898,7 @@ mod tests {
     async fn a_pypi_project_in_a_monorepo_folder_points_back_through_its_tree_link() {
         let mut stub = Stub::default();
         stub.pypi.insert(
-            "mcp-server-fetch".into(),
+            "mcp-server-fetch@latest".into(),
             json!({"info":{"version":"2026.11.27","summary":"Fetch","project_urls":{"Repository":"https://github.com/modelcontextprotocol/servers/tree/main/src/fetch"}}}),
         );
         let py = "[project]\nname = \"mcp-server-fetch\"\n[project.scripts]\nmcp-server-fetch = \"mcp_server_fetch:main\"\n";

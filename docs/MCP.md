@@ -273,14 +273,17 @@ then asks the checkout how the server runs, and the first answer wins:
    publisher's packages or hosted endpoint, installed exactly as the marketplace entry would be.
 2. **A published package that points back** — package.json's name on npm (`/<name>/latest`) or
    pyproject's on PyPI, but only when the registry's `repository` / project URLs name *this*
-   repository (a same-named package from elsewhere is reported and skipped). Runs as a
-   marketplace npm or PyPI package; nothing is built.
+   repository (a same-named package from elsewhere is reported and skipped). The version is
+   the one the commit declares when the registry has it — a link to a tag installs that tag's
+   release — else the latest, with a note. Runs as a marketplace npm or PyPI package; nothing
+   is built.
 3. **The repository's Dockerfile** (or Containerfile) in the linked folder. A monorepo
    Dockerfile that names its own folder (`COPY src/fs …`) builds from the repository root.
 4. **A generated container** — Node: install with the lockfile's manager (npm ci, pnpm, yarn),
    run the `build` script when there is one, start package.json's `bin` (the one named like the
    package, else one with "mcp" in it) or `main`. Python: `uv tool install` the checkout and run
-   its console script (PEP 621 or Poetry).
+   its console script (PEP 621 or Poetry); a checkout with a `uv.lock` syncs exactly what it
+   locked (`uv sync --frozen`) instead.
 
 Every step passed over leaves a note (no package of that name, one that points elsewhere, which
 of several commands was picked) and the dialog shows them; a repository with nothing runnable is
@@ -295,10 +298,12 @@ it (`talaria-mcp-src/<repo>:<commit12>-<recipe hash>`), never from the body. The
 behind the POST's answer: `pull.state` reads `building`, then `ready` (and discovery runs, since
 the install could not ask a server that did not exist yet) or `error` with the build's last
 lines on the card. A build is a fresh fetch of that commit, one at a time per api, with the
-repository's own build steps and network — what the image *runs* gets every package's
+repository's own build steps and network, on BuildKit (the image carries the buildx plugin;
+the legacy builder refuses `RUN --mount`) — what the image *runs* gets every package's
 posture regardless (below). A built image the daemon has lost (pruned, a moved deployment) is
-rebuilt from its recipe on the next spawn; that call is told so. A newer commit is a new
-install.
+rebuilt from its recipe on the next spawn; that call is told so. A build an api restart cut
+short is started again by the package pass (`resume_builds`, 30 s after boot, then every 5 min).
+A newer commit is a new install.
 
 ## Health checks
 
