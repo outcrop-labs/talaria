@@ -90,7 +90,7 @@ pub fn parse_link(raw: &str, git_ref: Option<&str>) -> Result<RepoLink, String> 
             [_, _, "blob", ..] => {
                 return Err(format!("that links to a file — {SHAPE}, not a file in it"));
             }
-            _ => return Err(format!("{SHAPE}")),
+            _ => return Err(SHAPE.to_string()),
         }
     } else if let Some(at) = segments.iter().position(|s| *s == "-")
         && segments.get(at + 1) == Some(&"tree")
