@@ -318,7 +318,11 @@ async fn write_generated(path: &Path, text: &str) -> std::io::Result<()> {
         .create_new(true)
         .open(path)
         .await?;
-    tokio::io::AsyncWriteExt::write_all(&mut f, text.as_bytes()).await
+    use tokio::io::AsyncWriteExt;
+    f.write_all(text.as_bytes()).await?;
+    // tokio hands the write to a blocking thread; until the flush returns,
+    // `docker build` reading the file may find it empty.
+    f.flush().await
 }
 
 // ── the build ───────────────────────────────────────────────────────────────
