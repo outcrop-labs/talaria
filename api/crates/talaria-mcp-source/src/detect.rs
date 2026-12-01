@@ -118,7 +118,11 @@ fn version_ok(v: &str) -> bool {
 
 /// The registry's document for the version this commit declares, when the
 /// registry has it; else its latest, with the note that says so. A link to
-/// a tag means that tag's release, not whatever was published since.
+/// a tag means that tag's release, not whatever was published since. Beside
+/// a pinned release comes the project's latest document too: whose project
+/// it is reads from both, since an older release's own document may predate
+/// the project's links (PyPI's mcp-server-time 2025.7.1 carries no project
+/// URLs; its latest points at the repository).
 async fn declared_or_latest<F, Fut>(
     lookup: F,
     registry: &str,
@@ -126,7 +130,7 @@ async fn declared_or_latest<F, Fut>(
     declared: Option<&str>,
     latest_version: impl Fn(&Value) -> Option<String>,
     notes: &mut Vec<String>,
-) -> Option<Value>
+) -> Option<(Value, Option<Value>)>
 where
     F: Fn(Option<String>) -> Fut,
     Fut: std::future::Future<Output = Option<Value>>,
@@ -135,7 +139,7 @@ where
     if let Some(v) = declared
         && let Some(doc) = lookup(Some(v.to_string())).await
     {
-        return Some(doc);
+        return Some((doc, lookup(None).await));
     }
     let latest = lookup(None).await?;
     if let (Some(v), Some(l)) = (declared, latest_version(&latest))
@@ -145,7 +149,7 @@ where
             "{registry} has no {name} {v}, the version this commit declares, so the latest published one, {l}, is installed"
         ));
     }
-    Some(latest)
+    Some((latest, None))
 }
 
 /// The largest manifest read from a checkout.
@@ -470,11 +474,13 @@ pub async fn detect(
             )
             .await;
         match found {
-            Some(manifest) => {
-                let repo = manifest
-                    .get("repository")
-                    .and_then(|r| r.as_str().or_else(|| r.get("url").and_then(Value::as_str)))
-                    .unwrap_or_default();
+            Some((manifest, latest)) => {
+                let points = [Some(&manifest), latest.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m.get("repository"))
+                    .filter_map(|r| r.as_str().or_else(|| r.get("url").and_then(Value::as_str)))
+                    .any(|r| points_back(r, link));
                 let version = manifest
                     .get("version")
                     .and_then(Value::as_str)
@@ -483,7 +489,7 @@ pub async fn detect(
                     .get("bin")
                     .and_then(|b| pick_bin(b, name))
                     .is_some_and(|(bin, _, several)| !several || bin == unscoped(name));
-                if !points_back(repo, link) {
+                if !points {
                     notes.push(format!(
                         "npm has a package named {name}, but it does not point back to this repository, so it was not used"
                     ));
@@ -529,15 +535,19 @@ pub async fn detect(
         )
         .await;
         match found {
-            Some(doc) => {
+            Some((doc, latest)) => {
                 let info = doc.get("info").cloned().unwrap_or(Value::Null);
-                let mut urls: Vec<&str> = info
-                    .get("project_urls")
-                    .and_then(Value::as_object)
-                    .map(|m| m.values().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                if let Some(home) = info.get("home_page").and_then(Value::as_str) {
-                    urls.push(home);
+                let mut urls: Vec<&str> = Vec::new();
+                for i in [Some(&info), latest.as_ref().and_then(|l| l.get("info"))]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(m) = i.get("project_urls").and_then(Value::as_object) {
+                        urls.extend(m.values().filter_map(Value::as_str));
+                    }
+                    if let Some(home) = i.get("home_page").and_then(Value::as_str) {
+                        urls.push(home);
+                    }
                 }
                 let version = info
                     .get("version")
@@ -838,9 +848,12 @@ mod tests {
         // PyPI the same way, from pyproject's version.
         let mut stub = Stub::default();
         let urls = json!({"Source": "https://github.com/o/r"});
+        // The release's own document carries no links, as PyPI's
+        // mcp-server-time 2025.7.1 does not; the project's latest says whose
+        // it is.
         stub.pypi.insert(
             "t@2025.7.1".into(),
-            json!({"info":{"version":"2025.7.1","project_urls":urls}}),
+            json!({"info":{"version":"2025.7.1","project_urls":null}}),
         );
         stub.pypi.insert(
             "t@latest".into(),

@@ -736,14 +736,24 @@ async fn spawn_stdio_child(
         .stdout
         .take()
         .ok_or_else(|| "docker run gave no stdout".to_string())?;
+    // The child's last words: a server that dies before it answers the
+    // handshake is reported in its own (redacted) stderr, not as a bare
+    // "exited" — an image that assumes root says "permission denied" here.
+    let last_words: Arc<Mutex<std::collections::VecDeque<String>>> = Arc::default();
     if let Some(stderr) = child.stderr.take() {
         let log_prefix = format!("[talaria-mcp/{server_name}]");
+        let last_words = last_words.clone();
         tokio::spawn(async move {
             use tokio::io::AsyncBufReadExt;
             let mut lines = tokio::io::BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if !line.trim().is_empty() {
                     tracing::error!("{log_prefix} {}", line.trim());
+                    let mut words = last_words.lock().unwrap_or_else(|p| p.into_inner());
+                    if words.len() == 6 {
+                        words.pop_front();
+                    }
+                    words.push_back(line.trim().chars().take(300).collect());
                 }
             }
         });
@@ -825,12 +835,22 @@ async fn spawn_stdio_child(
     )
     .await?;
     if init.get("error").is_some() {
+        // Give the stderr reader a moment to catch the last line a dying
+        // process wrote.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let words: Vec<String> = last_words
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect();
         return Err(format!(
-            "package server refused the handshake: {}",
+            "package server refused the handshake: {}{}",
             init.get("error")
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
-                .unwrap_or("unknown error")
+                .unwrap_or("unknown error"),
+            said(&words, sealed)
         ));
     }
     // initialized is a notification — no reply to await.
@@ -843,6 +863,22 @@ async fn spawn_stdio_child(
     }
     *kid.initialize.write().await = Some(init);
     Ok(kid)
+}
+
+/// " — it said: …", the child's last stderr lines with every sealed value
+/// it was given cut out (a server that echoes its key must not put the key
+/// on the card), or nothing when it said nothing. Pure.
+fn said(words: &[String], sealed: &SealedDoc) -> String {
+    if words.is_empty() {
+        return String::new();
+    }
+    let mut text = words.join(" / ");
+    for secret in sealed.env.values().chain(sealed.args.values()) {
+        if secret.len() >= 4 {
+            text = text.replace(secret.as_str(), "<redacted>");
+        }
+    }
+    format!(" — it said: {text}")
 }
 
 async fn raw_request(
@@ -1415,6 +1451,22 @@ pub fn register_pkg_reconcile_job(pg: PgPool, sb: SecretBox) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dying_package_is_quoted_without_its_secrets() {
+        let mut sealed = SealedDoc::default();
+        sealed.env.insert("API_KEY".into(), "sk-live-123456".into());
+        sealed.args.insert(0, "abc".into()); // too short to redact safely
+        let words = vec![
+            "using key sk-live-123456".to_string(),
+            "exec /app/.venv/bin/srv: permission denied".to_string(),
+        ];
+        assert_eq!(
+            said(&words, &sealed),
+            " — it said: using key <redacted> / exec /app/.venv/bin/srv: permission denied"
+        );
+        assert_eq!(said(&[], &sealed), "");
+    }
 
     fn spec_json(kind: &str, transport: &str) -> Value {
         json!({
