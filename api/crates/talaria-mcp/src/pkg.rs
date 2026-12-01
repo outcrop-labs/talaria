@@ -1223,13 +1223,24 @@ pub fn build_and_pin<'a>(
         match talaria_mcp_source::build_image(&creds, &build).await {
             Ok(_) => {
                 write_pull(pg, server_id, "ready", None, None).await;
-                if discover
-                    && let Err(e) = crate::registry::refresh_mcp_tools(pg, sb, server_id).await
-                {
-                    tracing::info!(
-                        "[mcp/pkg] discovery after building {}: {e}",
-                        build.describe()
-                    );
+                // The install could not list tools while there was nothing
+                // to run; this is that listing. Its verdict goes on the row,
+                // since nobody is waiting on this call to read it.
+                if discover {
+                    use crate::registry::{ProbeState, record_probe};
+                    match crate::registry::refresh_mcp_tools(pg, sb, server_id).await {
+                        Ok(tools) => {
+                            let detail = format!("{} tool(s)", tools.len());
+                            record_probe(pg, server_id, ProbeState::Ok, &detail).await;
+                        }
+                        Err(e) => {
+                            tracing::info!(
+                                "[mcp/pkg] discovery after building {}: {e}",
+                                build.describe()
+                            );
+                            record_probe(pg, server_id, ProbeState::Error, &e).await;
+                        }
+                    }
                 }
             }
             Err(e) => {
