@@ -37,6 +37,29 @@ pub struct Resolved {
     pub entry: LibraryServer,
 }
 
+/// git's own refusal, with what it means when the words alone do not say:
+/// GitHub answers a repository that does not exist exactly as it answers a
+/// private one, by asking for a login no one is there to type.
+fn explain_fetch(err: &str, link: &RepoLink) -> String {
+    if err.contains("could not read Username")
+        || err.contains("Repository not found")
+        || err.contains("Authentication failed")
+    {
+        format!(
+            "{err} — {} does not exist, or it is private and no git host registered under Admin → Git hosts can read it",
+            link.src.repo
+        )
+    } else if err.contains("couldn't find remote ref") {
+        format!(
+            "{err} — {} has no branch, tag or commit named {}",
+            link.src.repo,
+            link.git_ref.as_deref().unwrap_or("HEAD")
+        )
+    } else {
+        err.to_string()
+    }
+}
+
 /// Fetch the linked repository at its ref and ask it how it runs. Errors are
 /// the sentence to show: git's own when the fetch fails, the list of what was
 /// looked for when nothing runnable was found.
@@ -54,7 +77,9 @@ pub async fn resolve(
             .await
             .map_err(|e| format!("scratch directory: {e}"))?;
         let src = dir.join("src");
-        let sha = fetch_into(&src, &link.src, link.git_ref.as_deref(), &auth).await?;
+        let sha = fetch_into(&src, &link.src, link.git_ref.as_deref(), &auth)
+            .await
+            .map_err(|e| explain_fetch(&e, &link))?;
         let root = src.join(&link.path);
         if !root.is_dir() {
             return Err(format!(
@@ -84,4 +109,38 @@ pub async fn resolve(
         notes,
         entry: found.entry,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_refusals_keep_gits_words_and_say_what_they_mean() {
+        let link = parse_link("https://github.com/o/gone/tree/nope", None).unwrap();
+        let missing = explain_fetch(
+            "git fetch failed: fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+            &link,
+        );
+        assert!(
+            missing.starts_with("git fetch failed: fatal: could not read Username"),
+            "{missing}"
+        );
+        assert!(
+            missing.contains("o/gone does not exist, or it is private"),
+            "{missing}"
+        );
+        let no_ref = explain_fetch(
+            "git fetch failed: fatal: couldn't find remote ref nope",
+            &link,
+        );
+        assert!(
+            no_ref.ends_with("o/gone has no branch, tag or commit named nope"),
+            "{no_ref}"
+        );
+        assert_eq!(
+            explain_fetch("git fetch failed: timed out", &link),
+            "git fetch failed: timed out"
+        );
+    }
 }
