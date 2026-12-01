@@ -6130,6 +6130,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "talaria-agent-auth",
+ "talaria-apps",
  "talaria-fleet-docker",
  "talaria-fleet-layout",
  "talaria-gateway",
@@ -6140,6 +6141,7 @@ dependencies = [
  "talaria-mcp-jsonrpc",
  "talaria-mcp-oauth",
  "talaria-mcp-service",
+ "talaria-mcp-source",
  "talaria-notify",
  "talaria-realtime",
  "talaria-safe-fetch",
@@ -6263,6 +6265,24 @@ dependencies = [
  "talaria-fleet-layout",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "talaria-mcp-source"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "talaria-apps",
+ "talaria-fleet-docker",
+ "talaria-mcp-library",
+ "talaria-safe-fetch",
+ "tokio",
+ "toml_edit",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]

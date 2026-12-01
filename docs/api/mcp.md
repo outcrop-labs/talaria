@@ -7,7 +7,7 @@
 > The **Returns** column is the first success-shaped `json!({…})` literal and is heuristic —
 > `…` means the shape is not a literal in source.
 
-17 routes.
+18 routes.
 
 | Route | Method | Auth |
 | :--- | :--- | :--- |
@@ -24,6 +24,7 @@
 | [`/api/mcp/library/featured`](#apimcplibraryfeatured) | GET | `admin` |
 | [`/api/mcp/library/featured`](#apimcplibraryfeatured) | PUT | `admin` |
 | [`/api/mcp/library/liveness`](#apimcplibraryliveness) | POST | `admin` |
+| [`/api/mcp/library/repo`](#apimcplibraryrepo) | POST | `admin` |
 | [`/api/mcp/library/sync`](#apimcplibrarysync) | POST | `session` + `perm:agents.manage` |
 | [`/api/mcp/oauth/callback`](#apimcpoauthcallback) | GET | `session` + `perm:agents.manage` |
 | [`/api/mcp/oauth/start`](#apimcpoauthstart) | GET | `session` + `perm:agents.manage` |
@@ -176,6 +177,27 @@ Source: [`api/crates/talaria-routes-fleet/src/mcp/mcp_library.rs`](../../api/cra
 | Method | Auth | Body | Returns | Status | Flags |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | POST | `admin` | — | `{ok, running, catalog}` | 200 | — |
+
+## `/api/mcp/library/repo`
+
+Source: [`api/crates/talaria-routes-fleet/src/mcp/mcp_library_repo.rs`](../../api/crates/talaria-routes-fleet/src/mcp/mcp_library_repo.rs)
+
+> /api/mcp/library/repo.
+> POST → admin: read a repository link and answer the shelf entry that
+> installs it (`talaria_mcp_source`). `url` is a repository (or a folder in
+> one — `…/tree/<ref>/<folder>`), as a browser, a README or `owner/repo`
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| POST | `admin` | [body](#post-apimcplibraryrepo-body) | `{repo, entry}` | 200, 400 | — |
+
+### POST `/api/mcp/library/repo` body
+
+| field | schema | notes |
+| :--- | :--- | :--- |
+| `url` | `string trimmed(1, 500)` |  |
+| `ref` | `string?(200)` |  |
 
 ## `/api/mcp/library/sync`
 

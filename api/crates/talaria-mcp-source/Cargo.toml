@@ -1,0 +1,26 @@
+[package]
+name = "talaria-mcp-source"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+talaria-apps = { workspace = true }
+talaria-fleet-docker = { workspace = true }
+talaria-mcp-library = { workspace = true }
+talaria-safe-fetch = { workspace = true }
+tokio = { workspace = true }
+toml_edit = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

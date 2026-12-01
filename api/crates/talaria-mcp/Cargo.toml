@@ -26,6 +26,8 @@ talaria-google-mcp = { workspace = true }
 talaria-mcp-jsonrpc = { workspace = true }
 talaria-mcp-oauth = { workspace = true }
 talaria-mcp-service = { workspace = true }
+talaria-mcp-source = { workspace = true }
+talaria-apps = { workspace = true }
 talaria-safe-fetch = { workspace = true }
 talaria-scheduler = { workspace = true }
 talaria-secretbox = { workspace = true }

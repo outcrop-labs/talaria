@@ -859,7 +859,7 @@ pub async fn register_all(state: &AppState, run: Arc<RunDeps>, rt: RealtimeDeps,
     // rebuilt daily). Optional like the MCP mirror: its absence is a slower
     // first marketplace open, which nudges its own sync.
     talaria_skills_marketplace::register_skills_index_refresh_job(state.pg.clone());
-    talaria_mcp::pkg::register_pkg_reconcile_job(state.pg.clone());
+    talaria_mcp::pkg::register_pkg_reconcile_job(state.pg.clone(), sb.clone());
     talaria_mcp::calls::register_mcp_calls_prune_job(state.pg.clone());
     talaria_mcp::health::register_mcp_health_job(state.pg.clone(), sb.clone(), rt.clone());
     talaria_update_job::register_update_check_job(Arc::new(talaria_update_job::UpdateDeps {

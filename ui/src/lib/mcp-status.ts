@@ -41,6 +41,7 @@ export type StatusKind =
   | 'disabled'
   | 'app-off'
   | 'pulling'
+  | 'building'
   | 'image-failed'
   | 'needs-oauth-app'
   | 'reconnect'
@@ -72,6 +73,13 @@ const chip = (
   action: ServerStatus['action'] = null,
 ): ServerStatus => ({ kind, label, tone, detail, action })
 
+/** The pull's (or a repository build's) own failure, from the stored package
+ *  document — the reason the card shows when discovery never ran. */
+function pullError(pkg: unknown): string | null {
+  const err = (pkg as { pull?: { error?: unknown } } | null)?.pull?.error
+  return typeof err === 'string' && err ? err : null
+}
+
 /** The verdict, most blocking first: lifecycle, then the auth it cannot do
  *  without, then what the last discovery found, then the good news. */
 export function serverStatus(s: StatusInput): ServerStatus {
@@ -80,7 +88,13 @@ export function serverStatus(s: StatusInput): ServerStatus {
   // the grants wait for the app.
   if (s.appOff) return chip('app-off', 'App is off', 'muted', s.appOff)
   if (s.pkgStatus === 'pulling') return chip('pulling', 'Starting', 'muted')
-  if (s.pkgStatus === 'error') return chip('image-failed', 'Could not start', 'danger', s.probe?.detail ?? null)
+  // A repository install's image, building on this instance from source:
+  // minutes rather than a pull's seconds, and the api discovers the tools
+  // when it is done.
+  if (s.pkgStatus === 'building') {
+    return chip('building', 'Building', 'muted', 'Building the image from the repository on this instance. Tools appear when it is done.')
+  }
+  if (s.pkgStatus === 'error') return chip('image-failed', 'Could not start', 'danger', s.probe?.detail ?? pullError(s.package))
   const internal = s.builtin || !!s.appSlug
   if (s.oauthEnabled && s.authMode === 'org' && !s.orgConnected) {
     // Connected once, refused since. The word and the colour are the ones a

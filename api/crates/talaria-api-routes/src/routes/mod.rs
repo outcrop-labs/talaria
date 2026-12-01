@@ -1860,6 +1860,10 @@ pub fn router(state: AppState) -> Router {
             post(talaria_routes_fleet::mcp::mcp_library::liveness).fallback(|| async { method_not_allowed("POST") }),
         )
         .route(
+            "/api/mcp/library/repo",
+            post(talaria_routes_fleet::mcp::mcp_library_repo::post).fallback(|| async { method_not_allowed("POST") }),
+        )
+        .route(
             "/api/mcp/library/featured",
             get(talaria_routes_fleet::mcp::mcp_library::featured_get)
                 .put(talaria_routes_fleet::mcp::mcp_library::featured_put)

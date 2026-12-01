@@ -48,6 +48,19 @@
   const sans = useUiVoice() === 'sans'
   const isPkg = $derived(!!l.package)
   const pkg = $derived(l.package)
+  /** A repository install builds its image here rather than pulling one: say
+   *  from what, at which commit, and that the repository's own build steps
+   *  run on this deployment. */
+  const buildLine = $derived.by(() => {
+    const b = pkg?.build
+    if (!b) return null
+    const at = `${b.url}${b.path ? ` (${b.path})` : ''} at ${b.sha.slice(0, 7)}`
+    const how =
+      b.recipe === 'dockerfile'
+        ? `its Dockerfile${b.dockerfile ? ` (${b.dockerfile})` : ''}`
+        : `a ${b.recipe === 'node' ? 'Node' : 'Python'} container Talaria writes for it${b.entry ? `, running ${b.entry}` : ''}`
+    return `The image is built on this deployment from ${at}, with ${how}. The repository's own build steps run during the build.`
+  })
 
   let authMode = $state<'org' | 'per-user'>('org')
   const fields = $derived(isPkg ? headerFieldsOver(pkg!.declaredEnv) : l.requiredHeaders.flatMap((h) => headerFields(h)))
@@ -170,7 +183,7 @@
 {#snippet actions()}
   <Button size="sm" variant="ghost" onclick={onCancel}>Cancel</Button>
   <Button size="sm" disabled={busy || blocked} onclick={submit}>
-    {busy ? 'Installing' : isPkg ? 'Install package' : 'Add to org'}
+    {busy ? 'Installing' : pkg?.build ? 'Build and install' : isPkg ? 'Install package' : 'Add to org'}
   </Button>
 {/snippet}
 
@@ -192,6 +205,7 @@
             Installing runs the publisher's code in a locked-down container on your deployment, with the credentials you enter here. Only an admin can install one.
           </span>
         </label>
+        {#if buildLine}<p class="font-sans text-[13px] leading-5 text-muted">{buildLine}</p>{/if}
         {#if fields.length === 0 && argFields.length === 0}
           <p class="font-sans text-[13px] leading-5 text-muted">This package asks for no credentials.</p>
         {/if}
@@ -249,6 +263,7 @@
             </span>
           </label>
         </div>
+        {#if buildLine}<p class="mt-3 font-sans text-xs text-muted">{buildLine}</p>{/if}
         {#if fields.length === 0 && argFields.length === 0}
           <p class="mt-3 font-sans text-xs text-muted">This package declares no credentials — nothing to enter.</p>
         {/if}

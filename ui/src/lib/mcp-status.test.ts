@@ -33,6 +33,15 @@ describe('serverStatus', () => {
     expect(serverStatus(row({ package: {}, pkgStatus: 'error' })).tone).toBe('danger')
   })
 
+  it('a repository build reads as building, and its failure says why', () => {
+    expect(serverStatus(row({ package: {}, pkgStatus: 'building' }))).toMatchObject({ kind: 'building', label: 'Building', tone: 'muted' })
+    expect(serverStatus(row({ enabled: false, package: {}, pkgStatus: 'building' })).kind).toBe('disabled')
+    const why = 'docker build failed: npm ERR! missing script: build'
+    expect(serverStatus(row({ package: { pull: { state: 'error', error: why } }, pkgStatus: 'error' })).detail).toBe(why)
+    // Discovery's own words, when it ran, still come first.
+    expect(serverStatus(row({ package: { pull: { error: why } }, pkgStatus: 'error', probe: { state: 'error', detail: 'exited', at: '' } })).detail).toBe('exited')
+  })
+
   it('an app server whose app cannot serve says so, after the admin’s own switch', () => {
     const why = 'the app failed to build or load: mcp.ts: SyntaxError'
     const off = serverStatus(row({ appSlug: 'crm', appOff: why, probe: { state: 'error', detail: '1 tool; 1 left out', at: '' } }))

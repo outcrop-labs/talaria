@@ -1,4 +1,4 @@
-// The MCP engine family — registry, gateway jsonrpc, oauth, library, icons, probe, service, packages.
+// The MCP engine family — registry, gateway jsonrpc, oauth, library, icons, probe, service, packages, repository installs.
 pub use talaria_mcp::calls;
 pub use talaria_mcp::google;
 pub use talaria_mcp::health;
@@ -13,3 +13,4 @@ pub use talaria_mcp_library as library;
 pub use talaria_mcp_oauth as oauth;
 pub use talaria_mcp_probe as probe;
 pub use talaria_mcp_service as service;
+pub use talaria_mcp_source as source;
