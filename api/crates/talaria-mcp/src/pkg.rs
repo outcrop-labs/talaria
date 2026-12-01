@@ -931,19 +931,78 @@ async fn fresh_spec(pg: &PgPool, server_id: &str) -> Result<Option<PkgSpec>, Str
     Ok(row.and_then(|(p,)| p).as_ref().and_then(PkgSpec::of))
 }
 
+/// One first spawn per server at a time. A child joins `children()` only
+/// once its handshake answers, and a slow start (npx fetching a package, a
+/// built image's first run on a busy disk) outlasts the respawn debounce: a
+/// second caller in that window ran its own `docker rm -f` + `docker run` on
+/// the same container name, and the two killed each other. Now the second
+/// caller waits for the first spawn and takes its child.
+fn spawn_lock(server_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    LOCKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(server_name.to_string())
+        .or_default()
+        .clone()
+}
+
+/// The servers whose first spawn is in flight — their containers exist
+/// before their child joins `children()`, and `reconcile` must not take
+/// them for strays and remove them mid-handshake.
+fn spawning() -> &'static Mutex<HashSet<String>> {
+    static SPAWNING: LazyLock<Mutex<HashSet<String>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    &SPAWNING
+}
+
+/// One server's mark in `spawning()`, cleared however the spawn ends.
+struct Spawning(String);
+
+impl Spawning {
+    fn mark(server_name: &str) -> Spawning {
+        spawning()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(server_name.to_string());
+        Spawning(server_name.to_string())
+    }
+}
+
+impl Drop for Spawning {
+    fn drop(&mut self) {
+        spawning()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
+}
+
+fn live_child(server_name: &str) -> Option<Arc<PkgChild>> {
+    children()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(server_name)
+        .cloned()
+}
+
 async fn ensure_child(
     pg: &PgPool,
     sb: &SecretBox,
     server: &McpServer,
     spec: &PkgSpec,
 ) -> Result<Arc<PkgChild>, String> {
-    if let Some(kid) = children()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&server.name)
-    {
-        return Ok(kid.clone());
+    if let Some(kid) = live_child(&server.name) {
+        return Ok(kid);
     }
+    let lock = spawn_lock(&server.name);
+    let _one = lock.lock().await;
+    // Spawned by the caller this one waited on.
+    if let Some(kid) = live_child(&server.name) {
+        return Ok(kid);
+    }
+    let _spawning = Spawning::mark(&server.name);
     {
         let mut ms = spawn_ms().lock().unwrap_or_else(|p| p.into_inner());
         let last = *ms.get(&server.name).unwrap_or(&0);
@@ -1366,13 +1425,21 @@ pub async fn reconcile(pg: &PgPool) {
             return;
         }
     };
-    // Containers still wanted: live stdio children, or enabled http rows.
+    // Containers still wanted: live stdio children, children still in their
+    // first handshake, or enabled http rows.
     let mut wanted: std::collections::HashSet<String> = children()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .keys()
         .map(|n| container_name(n))
         .collect();
+    wanted.extend(
+        spawning()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|n| container_name(n)),
+    );
     for (name, enabled, package) in &rows {
         let Some(spec) = package.as_ref().and_then(PkgSpec::of) else {
             continue;
@@ -1471,6 +1538,23 @@ pub fn register_pkg_reconcile_job(pg: PgPool, sb: SecretBox) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_second_first_call_waits_for_the_spawn_in_flight() {
+        let lock = spawn_lock("race-probe");
+        let held = lock.clone().lock_owned().await;
+        // The same server's lock is the same lock; another server's is not.
+        assert!(spawn_lock("race-probe").try_lock().is_err());
+        assert!(spawn_lock("race-other").try_lock().is_ok());
+        drop(held);
+        assert!(spawn_lock("race-probe").try_lock().is_ok());
+        // A spawn in flight is spared by reconcile until it settles.
+        {
+            let _mark = Spawning::mark("race-probe");
+            assert!(spawning().lock().unwrap().contains("race-probe"));
+        }
+        assert!(!spawning().lock().unwrap().contains("race-probe"));
+    }
 
     #[test]
     fn a_dying_package_is_quoted_without_its_secrets() {
