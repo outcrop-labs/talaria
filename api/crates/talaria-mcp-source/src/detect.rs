@@ -554,9 +554,10 @@ pub async fn detect(
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 // `uv tool run <name>` runs the executable named like the
-                // package; a differently named script needs a build.
-                let runnable =
-                    py.scripts.is_empty() || py.scripts.iter().any(|s| pep503(s) == pep503(name));
+                // package: a project that declares none (a library, or a
+                // server run as `python -m`) has nothing for it to run, and a
+                // differently named script needs a build.
+                let runnable = py.scripts.iter().any(|s| pep503(s) == pep503(name));
                 if !urls.iter().any(|u| points_back(u, link)) {
                     notes.push(format!(
                         "PyPI has a project named {name}, but it does not point back to this repository, so it was not used"
@@ -1005,6 +1006,27 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(build_of(&own).context, "src/fetch");
+    }
+
+    #[tokio::test]
+    async fn a_pypi_project_without_its_command_is_not_handed_to_uvx() {
+        let mut stub = Stub::default();
+        stub.pypi.insert(
+            "lib@latest".into(),
+            json!({"info":{"version":"1.0.0","project_urls":{"Source":"https://github.com/o/r"}}}),
+        );
+        let err = found(
+            &stub,
+            &[("pyproject.toml", "[project]\nname = \"lib\"\n")],
+            "o/r",
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            err.contains("the PyPI project lib has no command named lib"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
