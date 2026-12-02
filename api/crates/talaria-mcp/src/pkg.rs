@@ -779,6 +779,28 @@ fn spawn_ms() -> &'static Mutex<HashMap<String, (u64, String)>> {
     &MS
 }
 
+/// Remove a package container and wait until its name is free. A `--rm`
+/// container whose client just went away is already being removed by the
+/// daemon: a `docker rm -f` then answers "removal already in progress" at
+/// once, and a `docker run` with the same name in that window fails with
+/// "Conflict. The container name … is already in use". Waits at most 15 s.
+async fn remove_container(name: &str) {
+    let _ = talaria_fleet_docker::docker(&["rm", "-f", name], Duration::from_secs(30)).await;
+    for _ in 0..60 {
+        let gone = talaria_fleet_docker::docker(
+            &["inspect", "-f", "{{.Id}}", name],
+            Duration::from_secs(10),
+        )
+        .await
+        .is_err();
+        if gone {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    tracing::warn!("[mcp/pkg] {name} was still there 15 s after its removal");
+}
+
 /// Take `kid` out of service: out of the live map (only if it is still the
 /// one there) and its container removed. Its reader then sees EOF and fails
 /// what it had in flight.
@@ -793,7 +815,7 @@ async fn retire_child(server_name: &str, kid: &Arc<PkgChild>) {
         }
     }
     let container = container_name(server_name);
-    let _ = talaria_fleet_docker::docker(&["rm", "-f", &container], Duration::from_secs(30)).await;
+    remove_container(&container).await;
 }
 
 fn rpc_error(code: i64, message: &str, id: Value) -> Value {
@@ -813,7 +835,7 @@ async fn spawn_stdio_child(
 ) -> Result<Arc<PkgChild>, String> {
     let container = container_name(server_name);
     // A stray from a previous api life would steal the name.
-    let _ = talaria_fleet_docker::docker(&["rm", "-f", &container], Duration::from_secs(30)).await;
+    remove_container(&container).await;
     let dns = pinned_dns().await;
     let argv = pkg_argv(spec, sealed, &container, &dns, None, &owner_labels())?;
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -1280,9 +1302,7 @@ pub async fn ensure_http(
                 );
             }
             rebuild_if_gone(pg, sb, server, &fresh).await?;
-            let _ =
-                talaria_fleet_docker::docker(&["rm", "-f", &container], Duration::from_secs(30))
-                    .await;
+            remove_container(&container).await;
             let sealed = match &env_enc {
                 Some(enc) => SealedDoc::open(sb, enc).unwrap_or_default(),
                 None => SealedDoc::default(),
@@ -1362,7 +1382,7 @@ pub async fn stop_pkg(server_name: &str) {
         .unwrap_or_else(|p| p.into_inner())
         .remove(server_name);
     let container = container_name(server_name);
-    let _ = talaria_fleet_docker::docker(&["rm", "-f", &container], Duration::from_secs(30)).await;
+    remove_container(&container).await;
 }
 
 /// How long a heartbeat may go unrenewed before the work it stood for is
