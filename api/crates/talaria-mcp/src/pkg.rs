@@ -31,7 +31,7 @@
 // socket), a publish may only bind loopback, and `--mount`/`--add-host`
 // are refused outright (`check_run_flag`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -1940,7 +1940,7 @@ pub async fn gc_images(pg: &PgPool) {
             "--filter",
             &instance_filter,
             "--format",
-            "{{.Repository}}:{{.Tag}}\t{{.ID}}\t{{.Labels}}",
+            "{{.Repository}}:{{.Tag}}\t{{.ID}}",
         ],
         Duration::from_secs(30),
     )
@@ -1952,6 +1952,28 @@ pub async fn gc_images(pg: &PgPool) {
             return;
         }
     };
+    // `docker images` has no labels column: when each was built comes from
+    // one inspect of the images listed.
+    let ids: BTreeSet<&str> = listing
+        .lines()
+        .filter_map(|l| l.split('\t').nth(1))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let format = format!("{{{{.Id}}}}\t{{{{index .Config.Labels \"{LABEL_BUILT}\"}}}}");
+    let mut args = vec!["image", "inspect", "--format", format.as_str()];
+    args.extend(ids.iter().copied());
+    let inspected = match talaria_fleet_docker::docker(&args, Duration::from_secs(30)).await {
+        Ok((out, _)) => out,
+        Err(e) => {
+            tracing::warn!("[mcp/pkg] image sweep inspect failed: {e}");
+            return;
+        }
+    };
+    let listing = with_built_labels(&listing, &inspected);
     for gone in gc_candidates(&listing, &referenced, now_ms(), 60 * 60_000) {
         match talaria_fleet_docker::docker(&["rmi", &gone], Duration::from_secs(60)).await {
             Ok(_) => tracing::info!("[mcp/pkg] removed the unused image {gone}"),
@@ -1986,6 +2008,39 @@ pub(crate) fn images_of(package: &Value) -> Vec<String> {
 /// labels`): unreferenced, or dangling, and built at least `min_age_ms`
 /// ago by the `LABEL_BUILT` label. An image whose age cannot be read stays.
 /// A dangling one goes by its id. Pure, pinned by tests.
+/// `docker images` lines (`ref<TAB>short id`) joined with an inspect's
+/// `sha256:<id><TAB><built>` lines into the listing `gc_candidates` reads
+/// (`ref<TAB>id<TAB>talaria.mcp.built=<ms>`). An image the inspect did not
+/// name keeps no build time, and `gc_candidates` leaves it alone. Pure.
+pub(crate) fn with_built_labels(listing: &str, inspected: &str) -> String {
+    let built: HashMap<&str, &str> = inspected
+        .lines()
+        .filter_map(|l| {
+            let (id, when) = l.split_once('\t')?;
+            let id = id.trim();
+            let id = id.strip_prefix("sha256:").unwrap_or(id);
+            let when = when.trim();
+            (!when.is_empty() && when != "<no value>").then_some((id, when))
+        })
+        .collect();
+    listing
+        .lines()
+        .filter_map(|l| {
+            let (reference, id) = l.split_once('\t')?;
+            let id = id.trim();
+            let when = built
+                .iter()
+                .find(|(full, _)| !id.is_empty() && full.starts_with(id))
+                .map(|(_, w)| *w);
+            Some(match when {
+                Some(w) => format!("{reference}\t{id}\t{LABEL_BUILT}={w}"),
+                None => format!("{reference}\t{id}\t"),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub(crate) fn gc_candidates(
     listing: &str,
     referenced: &HashSet<String>,
@@ -2155,6 +2210,26 @@ pub fn register_pkg_reconcile_job(pg: PgPool, sb: SecretBox) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sweep_reads_build_times_from_an_inspect_not_the_images_listing() {
+        let listing = "talaria-mcp-src/a:1\tabc123def456\ntalaria-mcp-src/b:2\t0123456789ab\n<none>:<none>\tfff000fff000";
+        let inspected = format!(
+            "sha256:abc123def456{}\t1000\nsha256:0123456789ab{}\t<no value>\n",
+            "0".repeat(52),
+            "1".repeat(52)
+        );
+        let joined = with_built_labels(listing, &inspected);
+        assert_eq!(
+            joined,
+            "talaria-mcp-src/a:1\tabc123def456\ttalaria.mcp.built=1000\n\
+             talaria-mcp-src/b:2\t0123456789ab\t\n\
+             <none>:<none>\tfff000fff000\t"
+        );
+        // Old enough and unreferenced: only the one with a build time goes.
+        let gone = gc_candidates(&joined, &HashSet::new(), 10_000_000, 1_000);
+        assert_eq!(gone, vec!["talaria-mcp-src/a:1".to_string()]);
+    }
 
     #[tokio::test]
     async fn a_stop_on_purpose_clears_the_crash_loop_debounce() {
