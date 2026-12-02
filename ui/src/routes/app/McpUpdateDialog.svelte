@@ -104,9 +104,17 @@
     }
   }
 
-  // This dialog's run, once it ends (allow for the api's clock).
-  const outcome = $derived(startedAt != null && run && run.startedAt >= startedAt - 60_000 ? runOutcome(run) : null)
-  const earlier = $derived(startedAt == null ? lastRunFailed(upkeep) : null)
+  /** A run this dialog has seen in flight — started here, or found running
+   *  after a reload or from another tab: its outcome is this dialog's answer
+   *  too, since the run is the api's and outlives the page. */
+  let watched = $state<number | null>(null)
+  $effect(() => {
+    if (active && run && watched == null) watched = run.startedAt
+  })
+  const since = $derived(startedAt != null ? startedAt - 60_000 : watched)
+  // The run this dialog followed, once it ends (allow for the api's clock).
+  const outcome = $derived(since != null && run && run.startedAt >= since ? runOutcome(run) : null)
+  const earlier = $derived(since == null ? lastRunFailed(upkeep) : null)
 
   const HOW: Record<string, string> = {
     'server.json': 'the package its server.json names',
