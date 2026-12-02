@@ -1354,6 +1354,13 @@ pub async fn stop_pkg(server_name: &str) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(server_name);
+    // A stop is on purpose (an update's switch, a settings change, a
+    // restart): the next start is not a crash loop for the debounce to hold
+    // back, even when it starts the very spec that ran a moment ago.
+    spawn_ms()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(server_name);
     let container = container_name(server_name);
     let _ = talaria_fleet_docker::docker(&["rm", "-f", &container], Duration::from_secs(30)).await;
 }
@@ -2128,6 +2135,17 @@ pub fn register_pkg_reconcile_job(pg: PgPool, sb: SecretBox) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stop_on_purpose_clears_the_crash_loop_debounce() {
+        let name = "debounce-probe";
+        spawn_ms()
+            .lock()
+            .unwrap()
+            .insert(name.into(), (now_ms() as u64, "fp".into()));
+        stop_pkg(name).await;
+        assert!(!spawn_ms().lock().unwrap().contains_key(name));
+    }
 
     #[tokio::test]
     async fn a_second_first_call_waits_for_the_spawn_in_flight() {
