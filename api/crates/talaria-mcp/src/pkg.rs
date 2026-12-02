@@ -1915,22 +1915,20 @@ async fn rebuild_here(
 /// own daemon. `docker rmi` without force: an image a container still uses
 /// stays.
 pub async fn gc_images(pg: &PgPool) {
-    let rows: Vec<(Option<Value>,)> =
-        match sqlx::query_as("select package from mcp_servers where package is not null")
-            .fetch_all(pg)
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("[mcp/pkg] image sweep read failed: {e}");
-                return;
-            }
-        };
-    let referenced: HashSet<String> = rows
-        .iter()
-        .filter_map(|(p,)| p.as_ref())
-        .flat_map(images_of)
-        .collect();
+    // Nothing is swept while this api builds or starts a package: a build
+    // re-tags images, and an install's final tag reaches its row only when
+    // the build ends.
+    if !building()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+        || !spawning()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    {
+        return;
+    }
     let instance_filter = format!("label={LABEL_INSTANCE}={}", instance());
     let listing = match talaria_fleet_docker::docker(
         &[
@@ -1973,13 +1971,50 @@ pub async fn gc_images(pg: &PgPool) {
             return;
         }
     };
+    // The rows last, so a row written while docker answered still counts —
+    // and no sweep at all while any row, on any api, builds, pulls or runs.
+    let rows: Vec<(Option<Value>,)> =
+        match sqlx::query_as("select package from mcp_servers where package is not null")
+            .fetch_all(pg)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("[mcp/pkg] image sweep read failed: {e}");
+                return;
+            }
+        };
+    let packages: Vec<&Value> = rows.iter().filter_map(|(p,)| p.as_ref()).collect();
+    if packages.iter().any(|p| package_busy(p)) {
+        return;
+    }
+    let referenced: HashSet<String> = packages.iter().flat_map(|p| images_of(p)).collect();
     let listing = with_built_labels(&listing, &inspected);
+    let id_of: HashMap<&str, &str> = listing
+        .lines()
+        .filter_map(|l| {
+            let mut cols = l.split('\t');
+            Some((cols.next()?.trim(), cols.next()?.trim()))
+        })
+        .collect();
     for gone in gc_candidates(&listing, &referenced, now_ms(), 60 * 60_000) {
-        match talaria_fleet_docker::docker(&["rmi", &gone], Duration::from_secs(60)).await {
-            Ok(_) => tracing::info!("[mcp/pkg] removed the unused image {gone}"),
+        // By id, as listed: a tag a build has since moved to a new image
+        // keeps that image (only the old one, left untagged, can go).
+        let id = id_of.get(gone.as_str()).copied().unwrap_or(gone.as_str());
+        match talaria_fleet_docker::docker(&["rmi", id], Duration::from_secs(60)).await {
+            Ok(_) => tracing::info!("[mcp/pkg] removed the unused image {gone} ({id})"),
             Err(e) => tracing::debug!("[mcp/pkg] kept {gone}: {e}"),
         }
     }
+}
+
+/// A package document with work in flight: a build or a pull, or an update
+/// run that has not ended. Pure.
+pub(crate) fn package_busy(package: &Value) -> bool {
+    let pull = package.pointer("/pull/state").and_then(Value::as_str);
+    let run = package.pointer("/upkeep/run/phase").and_then(Value::as_str);
+    matches!(pull, Some("building" | "pulling"))
+        || matches!(run, Some("preparing" | "switching" | "verifying"))
 }
 
 /// Every image a package document still needs: what it runs, what it rolls
@@ -2210,6 +2245,22 @@ pub fn register_pkg_reconcile_job(pg: PgPool, sb: SecretBox) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sweep_waits_while_any_package_builds_pulls_or_runs() {
+        let at = |pull: &str, run: Option<&str>| {
+            let mut doc = json!({ "kind": "oci", "pull": { "state": pull } });
+            if let Some(phase) = run {
+                doc["upkeep"] = json!({ "run": { "phase": phase } });
+            }
+            doc
+        };
+        assert!(package_busy(&at("building", None)));
+        assert!(package_busy(&at("pulling", None)));
+        assert!(package_busy(&at("ready", Some("verifying"))));
+        assert!(!package_busy(&at("ready", Some("done"))));
+        assert!(!package_busy(&at("error", Some("failed"))));
+    }
 
     #[test]
     fn the_sweep_reads_build_times_from_an_inspect_not_the_images_listing() {
