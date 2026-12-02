@@ -43,7 +43,9 @@ async fn package_server(state: &AppState, id: &str) -> Result<McpServer, Respons
     }
 }
 
-/// The body as an object; an empty body reads as `{}`.
+/// The body as an object; an empty body reads as `{}`. The Err is the
+/// response to send (as `object_or_400`'s is).
+#[allow(clippy::result_large_err)]
 fn body_object(parsed: &Value) -> Result<Map<String, Value>, Response> {
     if parsed.is_null() {
         return Ok(Map::new());
