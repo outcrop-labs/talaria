@@ -547,7 +547,10 @@ fn is_prerelease(version: &str) -> bool {
 /// The newest tag among `names` that is newer than `current` and of its
 /// family (the same prefix: `v1.2.0` → `v…`, `server@1.2` → `server@…`).
 /// Pre-releases are offered only to a pre-release.
-pub(crate) fn newest_tag(current: &str, names: impl IntoIterator<Item = &str>) -> Option<String> {
+pub(crate) fn newest_tag<'a>(
+    current: &str,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
     let (prefix, version) = split_version(current)?;
     parse_version(version)?;
     let pre_ok = is_prerelease(version);
