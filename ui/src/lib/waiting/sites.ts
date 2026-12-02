@@ -142,7 +142,9 @@ export const WAITING_SITES = {
   'fleet/version-revert': { role: 'tool', slot: 'inline', note: 'Reverting to an earlier agent version.' },
 
   /* ── MCP ──────────────────────────────────────────────────────────────── */
-  'mcp/search': { role: 'tool', slot: 'inline', note: 'Marketplace search, or a repository being read for its server, in flight.' },
+  'mcp/search': { role: 'tool', slot: 'inline', note: 'Marketplace search in flight.' },
+  'mcp/repo': { role: 'tool', slot: 'inline', note: 'A repository (or a registry) being read for what a server install or update would run.' },
+  'mcp/update': { role: 'background', slot: 'inline', note: "A server's update, rebuild or roll back running on the api." },
   'mcp/install': { role: 'submitting', slot: 'button', note: 'Installing a server from the marketplace.' },
   'mcp/server-refresh': { role: 'tool', slot: 'button', note: 'Re-probing a server card for its tool list.' },
   'mcp/sync': { role: 'submitting', slot: 'button', note: 'Mirroring the official MCP registry into the local catalog.' },

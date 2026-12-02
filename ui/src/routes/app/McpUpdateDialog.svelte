@@ -169,7 +169,7 @@
              dialog (or the tab) changes nothing. -->
         <div class="space-y-2 rounded-md border border-line p-4" role="status">
           <div class="flex items-center gap-2 font-sans text-sm font-medium text-fg">
-            <WaitingMark site="mcp/search" size={12} />{runLabel(run)} to {run.target}
+            <WaitingMark site="mcp/update" size={12} />{runLabel(run)} to {run.target}
           </div>
           <p class={quiet}>{runDetail(run)}</p>
           <p class={quiet}>You can close this. The update carries on, and the server's card says when it is done.</p>
@@ -210,7 +210,7 @@
 
         {#if previewing}
           <div class="flex items-center gap-2 {quiet}">
-            <WaitingMark site="mcp/search" size={12} />
+            <WaitingMark site="mcp/repo" size={12} />
             {source ? 'Reading the repository. This takes a few seconds.' : 'Asking the registry for its newest version.'}
           </div>
         {:else if previewError}

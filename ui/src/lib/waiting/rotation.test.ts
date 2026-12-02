@@ -118,8 +118,9 @@ test('a hand covers most of the catalogue', () => {
 })
 
 // A synthetic inline site, sorting before, among, and after the real keys —
-// `mcp/repo` is the addition that used to break seed 42.
-const ADDED = ['aaa/first', 'fleet/added', 'mcp/repo', 'nav/added', 'zzz/last'] as const
+// `mcp/added` sorts where `mcp/repo`, the addition that used to break seed
+// 42, sorts (it is a real site now, so it cannot be the synthetic one).
+const ADDED = ['aaa/first', 'fleet/added', 'mcp/added', 'nav/added', 'zzz/last'] as const
 
 test('adding an inline site does not re-deal any tab or button site', () => {
   for (const extra of ADDED) {
