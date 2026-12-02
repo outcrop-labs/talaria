@@ -134,7 +134,6 @@ pub(crate) fn pypi_publisher_repos(doc: &Value) -> Vec<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use base64::Engine as _;
     use serde_json::json;
 
     /// npm's attestations document for one version, shaped as the registry

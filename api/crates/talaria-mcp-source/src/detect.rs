@@ -1285,7 +1285,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(f.how, How::Npm);
-        let p = f.entry.package.unwrap();
+        let p = f.entry.package.as_ref().unwrap();
         assert_eq!(
             (p.kind.as_str(), p.identifier.as_str(), p.version.as_deref()),
             ("npm", "@o/weather-mcp", Some("2.0.1"))
@@ -1357,7 +1357,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(f.how, How::Pypi);
-        let p = f.entry.package.unwrap();
+        let p = f.entry.package.as_ref().unwrap();
         assert_eq!(
             (p.kind.as_str(), p.identifier.as_str()),
             ("pypi", "mcp-server-fetch")
