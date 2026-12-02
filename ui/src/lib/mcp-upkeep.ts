@@ -94,11 +94,17 @@ export function updateAvailable(u: UpkeepRow | null | undefined): { label: strin
   return u.check?.available ?? null
 }
 
-/** A failed run the card should still mention: the last run failed, and no
- *  run has started since. */
+/** A failed run the card should still mention: the last run failed, no run
+ *  has started since, and no check has run since either — the bell notice is
+ *  the lasting record, so a later check (every six hours) retires the chip
+ *  and the card goes back to saying what is available. */
 export function lastRunFailed(u: UpkeepRow | null | undefined): string | null {
   const out = runOutcome(u?.run)
-  return out?.failed ? out.text : null
+  if (!out?.failed) return null
+  const finished = u?.run?.finishedAt
+  const checked = u?.check?.checkedAt
+  if (finished != null && checked != null && checked > finished) return null
+  return out.text
 }
 
 /** A server name the api takes: `^[a-z0-9][a-z0-9_-]*$`, at most 60. Null

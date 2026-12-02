@@ -91,6 +91,10 @@ describe('updateAvailable / lastRunFailed', () => {
   it('remembers a failed run until another one starts', () => {
     expect(lastRunFailed(upkeep({ run: run({ phase: 'failed', error: 'x' }) }))).toBe('The update to main@def5678 failed, and nothing changed: x.')
     expect(lastRunFailed(upkeep({ run: run({ phase: 'done' }) }))).toBeNull()
+    // A check after the failure retires the chip; one before it does not.
+    const failedAt = run({ phase: 'failed', error: 'x', finishedAt: 2_000 })
+    expect(lastRunFailed(upkeep({ run: failedAt, check: { checkedAt: 3_000 } }))).toBeNull()
+    expect(lastRunFailed(upkeep({ run: failedAt, check: { checkedAt: 1_000 } }))).toContain('failed')
     expect(lastRunFailed(upkeep({ run: run() }))).toBeNull()
   })
 
