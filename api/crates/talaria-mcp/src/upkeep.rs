@@ -932,17 +932,60 @@ pub async fn plan_update(
             }
         }
     }
+    // What the NEW release declares: the copy above still carries the
+    // installed release's credentials. The marketplace mirror lists a
+    // release's declarations when it lists the release.
+    let mut notes = Vec::new();
+    if !a.target.starts_with("digest:") {
+        match release_declared_env(pg, package, &a.target).await {
+            Some(declared) => {
+                if let Some(doc) = next.as_object_mut() {
+                    doc.insert("declaredEnv".into(), declared);
+                }
+            }
+            None => notes.push(format!(
+                "The marketplace does not list {} {}, so the settings it reads are not known here: if it needs one this server lacks, it will not start and the update rolls back on its own",
+                str_at(package, "identifier").map(image_repo).unwrap_or_default(),
+                a.target
+            )),
+        }
+    }
     Ok(Plan {
         package: next,
         label: a.label,
         target: a.target,
         up_to_date: false,
         how: None,
-        notes: Vec::new(),
+        notes,
         compare_url: a.compare_url,
         verified: true,
         downgrade: false,
     })
+}
+
+/// The environment a registry release declares, from the marketplace
+/// mirror's entry for exactly that release of this package (npm and PyPI by
+/// name, an image by its repository). None when the mirror does not list it.
+async fn release_declared_env(pg: &PgPool, package: &Value, version: &str) -> Option<Value> {
+    let kind = str_at(package, "kind")?;
+    let identifier = str_at(package, "identifier").unwrap_or_default();
+    let repo = image_repo(str_at(package, "image").unwrap_or(identifier));
+    let row: Option<(Option<Value>,)> = sqlx::query_as(
+        "select entry->'package'->'declaredEnv' from mcp_library_entries \
+          where entry->'package'->>'kind' = $1 \
+            and (entry->'package'->>'identifier' = $2 or entry->'package'->>'image' = $3) \
+            and entry->'package'->>'version' = $4 \
+          limit 1",
+    )
+    .bind(kind)
+    .bind(identifier)
+    .bind(repo)
+    .bind(version)
+    .fetch_optional(pg)
+    .await
+    .ok()
+    .flatten();
+    row.and_then(|(declared,)| declared).filter(Value::is_array)
 }
 
 /// What the update dialog shows before anything runs: from and to, what

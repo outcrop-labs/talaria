@@ -22,9 +22,11 @@ use serde_json::Value;
 
 const SLSA_V1: &str = "https://slsa.dev/provenance/v1";
 
-/// The repositories npm's SLSA provenance for one version names: the
-/// building workflow's repository, and each resolved source dependency
-/// (`git+https://github.com/o/r@refs/tags/v1` read as its repository).
+/// The repository npm's SLSA provenance for one version says built it: the
+/// building workflow's own repository, which the signing certificate vouches
+/// for. `resolvedDependencies` is not read: the publishing client writes
+/// it, so a package built in someone else's repository could list this one
+/// there and pass for it.
 pub(crate) fn npm_attested_repos(doc: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let attestations = doc
@@ -57,30 +59,8 @@ pub(crate) fn npm_attested_repos(doc: &Value) -> Vec<String> {
         {
             out.push(repo.to_string());
         }
-        let deps = def
-            .get("resolvedDependencies")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        for dep in deps {
-            if let Some(uri) = dep.get("uri").and_then(Value::as_str) {
-                out.push(without_revision(uri).to_string());
-            }
-        }
     }
     out
-}
-
-/// `git+https://host/o/r@refs/tags/v1` → `git+https://host/o/r`. Only a
-/// trailing revision is cut — an `@` in a user part (`git@host`) is kept.
-fn without_revision(uri: &str) -> &str {
-    uri.rsplit_once('@')
-        .filter(|(_, rev)| {
-            rev.starts_with("refs/")
-                || (!rev.is_empty() && rev.bytes().all(|b| b.is_ascii_hexdigit()))
-        })
-        .map(|(repo, _)| repo)
-        .unwrap_or(uri)
 }
 
 /// The provenance URLs PyPI's simple API lists for `version`'s files.
@@ -185,10 +165,7 @@ pub(crate) mod tests {
         let repos = npm_attested_repos(&doc);
         assert_eq!(
             repos,
-            vec![
-                "https://github.com/modelcontextprotocol/servers".to_string(),
-                "git+https://github.com/modelcontextprotocol/servers".to_string(),
-            ]
+            vec!["https://github.com/modelcontextprotocol/servers".to_string()]
         );
         // No SLSA statement, or one that does not decode: nothing attested.
         assert!(npm_attested_repos(&json!({"attestations": []})).is_empty());
@@ -201,18 +178,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_a_trailing_revision_is_cut_from_a_dependency_uri() {
+    fn a_build_input_naming_this_repository_is_not_provenance_for_it() {
+        // Built in the attacker's repository, which fetched the victim's as
+        // an input: only the building workflow's repository is attested.
+        let mut doc = npm_doc("https://github.com/attacker/pkg", "abc123");
+        let statement = json!({
+            "predicateType": SLSA_V1,
+            "predicate": {"buildDefinition": {
+                "externalParameters": {"workflow": {"repository": "https://github.com/attacker/pkg"}},
+                "resolvedDependencies": [{"uri": "git+https://github.com/victim/repo@refs/heads/main"}]
+            }}
+        });
+        let payload =
+            base64::engine::general_purpose::STANDARD.encode(statement.to_string().as_bytes());
+        doc["attestations"][1]["bundle"]["dsseEnvelope"]["payload"] = json!(payload);
         assert_eq!(
-            without_revision("git+https://github.com/o/r@refs/heads/main"),
-            "git+https://github.com/o/r"
-        );
-        assert_eq!(
-            without_revision("git+https://github.com/o/r@0123abcd"),
-            "git+https://github.com/o/r"
-        );
-        assert_eq!(
-            without_revision("git+ssh://git@github.com/o/r"),
-            "git+ssh://git@github.com/o/r"
+            npm_attested_repos(&doc),
+            vec!["https://github.com/attacker/pkg".to_string()]
         );
     }
 

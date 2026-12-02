@@ -280,7 +280,8 @@ answer wins:
    The repository naming its own package is the publisher's word, and is taken.
 2. **A published package proven to come from the repository** — package.json's name on npm or
    pyproject's on PyPI, used only when the registry's provenance names *this* repository: npm's
-   SLSA attestation (`/-/npm/v1/attestations/<name>@<version>`, the workflow's repository) or
+   SLSA attestation (`/-/npm/v1/attestations/<name>@<version>`, the building workflow's own
+   repository — never a build input the publishing client listed) or
    PyPI's Trusted Publisher record (the integrity API's `publisher.repository`). Both
    registries check the attestation when the package is published; Talaria reads their record.
    A `repository` field or project URL alone proves nothing — anyone can publish a package that
@@ -374,7 +375,9 @@ dialog; updating resolves it. The card shows **Update available** and an **Updat
 anything runs (`POST …/update/preview`): what runs now and what would, a link to the commits
 between them (GitHub, GitLab), the resolver's notes, a warning when the repository now runs
 differently (say, a Dockerfile where there was an npm package), and fields for the
-environment variables the new version declares that this server has not been given. A newer
+environment variables the new version declares that this server has not been given (a
+registry release's declarations come from the marketplace mirror's entry for that release; when
+the mirror does not list it, the dialog says its settings are not known here). A newer
 commit can declare an *older* release of the same package (a monorepo whose folder was not
 bumped); the preview then leads with "This would install … OLDER than the … running now". For a
 repository it can switch what the server follows — another branch, a tag, a commit, or `HEAD`
