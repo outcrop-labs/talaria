@@ -724,6 +724,10 @@ pub struct Plan {
     /// the repository (a person must look before it runs; Talaria never
     /// applies one on its own).
     pub verified: bool,
+    /// The new package is the same registry package at an OLDER version
+    /// (a newer commit can declare an older release): the preview says so,
+    /// and Talaria never applies one on its own.
+    pub downgrade: bool,
 }
 
 /// A package document without what describes its upkeep rather than what
@@ -807,6 +811,23 @@ pub fn normalize_candidate(pkg: &Value, source: Option<Value>) -> Result<Value, 
     Ok(Value::Object(doc))
 }
 
+/// When `next` runs the same npm / PyPI package as `now` at an older
+/// version, the sentence that says so. Pure.
+fn older_release(now: &Value, next: &Value) -> Option<String> {
+    let same = str_at(now, "kind") == str_at(next, "kind")
+        && str_at(now, "identifier") == str_at(next, "identifier")
+        && matches!(str_at(now, "kind"), Some("npm" | "pypi"));
+    let (Some(running), Some(would)) = (str_at(now, "version"), str_at(next, "version")) else {
+        return None;
+    };
+    (same && talaria_mcp_source::version_newer(running, would)).then(|| {
+        format!(
+            "This would install {} {would}, OLDER than the {running} running now: the repository at that commit declares {would}",
+            str_at(next, "identifier").unwrap_or_default()
+        )
+    })
+}
+
 /// Work out what an update of `package` would install — following `git_ref`
 /// instead of what it follows now, for a repository install.
 pub async fn plan_update(
@@ -835,6 +856,7 @@ pub async fn plan_update(
                         notes: Vec::new(),
                         compare_url: None,
                         verified: true,
+                        downgrade: false,
                     });
                 }
             },
@@ -862,6 +884,10 @@ pub async fn plan_update(
             &serde_json::to_value(pkg).map_err(|e| e.to_string())?,
             Some(source),
         )?;
+        let downgrade = older_release(package, &candidate);
+        if let Some(note) = &downgrade {
+            notes.insert(0, note.clone());
+        }
         return Ok(Plan {
             package: candidate,
             label: found.source.current_label(),
@@ -871,6 +897,7 @@ pub async fn plan_update(
             how: Some(found.how.as_str().to_string()),
             notes,
             verified: found.verified,
+            downgrade: downgrade.is_some(),
         });
     }
     if git_ref.is_some() {
@@ -887,6 +914,7 @@ pub async fn plan_update(
             notes: Vec::new(),
             compare_url: None,
             verified: true,
+            downgrade: false,
         });
     };
     let mut next = base;
@@ -913,6 +941,7 @@ pub async fn plan_update(
         notes: Vec::new(),
         compare_url: a.compare_url,
         verified: true,
+        downgrade: false,
     })
 }
 
@@ -1256,6 +1285,13 @@ async fn drive(
             match plan_update(pg, sb, &current, req.git_ref.as_deref(), &actor.label).await {
                 Ok(plan) if plan.up_to_date => {
                     return Outcome::Unchanged { target: plan.label };
+                }
+                Ok(plan) if plan.downgrade && actor.user_id.is_none() => {
+                    return failed(
+                        &plan.label,
+                        &plan.target,
+                        "not updated automatically: it would install an older release than the one running; an admin can update it from the MCP page".into(),
+                    );
                 }
                 Ok(plan) if !plan.verified && actor.user_id.is_none() => {
                     return failed(
@@ -1909,6 +1945,20 @@ pub fn register_mcp_upkeep_job(pg: PgPool, sb: SecretBox, realtime: RealtimeDeps
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_commit_that_declares_an_older_release_is_called_a_downgrade() {
+        let pypi =
+            |v: &str| json!({ "kind": "pypi", "identifier": "mcp-server-time", "version": v });
+        let note = older_release(&pypi("2026.1.26"), &pypi("0.6.2")).unwrap();
+        assert!(note.contains("0.6.2, OLDER than the 2026.1.26"), "{note}");
+        assert_eq!(older_release(&pypi("2026.1.26"), &pypi("2026.8.18")), None);
+        // A different package, or an image, is not a downgrade of this one.
+        let other = json!({ "kind": "pypi", "identifier": "other", "version": "0.1" });
+        assert_eq!(older_release(&pypi("2026.1.26"), &other), None);
+        let image = json!({ "kind": "oci", "identifier": "x", "version": "0.1" });
+        assert_eq!(older_release(&image, &image), None);
+    }
 
     #[test]
     fn a_roll_back_target_of_the_same_version_says_which_build_it_is() {
