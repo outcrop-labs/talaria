@@ -54,6 +54,13 @@ function shuffle<T>(items: readonly T[], next: () => number): T[] {
 export type WaitingAssignment = Readonly<Record<WaitingSiteKey, string>>
 
 /**
+ * The order slots are dealt in: the slot with the fewest states that fit it
+ * first. Five states fit a `tab`, ten a `button`, and all of them fit `inline`
+ * and `status` (registry.slotsFor).
+ */
+const SLOT_RANK: Readonly<Record<WaitingSlot, number>> = { tab: 0, button: 1, inline: 2, status: 2 }
+
+/**
  * Assign a state slug to every site.
  *
  * One shuffled deck for the whole app, walked once. Each site takes the first
@@ -62,20 +69,41 @@ export type WaitingAssignment = Readonly<Record<WaitingSiteKey, string>>
  * evenly before anything repeats, and the sites that CAN'T use most of the deck
  * don't starve the ones that can.
  *
- * Sites are visited in sorted-key order, not in "most constrained first". A
- * greedy most-constrained pass would pack better, but it also means adding one
- * unconstrained site to the table re-deals sites that have nothing to do with
- * it. Stability across edits is worth more here than an optimal packing of a
- * set that has slack in it anyway.
+ * Sites are dealt most constrained slot first — every `tab` site, then every
+ * `button` site, then the rest — and in sorted-key order within a slot. Dealt
+ * in plain sorted-key order, the inline sites that sort before `nav/` spent the
+ * five tab-fit cards before the `nav/tab-*` sites got to them, so a tab site
+ * could be forced onto a third use of a card while inline-fit cards sat at one.
+ * Whether that happened depended on where a new key sorted: adding `mcp/repo`
+ * broke the rule on seed 42, and the table as it stood broke it on about one
+ * seed in five. Dealing the scarce slots first removes the competition.
+ *
+ * It also makes edits stable where it matters: a new `inline` row cannot
+ * re-deal any `tab` or `button` site, because those are all dealt before it.
+ * A new `button` row can re-deal the inline sites; a new `tab` row, anything
+ * after it.
  */
 export function deal(seed: number): WaitingAssignment {
+  return dealFrom(WAITING_SITE_KEYS, (key) => WAITING_SITES[key].slot, seed) as WaitingAssignment
+}
+
+/**
+ * `deal`, over any site list. Pure, so the tests can deal a table with a site
+ * added and compare it with the real one.
+ */
+export function dealFrom<K extends string>(
+  keys: readonly K[],
+  slotOf: (key: K) => WaitingSlot,
+  seed: number,
+): Readonly<Record<K, string>> {
   const next = rng(seed)
   const deck = shuffle(statesForSlot('status'), next) // 'status' admits everything
   const used = new Map<string, number>(deck.map((s) => [s.slug, 0]))
-  const out = {} as Record<WaitingSiteKey, string>
+  const out = {} as Record<K, string>
+  const order = [...keys].sort((a, b) => SLOT_RANK[slotOf(a)] - SLOT_RANK[slotOf(b)] || (a < b ? -1 : a > b ? 1 : 0))
 
-  for (const key of WAITING_SITE_KEYS) {
-    const slot: WaitingSlot = WAITING_SITES[key].slot
+  for (const key of order) {
+    const slot = slotOf(key)
     let pick: WaitingState | undefined
     let pickUses = Infinity
     for (const state of deck) {
@@ -97,7 +125,7 @@ export function deal(seed: number): WaitingAssignment {
     used.set(slug, (used.get(slug) ?? 0) + 1)
     out[key] = slug
   }
-  return out as WaitingAssignment
+  return out
 }
 
 /**
