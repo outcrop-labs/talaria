@@ -371,12 +371,12 @@ pub async fn configure(
         .package
         .as_ref()
         .ok_or("this is not a package server")?;
-    if let Some(env) = &c.env {
-        if let Some(bad) = env.keys().find(|k| !env_name_ok(k)) {
-            return Err(format!(
-                "\"{bad}\" is not an environment variable name (letters, digits and _, not starting with a digit)"
-            ));
-        }
+    if let Some(env) = &c.env
+        && let Some(bad) = env.keys().find(|k| !env_name_ok(k))
+    {
+        return Err(format!(
+            "\"{bad}\" is not an environment variable name (letters, digits and _, not starting with a digit)"
+        ));
     }
     if let Some(args) = &c.args {
         let declared = package
@@ -1123,11 +1123,12 @@ pub async fn start(
 enum Outcome {
     Done {
         target: String,
-        key: String,
         tools: usize,
     },
     /// Already the newest: nothing switched.
-    Unchanged { target: String },
+    Unchanged {
+        target: String,
+    },
     Failed {
         target: String,
         key: String,
@@ -1292,7 +1293,7 @@ async fn drive(
         })
         .await;
         return match verify(pg, sb, server_id).await {
-            Ok(tools) => Outcome::Done { target, key, tools },
+            Ok(tools) => Outcome::Done { target, tools },
             Err(e) => failed(&target, &key, format!("{target} did not start: {e}")),
         };
     }
@@ -1513,7 +1514,7 @@ async fn verify_or_roll_back(
     key: String,
 ) -> Outcome {
     let why = match verify(pg, sb, server_id).await {
-        Ok(tools) => return Outcome::Done { target, key, tools },
+        Ok(tools) => return Outcome::Done { target, tools },
         Err(e) => e,
     };
     if kind == RunKind::Rollback {
