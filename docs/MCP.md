@@ -374,7 +374,9 @@ dialog; updating resolves it. The card shows **Update available** and an **Updat
 anything runs (`POST …/update/preview`): what runs now and what would, a link to the commits
 between them (GitHub, GitLab), the resolver's notes, a warning when the repository now runs
 differently (say, a Dockerfile where there was an npm package), and fields for the
-environment variables the new version declares that this server has not been given. For a
+environment variables the new version declares that this server has not been given. A newer
+commit can declare an *older* release of the same package (a monorepo whose folder was not
+bumped); the preview then leads with "This would install … OLDER than the … running now". For a
 repository it can switch what the server follows — another branch, a tag, a commit, or `HEAD`
 for the default branch — and previews that instead.
 
@@ -405,8 +407,9 @@ version it left becomes the roll back target, so it can be undone the same way.
 
 **Updating automatically** is a per-server switch (`PUT … {autoUpdate}`; the card's menu, the
 Manage dialog). The check job then runs the update itself as `talaria`, with the same verify
-and roll back. It never installs a package that no provenance ties to its repository, and a
-release that failed automatically is not tried again until a newer one appears.
+and roll back. It never installs a package that no provenance ties to its repository, nor an
+older release than the one running, and a release that failed automatically is not tried again
+until a newer one appears.
 
 **Settings** (`?configure=<server>`) change a package server's environment and run arguments
 after install: `PUT /api/mcp/servers/{id}` with `env` (`{NAME: "value"}` sets, `{NAME: null}`
