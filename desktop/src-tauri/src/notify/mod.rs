@@ -258,8 +258,15 @@ pub fn urgency_of(kind: Option<&str>) -> Urgency {
             Urgency::Critical
         }
         Some(
-            "task-status" | "board-activity" | "research" | "board_access" | "workchain_paused"
-            | "gap_reported" | "mcp_server_down",
+            "task-status"
+            | "board-activity"
+            | "research"
+            | "board_access"
+            | "workchain_paused"
+            | "gap_reported"
+            | "mcp_server_down"
+            | "mcp_update_available"
+            | "mcp_server_updated",
         ) => Urgency::Low,
         _ => Urgency::Normal,
     }

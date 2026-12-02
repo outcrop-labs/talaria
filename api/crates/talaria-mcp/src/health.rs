@@ -735,7 +735,8 @@ async fn swap_probe(
     Ok(row.and_then(|(s,)| s))
 }
 
-async fn admin_ids(pg: &PgPool) -> Vec<String> {
+/// Every admin's user id (the MCP notices' audience: health, upkeep).
+pub(crate) async fn admin_ids(pg: &PgPool) -> Vec<String> {
     sqlx::query_scalar("select id::text from users where role = 'admin' order by created_at")
         .fetch_all(pg)
         .await

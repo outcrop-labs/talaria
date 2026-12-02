@@ -6,23 +6,35 @@
 //      on how the server runs (its packages, or its hosted endpoint). Read by
 //      the same classifier the marketplace reads registry entries with.
 //   2. A published package: package.json's name on npm, or pyproject's on
-//      PyPI, whose registry page points back at THIS repository (a name
-//      alone could be anybody's package). Runs as the marketplace's npm/pypi
-//      packages do — no build on this deployment.
+//      PyPI, whose registry page points back at THIS repository AND whose
+//      provenance says it was built from it (provenance.rs). Runs as the
+//      marketplace's npm/pypi packages do — no build on this deployment.
+//      A package that only CLAIMS the repository (its publisher-written
+//      `repository` / project URLs) is not taken on that word: anyone can
+//      publish one. The source is built instead, and the package is offered
+//      beside it as an alternative with that warning — never for a
+//      repository read with the registered git host's login, whose private
+//      name is exactly what a squatter would publish under. Only when the
+//      checkout has nothing to build is the unverified package the answer,
+//      marked `verified: false` for the dialog to make the admin say so.
 //   3. The repository's own Dockerfile (or Containerfile), built here.
 //   4. A container Talaria generates for the source: Node from package.json's
 //      bin/main, Python from pyproject's console scripts.
 //
 // Every step that is passed over says why in `notes`, so the admin reads
-// what was found, not just what was picked.
+// what was found, not just what was picked. Every package answer carries
+// its `source` (source.rs) — where it came from, for updates to read again.
 
 use std::path::Path;
 
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 use talaria_mcp_library::{LibraryPackage, LibraryServer, Tier, classify_manifest};
 
-use crate::build::{Recipe, RepoBuild, script_name_ok};
+use crate::build::{NodeInstall, Recipe, RepoBuild, node_install, script_name_ok};
 use crate::link::{RepoLink, path_ok, points_back};
+use crate::provenance;
+use crate::source::Source;
 
 /// Which answer the repository gave.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +45,12 @@ pub enum How {
     Dockerfile,
     Node,
     Python,
+}
+
+impl Serialize for How {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
 }
 
 impl How {
@@ -52,6 +70,26 @@ pub struct Found {
     pub how: How,
     pub entry: LibraryServer,
     pub notes: Vec<String>,
+    /// False only when `entry` is a registry package whose provenance does
+    /// not show it was built from this repository (nothing else ran).
+    pub verified: bool,
+    /// Registry packages that name this repository without provenance,
+    /// offered beside a built answer (public repositories only).
+    pub alternatives: Vec<Alternative>,
+    /// The repository Dockerfile's EXPOSE port, when it has one.
+    pub exposes: Option<u16>,
+}
+
+/// A package the admin may choose instead of the answer, with why it was
+/// not the answer.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Alternative {
+    pub how: How,
+    /// `the npm package @o/x 1.2.0`.
+    pub label: String,
+    pub warning: String,
+    pub entry: LibraryServer,
 }
 
 /// The package registries a checkout may publish to. Live: `LiveRegistries`;
@@ -70,15 +108,31 @@ pub trait Registries: Sync {
         name: &str,
         version: Option<&str>,
     ) -> impl std::future::Future<Output = Option<Value>> + Send;
+    /// npm's attestations for `name` at `version`
+    /// (`/-/npm/v1/attestations/<name>@<version>`), or None.
+    fn npm_attestations(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> impl std::future::Future<Output = Option<Value>> + Send;
+    /// PyPI's simple-API JSON for `name`: its files, each with its
+    /// provenance link. None when PyPI has no such project.
+    fn pypi_files(&self, name: &str) -> impl std::future::Future<Output = Option<Value>> + Send;
+    /// A JSON document at an https URL a registry handed out (a PyPI
+    /// provenance file), or None.
+    fn fetch_json(&self, url: &str) -> impl std::future::Future<Output = Option<Value>> + Send;
 }
 
 pub struct LiveRegistries;
 
-async fn get_json(url: &str) -> Option<Value> {
+async fn get_json(url: &str, accept: &str) -> Option<Value> {
+    if !url.starts_with("https://") {
+        return None;
+    }
     let res = talaria_safe_fetch::safe_fetch(
         url,
         talaria_safe_fetch::SafeFetch {
-            headers: vec![("accept", "application/json")],
+            headers: vec![("accept", accept)],
             timeout_ms: Some(10_000),
             max_bytes: Some(8 * 1024 * 1024),
             ..Default::default()
@@ -91,20 +145,137 @@ async fn get_json(url: &str) -> Option<Value> {
         .flatten()
 }
 
+const JSON: &str = "application/json";
+
 impl Registries for LiveRegistries {
     async fn npm(&self, name: &str, version: &str) -> Option<Value> {
-        get_json(&format!(
-            "https://registry.npmjs.org/{}/{version}",
-            name.replace('/', "%2F")
-        ))
+        get_json(
+            &format!(
+                "https://registry.npmjs.org/{}/{version}",
+                name.replace('/', "%2F")
+            ),
+            JSON,
+        )
         .await
     }
     async fn pypi(&self, name: &str, version: Option<&str>) -> Option<Value> {
         match version {
-            Some(v) => get_json(&format!("https://pypi.org/pypi/{name}/{v}/json")).await,
-            None => get_json(&format!("https://pypi.org/pypi/{name}/json")).await,
+            Some(v) => get_json(&format!("https://pypi.org/pypi/{name}/{v}/json"), JSON).await,
+            None => get_json(&format!("https://pypi.org/pypi/{name}/json"), JSON).await,
         }
     }
+    async fn npm_attestations(&self, name: &str, version: &str) -> Option<Value> {
+        get_json(
+            &format!(
+                "https://registry.npmjs.org/-/npm/v1/attestations/{}@{version}",
+                name.replace('/', "%2f")
+            ),
+            JSON,
+        )
+        .await
+    }
+    async fn pypi_files(&self, name: &str) -> Option<Value> {
+        get_json(
+            &format!("https://pypi.org/simple/{name}/"),
+            "application/vnd.pypi.simple.v1+json",
+        )
+        .await
+    }
+    async fn fetch_json(&self, url: &str) -> Option<Value> {
+        get_json(
+            url,
+            "application/vnd.pypi.integrity.v1+json, application/json",
+        )
+        .await
+    }
+}
+
+/// Does npm's provenance for `name@version` say it was built from `link`'s
+/// repository? Only asked when the manifest says it has an attestation.
+async fn npm_verified(
+    regs: &impl Registries,
+    name: &str,
+    version: &str,
+    manifest: &Value,
+    link: &RepoLink,
+) -> bool {
+    if manifest.pointer("/dist/attestations").is_none() || !version_ok(version) {
+        return false;
+    }
+    let Some(doc) = regs.npm_attestations(name, version).await else {
+        return false;
+    };
+    provenance::npm_attested_repos(&doc)
+        .iter()
+        .any(|r| points_back(r, link))
+}
+
+/// Does PyPI's provenance for one of `version`'s files name `link`'s
+/// repository as its Trusted Publisher?
+async fn pypi_verified(regs: &impl Registries, name: &str, version: &str, link: &RepoLink) -> bool {
+    if !version_ok(version) {
+        return false;
+    }
+    let Some(simple) = regs.pypi_files(name).await else {
+        return false;
+    };
+    for url in provenance::pypi_provenance_urls(&simple, version) {
+        if let Some(doc) = regs.fetch_json(&url).await
+            && provenance::pypi_publisher_repos(&doc)
+                .iter()
+                .any(|r| points_back(r, link))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The `source` member of every package this commit resolves to.
+fn source_of(link: &RepoLink, sha: &str, how: How) -> Value {
+    serde_json::to_value(Source {
+        url: link.src.url.clone(),
+        git_ref: link.git_ref.clone(),
+        path: link.path.clone(),
+        sha: sha.to_string(),
+        how: how.as_str().to_string(),
+    })
+    .unwrap_or(Value::Null)
+}
+
+fn with_source(mut entry: LibraryServer, link: &RepoLink, sha: &str, how: How) -> LibraryServer {
+    if let Some(p) = entry.package.as_mut() {
+        p.source = Some(source_of(link, sha, how));
+    }
+    entry
+}
+
+/// The port a Dockerfile's final stage EXPOSEs first (tcp), when it names
+/// one by number.
+pub(crate) fn exposed_port(dockerfile: &str) -> Option<u16> {
+    let joined = dockerfile.replace("\\\r\n", " ").replace("\\\n", " ");
+    let lines: Vec<&str> = joined.lines().map(str::trim).collect();
+    let last_stage = lines
+        .iter()
+        .rposition(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case("FROM"))
+        })
+        .unwrap_or(0);
+    lines[last_stage..].iter().find_map(|line| {
+        let mut words = line.split_whitespace();
+        if !words.next()?.eq_ignore_ascii_case("EXPOSE") {
+            return None;
+        }
+        words.find_map(|w| {
+            let (port, proto) = w.split_once('/').unwrap_or((w, "tcp"));
+            if !proto.eq_ignore_ascii_case("tcp") {
+                return None;
+            }
+            port.parse::<u16>().ok().filter(|p| *p > 0)
+        })
+    })
 }
 
 /// A version string a manifest declares, as one that can sit in a registry
@@ -391,6 +562,7 @@ fn stdio_package(
         run_args: Vec::new(),
         declared_env: Vec::new(),
         build,
+        source: None,
     }
 }
 
@@ -416,12 +588,15 @@ fn build_entry(
 }
 
 /// Ask the checkout. `repo_root` is the checkout; the server lives at
-/// `repo_root/link.path`.
+/// `repo_root/link.path`. `credentialed`: the checkout was read with a
+/// registered git host's login (a private repository, or one the host can
+/// see) — its packages are never swapped for an unproven public one.
 pub async fn detect(
     regs: &impl Registries,
     repo_root: &Path,
     link: &RepoLink,
     sha: &str,
+    credentialed: bool,
 ) -> Result<Found, String> {
     let dir = repo_root.join(&link.path);
     if !within(repo_root, &dir) {
@@ -431,6 +606,7 @@ pub async fn detect(
         ));
     }
     let mut notes: Vec<String> = Vec::new();
+    let mut unverified: Vec<Alternative> = Vec::new();
     let folder_name = if link.path.is_empty() {
         link.src.name().to_string()
     } else {
@@ -440,17 +616,31 @@ pub async fn detect(
             .unwrap_or(&link.path)
             .to_string()
     };
+    let repo_label = if link.path.is_empty() {
+        link.src.repo.clone()
+    } else {
+        format!("{}/{}", link.src.repo, link.path)
+    };
+    // One answer, with its source, and what was passed over beside it.
+    let answer = |how: How,
+                  entry: LibraryServer,
+                  notes: Vec<String>,
+                  unverified: Vec<Alternative>,
+                  exposes: Option<u16>| Found {
+        how,
+        entry: with_source(entry, link, sha, how),
+        notes,
+        verified: true,
+        alternatives: unverified,
+        exposes,
+    };
 
     // 1. server.json — the publisher's own manifest.
     if let Some(text) = read_small(repo_root, &dir.join("server.json")) {
         match serde_json::from_str::<Value>(&text) {
             Ok(doc) => match classify_manifest(&doc) {
                 Some(entry) => {
-                    return Ok(Found {
-                        how: How::ServerJson,
-                        entry,
-                        notes,
-                    });
+                    return Ok(answer(How::ServerJson, entry, notes, unverified, None));
                 }
                 None => notes.push(
                     "server.json declares no package or https endpoint Talaria can run (npm, PyPI, a container image, or a streamable-http remote)".into(),
@@ -466,7 +656,23 @@ pub async fn detect(
     let pyproject =
         read_small(repo_root, &dir.join("pyproject.toml")).and_then(|t| read_pyproject(&t));
 
-    // 2. A published package that points back here.
+    // 2. A published package built from here — or one that only says so.
+    let unproven = |registry: &str, name: &str| {
+        if credentialed {
+            format!(
+                "{registry} has a package named {name} that names this repository, but nothing proves it was published from it (it carries no provenance), and a repository read with the registered git host's login is never swapped for a public package on its word — the source is built instead"
+            )
+        } else {
+            format!(
+                "{registry} has a package named {name} that names this repository, but nothing proves it was published from it (it carries no provenance): the source is built when it can be, and the package is offered beside it"
+            )
+        }
+    };
+    let warning = |registry: &str, name: &str| {
+        format!(
+            "Anyone can publish a package that names a repository. {registry} cannot show that {name} was published from {repo_label}: it carries no provenance. Use it only if you know who publishes it."
+        )
+    };
     if let Some(pkg) = &package_json
         && let Some(name) = pkg.get("name").and_then(Value::as_str)
         && npm_name_ok(name)
@@ -514,16 +720,35 @@ pub async fn detect(
                         .get("description")
                         .and_then(Value::as_str)
                         .map(str::to_string);
-                    return Ok(Found {
-                        how: How::Npm,
-                        entry: entry(
-                            link,
-                            unscoped(name),
-                            description,
-                            stdio_package("npm", name, version, "", None),
-                        ),
-                        notes,
-                    });
+                    let e = entry(
+                        link,
+                        unscoped(name),
+                        description,
+                        stdio_package("npm", name, version.clone(), "", None),
+                    );
+                    let proven = match version.as_deref() {
+                        Some(v) => npm_verified(regs, name, v, &manifest, link).await,
+                        None => false,
+                    };
+                    if proven {
+                        notes.push(format!(
+                            "npm's provenance for {name} {} says it was built from this repository",
+                            version.as_deref().unwrap_or_default()
+                        ));
+                        return Ok(answer(How::Npm, e, notes, unverified, None));
+                    }
+                    notes.push(unproven("npm", name));
+                    if !credentialed {
+                        unverified.push(Alternative {
+                            how: How::Npm,
+                            label: format!(
+                                "the npm package {name}{}",
+                                version.map(|v| format!(" {v}")).unwrap_or_default()
+                            ),
+                            warning: warning("npm", name),
+                            entry: with_source(e, link, sha, How::Npm),
+                        });
+                    }
                 }
             }
             None => notes.push(format!("{name} is not published on npm")),
@@ -585,16 +810,35 @@ pub async fn detect(
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                         .or_else(|| py.description.clone());
-                    return Ok(Found {
-                        how: How::Pypi,
-                        entry: entry(
-                            link,
-                            name,
-                            description,
-                            stdio_package("pypi", name, version, "", None),
-                        ),
-                        notes,
-                    });
+                    let e = entry(
+                        link,
+                        name,
+                        description,
+                        stdio_package("pypi", name, version.clone(), "", None),
+                    );
+                    let proven = match version.as_deref() {
+                        Some(v) => pypi_verified(regs, name, v, link).await,
+                        None => false,
+                    };
+                    if proven {
+                        notes.push(format!(
+                            "PyPI's provenance for {name} {} names this repository as its trusted publisher",
+                            version.as_deref().unwrap_or_default()
+                        ));
+                        return Ok(answer(How::Pypi, e, notes, unverified, None));
+                    }
+                    notes.push(unproven("PyPI", name));
+                    if !credentialed {
+                        unverified.push(Alternative {
+                            how: How::Pypi,
+                            label: format!(
+                                "the PyPI project {name}{}",
+                                version.map(|v| format!(" {v}")).unwrap_or_default()
+                            ),
+                            warning: warning("PyPI", name),
+                            entry: with_source(e, link, sha, How::Pypi),
+                        });
+                    }
                 }
             }
             None => notes.push(format!("{name} is not published on PyPI")),
@@ -616,6 +860,10 @@ pub async fn detect(
         dockerfile,
         context: context.to_string(),
         entry,
+        base: None,
+        dockerfile_text: None,
+        generator: None,
+        rebuilt: None,
     };
 
     // 3. The repository's own Dockerfile.
@@ -639,9 +887,15 @@ pub async fn detect(
         } else {
             link.path.as_str()
         };
-        return Ok(Found {
-            how: How::Dockerfile,
-            entry: build_entry(
+        let exposes = exposed_port(&text);
+        if let Some(port) = exposes {
+            notes.push(format!(
+                "{rel} exposes port {port}: if the server speaks HTTP there rather than stdio, choose HTTP when installing"
+            ));
+        }
+        return Ok(answer(
+            How::Dockerfile,
+            build_entry(
                 link,
                 sha,
                 &folder_name,
@@ -649,7 +903,9 @@ pub async fn detect(
                 base(Recipe::Dockerfile, Some(rel), context, None),
             ),
             notes,
-        });
+            unverified,
+            exposes,
+        ));
     }
 
     // 4. A generated container for the source.
@@ -676,9 +932,14 @@ pub async fn detect(
             });
         match picked {
             Some(script) => {
-                return Ok(Found {
-                    how: How::Node,
-                    entry: build_entry(
+                if node_install(&dir) == NodeInstall::NpmInstall {
+                    notes.push(
+                        "there is no lockfile (package-lock.json, pnpm-lock.yaml or yarn.lock), so the dependencies resolve when the image is built — a later rebuild can pick up newer ones".into(),
+                    );
+                }
+                return Ok(answer(
+                    How::Node,
+                    build_entry(
                         link,
                         sha,
                         unscoped(name),
@@ -686,7 +947,9 @@ pub async fn detect(
                         base(Recipe::Node, None, &link.path, Some(script)),
                     ),
                     notes,
-                });
+                    unverified,
+                    None,
+                ));
             }
             None => notes.push("package.json declares no bin or main script to run".into()),
         }
@@ -699,10 +962,16 @@ pub async fn detect(
                         "pyproject.toml declares several commands; running \"{script}\""
                     ));
                 }
+                let lock = dir.join("uv.lock");
+                if !(within(repo_root, &lock) && lock.is_file()) {
+                    notes.push(
+                        "there is no uv.lock, so the dependencies resolve when the image is built — a later rebuild can pick up newer ones".into(),
+                    );
+                }
                 let title = py.name.clone().unwrap_or_else(|| folder_name.clone());
-                return Ok(Found {
-                    how: How::Python,
-                    entry: build_entry(
+                return Ok(answer(
+                    How::Python,
+                    build_entry(
                         link,
                         sha,
                         &title,
@@ -710,20 +979,31 @@ pub async fn detect(
                         base(Recipe::Python, None, &link.path, Some(script)),
                     ),
                     notes,
-                });
+                    unverified,
+                    None,
+                ));
             }
             _ => notes.push("pyproject.toml declares no console script to run".into()),
         }
     }
 
+    // Nothing to build: a package that only names this repository is the
+    // one answer left, and the admin is told so before anything installs.
+    if !unverified.is_empty() {
+        let first = unverified.remove(0);
+        notes.insert(0, first.warning.clone());
+        return Ok(Found {
+            how: first.how,
+            entry: first.entry,
+            notes,
+            verified: false,
+            alternatives: unverified,
+            exposes: None,
+        });
+    }
+
     let mut why = format!(
-        "{}{} has no server.json, no npm or PyPI package that points back to it, no Dockerfile, and no Node or Python entry point Talaria could build",
-        link.src.repo,
-        if link.path.is_empty() {
-            String::new()
-        } else {
-            format!("/{}", link.path)
-        },
+        "{repo_label} has no server.json, no npm or PyPI package built from it, no Dockerfile, and no Node or Python entry point Talaria could build",
     );
     if !notes.is_empty() {
         why.push_str(&format!(" ({})", notes.join("; ")));
@@ -743,10 +1023,14 @@ mod tests {
     struct Stub {
         npm: HashMap<String, Value>,
         pypi: HashMap<String, Value>,
+        attestations: HashMap<String, Value>,
+        simple: HashMap<String, Value>,
+        docs: HashMap<String, Value>,
     }
 
     // Keyed `name@version`, `name@latest` for npm's latest and PyPI's
-    // unversioned document.
+    // unversioned document; npm attestations by `name@version`, PyPI's
+    // simple API by name, provenance documents by URL.
     impl Registries for Stub {
         async fn npm(&self, name: &str, version: &str) -> Option<Value> {
             self.npm.get(&format!("{name}@{version}")).cloned()
@@ -755,6 +1039,59 @@ mod tests {
             self.pypi
                 .get(&format!("{name}@{}", version.unwrap_or("latest")))
                 .cloned()
+        }
+        async fn npm_attestations(&self, name: &str, version: &str) -> Option<Value> {
+            self.attestations.get(&format!("{name}@{version}")).cloned()
+        }
+        async fn pypi_files(&self, name: &str) -> Option<Value> {
+            self.simple.get(name).cloned()
+        }
+        async fn fetch_json(&self, url: &str) -> Option<Value> {
+            self.docs.get(url).cloned()
+        }
+    }
+
+    impl Stub {
+        /// npm's manifest for `name@version` naming `repo`, with npm's
+        /// provenance naming `built_from` when given.
+        fn npm_release(
+            &mut self,
+            name: &str,
+            version: &str,
+            repo: &str,
+            built_from: Option<&str>,
+            latest: bool,
+        ) {
+            let mut manifest = json!({"version": version, "repository": {"url": format!("git+{repo}.git")}, "bin": "dist/index.js"});
+            if let Some(from) = built_from {
+                manifest["dist"] = json!({"attestations": {"url": "x", "provenance": {"predicateType": "https://slsa.dev/provenance/v1"}}});
+                self.attestations.insert(
+                    format!("{name}@{version}"),
+                    crate::provenance::tests::npm_doc(from, SHA),
+                );
+            }
+            self.npm
+                .insert(format!("{name}@{version}"), manifest.clone());
+            if latest {
+                self.npm.insert(format!("{name}@latest"), manifest);
+            }
+        }
+
+        /// PyPI's provenance for `name`'s `version` wheel, naming `repo`
+        /// (`owner/repo` on GitHub) as its trusted publisher.
+        fn pypi_provenance(&mut self, name: &str, version: &str, repo: &str) {
+            let file = format!("{}-{version}-py3-none-any.whl", name.replace('-', "_"));
+            let url = format!("https://pypi.org/integrity/{name}/{version}/{file}/provenance");
+            let files = self
+                .simple
+                .entry(name.to_string())
+                .or_insert_with(|| json!({"files": []}));
+            files["files"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"filename": file, "provenance": url}));
+            self.docs
+                .insert(url, crate::provenance::tests::pypi_doc("GitHub", repo));
         }
     }
 
@@ -785,7 +1122,20 @@ mod tests {
 
     async fn found(stub: &Stub, files: &[(&str, &str)], raw: &str) -> Result<Found, String> {
         let c = Checkout::new(files);
-        detect(stub, &c.0, &link(raw), SHA).await
+        detect(stub, &c.0, &link(raw), SHA, false).await
+    }
+
+    async fn found_private(
+        stub: &Stub,
+        files: &[(&str, &str)],
+        raw: &str,
+    ) -> Result<Found, String> {
+        let c = Checkout::new(files);
+        detect(stub, &c.0, &link(raw), SHA, true).await
+    }
+
+    fn source_of_entry(e: &LibraryServer) -> Source {
+        Source::from_value(e.package.as_ref().unwrap().source.as_ref().unwrap()).unwrap()
     }
 
     fn build_of(f: &Found) -> RepoBuild {
@@ -817,19 +1167,35 @@ mod tests {
         );
         assert_eq!(p.declared_env[0].name, "API_KEY");
         assert!(p.build.is_none());
+        let src = Source::from_value(p.source.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            (
+                src.url.as_str(),
+                src.sha.as_str(),
+                src.how.as_str(),
+                src.git_ref
+            ),
+            ("https://github.com/o/r", SHA, "server.json", None)
+        );
+        assert!(f.verified && f.alternatives.is_empty());
     }
 
     #[tokio::test]
     async fn a_tag_installs_the_release_it_declares_when_the_registry_has_it() {
-        let back = json!({"url": "git+https://github.com/o/r.git"});
         let mut stub = Stub::default();
-        stub.npm.insert(
-            "w@1.0.0".into(),
-            json!({"version":"1.0.0","repository":back,"bin":"a.js"}),
+        stub.npm_release(
+            "w",
+            "1.0.0",
+            "https://github.com/o/r",
+            Some("https://github.com/o/r"),
+            false,
         );
-        stub.npm.insert(
-            "w@latest".into(),
-            json!({"version":"2.0.0","repository":back,"bin":"a.js"}),
+        stub.npm_release(
+            "w",
+            "2.0.0",
+            "https://github.com/o/r",
+            Some("https://github.com/o/r"),
+            true,
         );
         let pinned = found(
             &stub,
@@ -879,12 +1245,14 @@ mod tests {
             "t@latest".into(),
             json!({"info":{"version":"2026.1.1","project_urls":urls}}),
         );
+        stub.pypi_provenance("t", "2025.7.1", "o/r");
         let py =
             "[project]\nname = \"t\"\nversion = \"2025.7.1\"\n[project.scripts]\nt = \"t:main\"\n";
         let f = found(&stub, &[("pyproject.toml", py)], "o/r")
             .await
             .unwrap();
         assert_eq!(f.how, How::Pypi);
+        assert!(f.verified);
         assert_eq!(
             f.entry.package.unwrap().version.as_deref(),
             Some("2025.7.1")
@@ -896,7 +1264,12 @@ mod tests {
         let mut stub = Stub::default();
         stub.npm.insert(
             "@o/weather-mcp@latest".into(),
-            json!({"version":"2.0.1","repository":{"url":"git+https://github.com/o/r.git"},"bin":{"weather-mcp":"dist/index.js"},"description":"Forecasts"}),
+            json!({"version":"2.0.1","repository":{"url":"git+https://github.com/o/r.git"},"bin":{"weather-mcp":"dist/index.js"},"description":"Forecasts",
+                   "dist":{"attestations":{"url":"x","provenance":{"predicateType":"https://slsa.dev/provenance/v1"}}}}),
+        );
+        stub.attestations.insert(
+            "@o/weather-mcp@2.0.1".into(),
+            crate::provenance::tests::npm_doc("https://github.com/o/r", SHA),
         );
         let f = found(
             &stub,
@@ -919,6 +1292,15 @@ mod tests {
         );
         assert_eq!(f.entry.title, "weather-mcp");
         assert_eq!(f.entry.registry_name, "repo:github.com/o/r");
+        assert!(f.verified && f.alternatives.is_empty());
+        assert_eq!(source_of_entry(&f.entry).how, "npm");
+        assert!(
+            f.notes.iter().any(|n| n.contains(
+                "provenance for @o/weather-mcp 2.0.1 says it was built from this repository"
+            )),
+            "{:?}",
+            f.notes
+        );
     }
 
     #[tokio::test]
@@ -958,6 +1340,11 @@ mod tests {
             "mcp-server-fetch@latest".into(),
             json!({"info":{"version":"2026.11.27","summary":"Fetch","project_urls":{"Repository":"https://github.com/modelcontextprotocol/servers/tree/main/src/fetch"}}}),
         );
+        stub.pypi_provenance(
+            "mcp-server-fetch",
+            "2026.11.27",
+            "modelcontextprotocol/servers",
+        );
         let py = "[project]\nname = \"mcp-server-fetch\"\n[project.scripts]\nmcp-server-fetch = \"mcp_server_fetch:main\"\n";
         let f = found(
             &stub,
@@ -978,6 +1365,11 @@ mod tests {
         assert_eq!(
             f.entry.registry_name,
             "repo:github.com/modelcontextprotocol/servers/src/fetch"
+        );
+        let src = source_of_entry(&f.entry);
+        assert_eq!(
+            (src.path.as_str(), src.git_ref.as_deref(), src.how.as_str()),
+            ("src/fetch", Some("main"), "pypi")
         );
     }
 
@@ -1092,9 +1484,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(build_of(&f).entry.as_deref(), Some("server.js"));
+        // A private package is never looked up: the only note is the
+        // missing lockfile's.
+        assert_eq!(f.notes.len(), 1, "{:?}", f.notes);
         assert!(
-            f.notes.is_empty(),
-            "a private package is never looked up: {:?}",
+            f.notes[0].starts_with("there is no lockfile"),
+            "{:?}",
             f.notes
         );
     }
@@ -1128,7 +1523,7 @@ mod tests {
         .unwrap();
         let c = Checkout::new(&[("Dockerfile", "FROM scratch\n")]);
         std::os::unix::fs::symlink(outside.join("server.json"), c.0.join("server.json")).unwrap();
-        let f = detect(&Stub::default(), &c.0, &link("o/r"), SHA)
+        let f = detect(&Stub::default(), &c.0, &link("o/r"), SHA, false)
             .await
             .unwrap();
         // The host's file was never read: the repository's own Dockerfile won.
@@ -1141,6 +1536,7 @@ mod tests {
             &c.0,
             &link("https://github.com/o/r/tree/main/srv"),
             SHA,
+            false,
         )
         .await
         .err()
@@ -1202,5 +1598,171 @@ mod tests {
             "x"
         );
         assert_eq!(pep503("Weather__MCP.server"), "weather-mcp-server");
+    }
+
+    #[tokio::test]
+    async fn a_package_that_only_names_this_repository_is_offered_not_installed() {
+        // Points back, runnable, no provenance: the Dockerfile is built, and
+        // the package rides beside it with the warning.
+        let mut stub = Stub::default();
+        stub.npm_release("weather", "1.0.0", "https://github.com/o/r", None, true);
+        let files = [
+            (
+                "package.json",
+                r#"{"name":"weather","version":"1.0.0","bin":"dist/index.js"}"#,
+            ),
+            ("Dockerfile", "FROM node\nCOPY . .\nEXPOSE 8080/tcp\n"),
+        ];
+        let f = found(&stub, &files, "o/r").await.unwrap();
+        assert_eq!(f.how, How::Dockerfile);
+        assert!(f.verified);
+        assert_eq!(f.exposes, Some(8080));
+        assert_eq!(f.alternatives.len(), 1);
+        let alt = &f.alternatives[0];
+        assert_eq!(
+            (alt.how, alt.label.as_str()),
+            (How::Npm, "the npm package weather 1.0.0")
+        );
+        assert!(alt.warning.starts_with("Anyone can publish a package that names a repository. npm cannot show that weather was published from o/r"), "{}", alt.warning);
+        assert_eq!(source_of_entry(&alt.entry).how, "npm");
+        assert_eq!(source_of_entry(&f.entry).how, "dockerfile");
+        assert!(
+            f.notes
+                .iter()
+                .any(|n| n.contains("nothing proves it was published from it")),
+            "{:?}",
+            f.notes
+        );
+        // Serialized as the route answers it.
+        let v = serde_json::to_value(&f.alternatives).unwrap();
+        assert_eq!(v[0]["how"], "npm");
+        assert_eq!(v[0]["entry"]["package"]["source"]["how"], "npm");
+
+        // Provenance from ANOTHER repository proves nothing either.
+        let mut stub = Stub::default();
+        stub.npm_release(
+            "weather",
+            "1.0.0",
+            "https://github.com/o/r",
+            Some("https://github.com/squatter/r"),
+            true,
+        );
+        let f = found(&stub, &files, "o/r").await.unwrap();
+        assert_eq!((f.how, f.alternatives.len()), (How::Dockerfile, 1));
+
+        // Read with the git host's login: never offered at all.
+        let mut stub = Stub::default();
+        stub.npm_release("weather", "1.0.0", "https://github.com/o/r", None, true);
+        let f = found_private(&stub, &files, "o/r").await.unwrap();
+        assert_eq!(f.how, How::Dockerfile);
+        assert!(f.alternatives.is_empty());
+        assert!(
+            f.notes
+                .iter()
+                .any(|n| n.contains("never swapped for a public package")),
+            "{:?}",
+            f.notes
+        );
+    }
+
+    #[tokio::test]
+    async fn with_nothing_to_build_an_unproven_package_is_the_answer_marked_so() {
+        let mut stub = Stub::default();
+        stub.pypi.insert(
+            "lone@latest".into(),
+            json!({"info":{"version":"1.0.0","project_urls":{"Source":"https://github.com/o/r"}}}),
+        );
+        // Its provenance names another repository.
+        stub.pypi_provenance("lone", "1.0.0", "squatter/r");
+        let py = "[project]\nname = \"lone\"\n[project.scripts]\nlone = \"lone:main\"\n";
+        // A console script exists, so this builds: the package is the alternative.
+        let built = found(&stub, &[("pyproject.toml", py)], "o/r")
+            .await
+            .unwrap();
+        assert_eq!(
+            (built.how, built.verified, built.alternatives.len()),
+            (How::Python, true, 1)
+        );
+        assert!(
+            built
+                .notes
+                .iter()
+                .any(|n| n.contains("there is no uv.lock")),
+            "{:?}",
+            built.notes
+        );
+        // A package.json naming an npm package with nothing to run locally:
+        // the unverified package is the answer, and says so first.
+        let mut stub = Stub::default();
+        stub.npm_release("lone-npm", "2.0.0", "https://github.com/o/r", None, true);
+        let f = found(&stub, &[("package.json", r#"{"name":"lone-npm"}"#)], "o/r")
+            .await
+            .unwrap();
+        assert_eq!(f.how, How::Npm);
+        assert!(!f.verified);
+        assert!(
+            f.notes[0].starts_with("Anyone can publish"),
+            "{:?}",
+            f.notes
+        );
+        assert_eq!(source_of_entry(&f.entry).how, "npm");
+        // Private: the same checkout has no answer at all.
+        let err = found_private(&stub, &[("package.json", r#"{"name":"lone-npm"}"#)], "o/r")
+            .await
+            .err()
+            .unwrap();
+        assert!(err.starts_with("o/r has no server.json"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_lockfile_less_node_build_says_its_dependencies_float() {
+        let f = found(
+            &Stub::default(),
+            &[(
+                "package.json",
+                r#"{"name":"x","private":true,"main":"index.js"}"#,
+            )],
+            "o/r",
+        )
+        .await
+        .unwrap();
+        assert!(
+            f.notes.iter().any(|n| n.contains("there is no lockfile")),
+            "{:?}",
+            f.notes
+        );
+        let locked = found(
+            &Stub::default(),
+            &[
+                (
+                    "package.json",
+                    r#"{"name":"x","private":true,"main":"index.js"}"#,
+                ),
+                ("package-lock.json", "{}"),
+            ],
+            "o/r",
+        )
+        .await
+        .unwrap();
+        assert!(locked.notes.is_empty(), "{:?}", locked.notes);
+        let src = source_of_entry(&locked.entry);
+        assert_eq!((src.how.as_str(), src.sha.as_str()), ("node", SHA));
+    }
+
+    #[test]
+    fn the_final_stage_says_which_port_it_exposes() {
+        assert_eq!(exposed_port("FROM node\nEXPOSE 3000\n"), Some(3000));
+        assert_eq!(
+            exposed_port("FROM node\nexpose 53/udp 8080/tcp\n"),
+            Some(8080)
+        );
+        assert_eq!(exposed_port("FROM node\nEXPOSE ${PORT}\n"), None);
+        assert_eq!(exposed_port("FROM node\nEXPOSE \\\n  9000\n"), Some(9000));
+        // A builder stage's port is not the server's.
+        assert_eq!(
+            exposed_port("FROM golang AS build\nEXPOSE 6060\nFROM alpine\nCMD [\"srv\"]\n"),
+            None
+        );
+        assert_eq!(exposed_port("FROM alpine\nCMD [\"srv\"]\n"), None);
     }
 }

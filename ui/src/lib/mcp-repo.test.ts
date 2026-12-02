@@ -20,12 +20,19 @@ describe('repoFoundLine', () => {
     )
   })
 
-  it('names a published package and the registry that points back', () => {
+  it('names a published package and the provenance that ties it to the repository', () => {
     expect(repoFoundLine(found('pypi', { kind: 'pypi', identifier: 'mcp-server-fetch', version: '2025.4.7' }))).toBe(
-      'Published package mcp-server-fetch@2025.4.7 (its PyPI page points back to this repository)',
+      "Published package mcp-server-fetch@2025.4.7 (PyPI's provenance shows it was published from this repository)",
     )
     expect(repoFoundLine(found('npm', { kind: 'npm', identifier: 'acme-mcp', version: null }))).toBe(
-      'Published package acme-mcp (its npm page points back to this repository)',
+      "Published package acme-mcp (npm's provenance shows it was published from this repository)",
+    )
+  })
+
+  it('says when nothing proves a package came from the repository', () => {
+    const r = found('npm', { kind: 'npm', identifier: 'acme-mcp', version: '1.0.0' })
+    expect(repoFoundLine({ ...r, entry: { ...r.entry, verified: false } })).toBe(
+      'Published package acme-mcp@1.0.0 (its npm page names this repository, but nothing proves it was published from it)',
     )
   })
 

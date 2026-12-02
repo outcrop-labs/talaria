@@ -190,6 +190,15 @@ pub mod group_key {
     pub fn mcp_down(server_id: &str) -> String {
         format!("mcp:{server_id}:down")
     }
+    /// A newer release of one package server (talaria-mcp `upkeep`).
+    pub fn mcp_update(server_id: &str) -> String {
+        format!("mcp:{server_id}:update")
+    }
+    /// How one package server's last update, rebuild, roll back or build
+    /// ended: a later run's notice refreshes the open row.
+    pub fn mcp_upkeep(server_id: &str) -> String {
+        format!("mcp:{server_id}:upkeep")
+    }
     /// The agent image channel's alerts: one open row per topic (a digest's
     /// failed rollout, `<digest>:failed`; a stuck state, `checks-failing`).
     pub fn hermes(topic: &str) -> String {
@@ -259,6 +268,8 @@ mod tests {
         assert_eq!(group_key::channel_activity("c1"), "channel:c1:activity");
         assert_eq!(group_key::channel_thread("m1"), "reply:m1");
         assert_eq!(group_key::mcp_down("s1"), "mcp:s1:down");
+        assert_eq!(group_key::mcp_update("s1"), "mcp:s1:update");
+        assert_eq!(group_key::mcp_upkeep("s1"), "mcp:s1:upkeep");
         assert_eq!(group_key::approval("a1"), "approval:a1");
         assert_eq!(
             group_key::outreach("margaret", "2026-10-31"),

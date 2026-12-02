@@ -862,6 +862,10 @@ pub async fn register_all(state: &AppState, run: Arc<RunDeps>, rt: RealtimeDeps,
     talaria_mcp::pkg::register_pkg_reconcile_job(state.pg.clone(), sb.clone());
     talaria_mcp::calls::register_mcp_calls_prune_job(state.pg.clone());
     talaria_mcp::health::register_mcp_health_job(state.pg.clone(), sb.clone(), rt.clone());
+    // Installed package servers asked where they come from whether a newer
+    // release is out (six-hourly, leased): admins told once per release, the
+    // servers set to update automatically updated (talaria-mcp `upkeep`).
+    talaria_mcp::upkeep::register_mcp_upkeep_job(state.pg.clone(), sb.clone(), rt.clone());
     talaria_update_job::register_update_check_job(Arc::new(talaria_update_job::UpdateDeps {
         state: state.clone(),
     }));
@@ -1112,6 +1116,10 @@ mod tests {
         assert!(
             names.contains(&JobName::McpHealth),
             "mcp-health fell out of the job table — a revoked key or a dead MCP host would read healthy forever"
+        );
+        assert!(
+            names.contains(&JobName::McpUpkeepCheck),
+            "mcp-upkeep-check fell out of the job table — installed MCP servers would never hear of a newer release"
         );
         assert!(
             names.contains(&JobName::McpCallsPrune),
