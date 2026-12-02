@@ -70,7 +70,8 @@ const tools = (n: number | null | undefined) => (n == null ? '' : `, ${n} tool${
 
 /** How a finished run ended, in one sentence; null while it runs. */
 export function runOutcome(run: UpkeepRunRow | null | undefined): { text: string; failed: boolean } | null {
-  if (!run || runActive(run)) return null
+  // The phase itself, not runActive: its guard would narrow a finished run to never.
+  if (!run || ACTIVE.has(run.phase)) return null
   const why = run.error?.trim().replace(/\.$/, '')
   if (run.phase === 'done') {
     if (run.kind === 'rebuild') return { text: `Rebuilt${tools(run.tools)}.`, failed: false }
@@ -121,7 +122,7 @@ export function readsWithoutAsking(link: string): boolean {
   // owner/repo is GitHub's shorthand.
   if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(l)) return true
   const scp = /^git@([^:/]+):/.exec(l)
-  if (scp) return WELL_KNOWN.has(scp[1].toLowerCase())
+  if (scp) return WELL_KNOWN.has((scp[1] ?? '').toLowerCase())
   try {
     const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(l) ? l : `https://${l}`)
     return u.protocol === 'https:' && WELL_KNOWN.has(u.hostname.toLowerCase())

@@ -1282,6 +1282,20 @@ async fn drive(
     {
         return failed(&target, &key, e);
     }
+    // A rebuild that came out the same (a tag that still pulls the digest it
+    // pinned) switches nothing: it restarts what runs, and the roll back
+    // target stays the one before it.
+    if kind == RunKind::Rebuild && runnable_copy(&current) == runnable_copy(&candidate) {
+        stop_pkg(&server.name).await;
+        set_run(pg, server_id, run_id, |run| {
+            run.insert("phase".into(), json!("verifying"));
+        })
+        .await;
+        return match verify(pg, sb, server_id).await {
+            Ok(tools) => Outcome::Done { target, key, tools },
+            Err(e) => failed(&target, &key, format!("{target} did not start: {e}")),
+        };
+    }
     // 3. Switch.
     set_run(pg, server_id, run_id, |run| {
         run.insert("phase".into(), json!("switching"));
