@@ -222,6 +222,22 @@ pub fn package_label(package: &Value) -> String {
     }
 }
 
+/// What a roll back would restore, in words. A rebuild (or a re-pull)
+/// keeps the same commit or version as its roll back target, so the label
+/// says which build it is rather than repeat what runs now. Pure.
+pub fn previous_label(package: &Value) -> Option<String> {
+    let prev = package.get("previous").filter(|p| p.is_object())?;
+    let label = package_label(prev);
+    if label != package_label(package) {
+        return Some(label);
+    }
+    Some(if prev.get("build").is_some_and(Value::is_object) {
+        format!("{label}, the build before")
+    } else {
+        format!("{label}, the image before")
+    })
+}
+
 /// What a package follows for its updates, in words. Pure.
 pub fn tracks_label(package: &Value) -> String {
     if let Some(src) = source_of(package) {
@@ -299,10 +315,7 @@ pub fn upkeep_wire(package: Option<&Value>) -> Value {
             }
             Value::Object(out)
         });
-    let previous = package
-        .get("previous")
-        .filter(|p| p.is_object())
-        .map(package_label);
+    let previous = previous_label(package);
     json!({
         "current": package_label(package),
         "tracks": tracks_label(package),
@@ -805,7 +818,27 @@ pub async fn plan_update(
 ) -> Result<Plan, String> {
     if let Some(src) = source_of(package) {
         let creds = PlatformCredentials { pg, sb, actor };
-        let wanted = git_ref.map(str::to_string).or_else(|| src.git_ref.clone());
+        // A ref the admin names is read as asked. Otherwise the source says
+        // what is newest — the same branch's head, or for a tag a NEWER tag:
+        // reading the installed tag again would find nothing to move to.
+        let wanted = match git_ref {
+            Some(r) => Some(r.to_string()),
+            None => match talaria_mcp_source::newest(&creds, &src).await? {
+                Some(n) => n.git_ref,
+                None => {
+                    return Ok(Plan {
+                        package: runnable_copy(package),
+                        label: src.current_label(),
+                        target: src.sha.clone(),
+                        up_to_date: true,
+                        how: Some(src.how.clone()),
+                        notes: Vec::new(),
+                        compare_url: None,
+                        verified: true,
+                    });
+                }
+            },
+        };
         let ref_changed = wanted != src.git_ref;
         // The stored source re-read directly: a folder link would put the
         // ref in the URL, where a ref with a `/` cannot ride.
@@ -1078,7 +1111,7 @@ pub async fn start(
         )));
     }
     let target = match kind {
-        RunKind::Rollback => previous.map(package_label).unwrap_or_default(),
+        RunKind::Rollback => previous_label(&package).unwrap_or_default(),
         RunKind::Rebuild => package_label(&package),
         RunKind::Update => package
             .pointer("/upkeep/check/available/label")
@@ -1251,7 +1284,8 @@ async fn drive(
                 if let Some(o) = doc.as_object_mut() {
                     o.remove("replacedAt");
                 }
-                (doc, package_label(prev), String::new(), false)
+                let label = previous_label(&current).unwrap_or_else(|| package_label(prev));
+                (doc, label, String::new(), false)
             }
             None => return failed("", "", "nothing to roll back to".into()),
         },
@@ -1875,6 +1909,21 @@ pub fn register_mcp_upkeep_job(pg: PgPool, sb: SecretBox, realtime: RealtimeDeps
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_roll_back_target_of_the_same_version_says_which_build_it_is() {
+        let npm = |v: &str| json!({ "kind": "npm", "identifier": "x", "version": v });
+        let mut doc = npm("2.0.0");
+        doc["previous"] = npm("1.0.0");
+        assert_eq!(previous_label(&doc).as_deref(), Some("1.0.0"));
+        let mut img = json!({ "kind": "oci", "image": "ghcr.io/x/y", "version": "v1" });
+        img["previous"] = json!({ "kind": "oci", "image": "ghcr.io/x/y", "version": "v1" });
+        assert_eq!(
+            previous_label(&img).as_deref(),
+            Some("ghcr.io/x/y:v1, the image before")
+        );
+        assert_eq!(previous_label(&npm("2.0.0")), None);
+    }
 
     #[test]
     fn image_references_split_into_repository_and_tag() {
