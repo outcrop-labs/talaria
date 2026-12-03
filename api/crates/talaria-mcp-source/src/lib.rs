@@ -11,19 +11,31 @@
 //
 // The fetch is the app installer's (talaria-apps): the same URL rules, the
 // registered git host's read-only, repo-scoped login for a private
-// repository, the credential never in argv or a URL.
+// repository, the credential never in argv or a URL — with redirects off,
+// and a host on this deployment's own network refused unless a registered
+// git host vouches for it (git.rs, source.rs).
+//
+// What a commit resolved to keeps its `Source` (source.rs), so an update can
+// read the same place again and say what is newer there.
 
 pub mod build;
 pub mod detect;
+mod git;
 pub mod link;
+mod provenance;
+pub mod source;
 
-use talaria_apps::git::{fetch_into, remove_tree};
+use talaria_apps::git::{GitAuth, remove_tree};
 use talaria_apps::lifecycle::{Credentials, auth_for};
 use talaria_mcp_library::LibraryServer;
 
-pub use build::{Recipe, RepoBuild, build_image, image_present};
-pub use detect::{How, LiveRegistries, Registries};
+pub use build::{
+    BuildFailure, BuildOpts, Built, GENERATOR, Recipe, RepoBuild, build_image, image_present,
+    sweep_scratch,
+};
+pub use detect::{Alternative, How, LiveRegistries, Registries};
 pub use link::{RepoLink, parse_link};
+pub use source::{Newest, RefKind, Source, newest, version_cmp, version_newer};
 /// The credentials a fetch spends — the app installer's, re-exported so a
 /// route reaches them through this crate.
 pub use talaria_apps::lifecycle::PlatformCredentials;
@@ -35,6 +47,17 @@ pub struct Resolved {
     pub how: How,
     pub notes: Vec<String>,
     pub entry: LibraryServer,
+    /// Where it came from — also in `entry.package.source` when the entry
+    /// is a package.
+    pub source: Source,
+    /// The repository Dockerfile's EXPOSE port (Dockerfile answers).
+    pub exposes: Option<u16>,
+    /// False only when `entry` is a registry package nothing proves was
+    /// built from this repository (it had nothing else to run).
+    pub verified: bool,
+    /// Packages that name this repository without provenance, offered
+    /// beside a built answer.
+    pub alternatives: Vec<Alternative>,
 }
 
 /// git's own refusal, with what it means when the words alone do not say:
@@ -70,14 +93,29 @@ pub async fn resolve(
     git_ref: Option<&str>,
 ) -> Result<Resolved, String> {
     let link = parse_link(raw_url, git_ref)?;
+    resolve_link(creds, regs, link).await
+}
+
+/// `resolve`, for a link already parsed — an update reading a stored
+/// source again (`Source::repo_link`). A ref of HEAD is the default branch.
+pub async fn resolve_link(
+    creds: &impl Credentials,
+    regs: &impl Registries,
+    mut link: RepoLink,
+) -> Result<Resolved, String> {
+    if link.git_ref.as_deref() == Some("HEAD") {
+        link.git_ref = None;
+    }
     let (auth, note) = auth_for(creds, &link.src, None).await?;
+    source::guard_host(&link.src, &auth).await?;
+    let credentialed = matches!(auth, GitAuth::Login { .. });
     let dir = build::scratch();
     let result = async {
         tokio::fs::create_dir_all(&dir)
             .await
             .map_err(|e| format!("scratch directory: {e}"))?;
         let src = dir.join("src");
-        let sha = fetch_into(&src, &link.src, link.git_ref.as_deref(), &auth)
+        let sha = git::fetch_at(&src, &link.src, link.git_ref.as_deref(), &auth)
             .await
             .map_err(|e| explain_fetch(&e, &link))?;
         let root = src.join(&link.path);
@@ -89,7 +127,7 @@ pub async fn resolve(
                 link.git_ref.as_deref().unwrap_or("its default branch")
             ));
         }
-        let found = detect::detect(regs, &src, &link, &sha).await?;
+        let found = detect::detect(regs, &src, &link, &sha, credentialed).await?;
         Ok((sha, found))
     }
     .await;
@@ -102,12 +140,23 @@ pub async fn resolve(
     if let Some(n) = note {
         notes.push(n);
     }
+    let source = Source {
+        url: link.src.url.clone(),
+        git_ref: link.git_ref.clone(),
+        path: link.path.clone(),
+        sha: sha.clone(),
+        how: found.how.as_str().to_string(),
+    };
     Ok(Resolved {
         link,
         sha,
         how: found.how,
         notes,
         entry: found.entry,
+        source,
+        exposes: found.exposes,
+        verified: found.verified,
+        alternatives: found.alternatives,
     })
 }
 

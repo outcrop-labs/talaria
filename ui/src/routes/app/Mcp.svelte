@@ -13,6 +13,9 @@
   import { useIsAdmin, useSession } from '@/lib/session'
   import { MCP_TABS } from '@/lib/settings-nav'
   import McpAddServerModal from './McpAddServerModal.svelte'
+  import McpConfigureDialog from './McpConfigureDialog.svelte'
+  import McpUpdateDialog from './McpUpdateDialog.svelte'
+  import { closeServerDialog } from './mcp-dialogs'
   import McpMarketplaceModal from './McpMarketplaceModal.svelte'
   import McpRepoModal from './McpRepoModal.svelte'
   import McpServerCard from './McpServerCard.svelte'
@@ -69,6 +72,26 @@
   const closeRepo = () => void navigate('/mcp/:tab', { params: { tab: 'external' } })
   $effect(() => {
     if (install != null && tab !== 'external' && isUnder(route.pathname, '/mcp')) openRepo(install, installRef, true)
+  })
+
+  // UPDATE AND SETTINGS ARE LINKS TOO: /mcp/external?update=<name> and
+  // ?configure=<name> (mcp-dialogs.ts). A package server lists on the
+  // external tab, so a link that lands on /mcp is healed there, and one that
+  // names no server (removed, renamed) drops its param — both REPLACEs.
+  const updateName = $derived(param('update'))
+  const configureName = $derived(param('configure'))
+  const named = (name: string | null) => (name == null ? undefined : serversQuery.data?.find((s) => s.name === name))
+  const updating = $derived(named(updateName))
+  const configuring = $derived(named(configureName))
+  $effect(() => {
+    const kind = updateName != null ? 'update' : configureName != null ? 'configure' : null
+    if (!kind || !isUnder(route.pathname, '/mcp')) return
+    const name = (kind === 'update' ? updateName : configureName) as string
+    if (tab !== 'external') {
+      void navigate('/mcp/:tab', { params: { tab: 'external' }, search: { [kind]: name }, replace: true })
+      return
+    }
+    if (serversQuery.data && !named(name)) void navigate('/mcp/:tab', { params: { tab: 'external' }, replace: true })
   })
 </script>
 
@@ -160,5 +183,11 @@
     {#if adding === 'custom'}<McpAddServerModal onClose={() => (adding = null)} />{/if}
     {#if install != null && tab === 'external'}
       <McpRepoModal url={install} gitRef={installRef} onClose={closeRepo} onResolved={(url, ref) => openRepo(url, ref, true)} />
+    {/if}
+    {#if updating && tab === 'external'}
+      {#key updating.id}<McpUpdateDialog server={updating} onClose={closeServerDialog} />{/key}
+    {/if}
+    {#if configuring && tab === 'external'}
+      {#key configuring.id}<McpConfigureDialog server={configuring} onClose={closeServerDialog} />{/key}
     {/if}
 </SettingsPage>

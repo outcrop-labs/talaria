@@ -262,56 +262,168 @@ link anyone can hand an admin, `/mcp?install=<repository>&ref=<branch, tag or co
 dialog is open exactly while `install` is in the URL, so the address bar is always the share
 link. The link may be a repository page, its `.git` clone URL, `git@github.com:owner/repo`,
 bare `owner/repo`, or a folder in a monorepo (`…/tree/<ref>/<folder>`, GitLab's
-`…/-/tree/<ref>/<folder>`); a `?tab=` or `#readme` is dropped.
+`…/-/tree/<ref>/<folder>`); a `?tab=` or `#readme` is dropped. A shared link to github.com,
+gitlab.com, bitbucket.org or codeberg.org is read as soon as the dialog opens; any other host
+waits for the admin's **Read repository**, so a link alone never makes the server fetch from
+an address the admin has not looked at.
 
-`POST /api/mcp/library/repo` (`talaria-mcp-source`) fetches the repository at that ref, through
-the app installer's git path (`talaria-apps`): https only, a private repository read with the
-registered git host's read-only, repo-scoped login, the credential never in argv or a URL. It
-then asks the checkout how the server runs, and the first answer wins:
+`POST /api/mcp/library/repo` (`talaria-mcp-source`, audited as `mcp.repo_read`) fetches the
+repository at that ref through the app installer's git path (`talaria-apps`): https only, a
+private repository read with the registered git host's read-only, repo-scoped login, the
+credential never in argv or a URL. Git follows no redirect (`http.followRedirects=false`), and
+a host that resolves to a private, loopback or link-local address is refused unless a
+registered git host names it. It then asks the checkout how the server runs, and the first
+answer wins:
 
 1. **`server.json`** — the MCP registry's manifest, read by the catalog's own classifier: the
    publisher's packages or hosted endpoint, installed exactly as the marketplace entry would be.
-2. **A published package that points back** — package.json's name on npm (`/<name>/latest`) or
-   pyproject's on PyPI, but only when the registry's `repository` / project URLs name *this*
-   repository (a same-named package from elsewhere is reported and skipped). The version is
-   the one the commit declares when the registry has it — a link to a tag installs that tag's
-   release — else the latest, with a note. An older release installs as the registry resolves
-   it today, so a release whose dependencies were never bounded can fail to start (every 2025
-   `mcp-server-time` dies importing `mcp` 2.x); the resolver says so before the install, and
-   the card quotes the server's own error. Whose project it is reads from the release's
-   document and the project's latest one, since an old release may carry no project links.
-   Runs as a marketplace npm or PyPI package; nothing is built.
+   The repository naming its own package is the publisher's word, and is taken.
+2. **A published package proven to come from the repository** — package.json's name on npm or
+   pyproject's on PyPI, used only when the registry's provenance names *this* repository: npm's
+   SLSA attestation (`/-/npm/v1/attestations/<name>@<version>`, the building workflow's own
+   repository — never a build input the publishing client listed) or
+   PyPI's Trusted Publisher record (the integrity API's `publisher.repository`). Both
+   registries check the attestation when the package is published; Talaria reads their record.
+   A `repository` field or project URL alone proves nothing — anyone can publish a package that
+   claims a repository — so a package that only *says* it points back is not used: the
+   repository is built from source instead (steps 3 and 4), and the package is offered beside
+   that as an alternative with that warning, never for a repository read with credentials
+   (a private repository's unpublished name is exactly what a squatter takes). With nothing to
+   build, such a package is the only answer, marked unverified, and the dialog asks for an
+   explicit acknowledgement. The version is the one the commit declares when the registry has
+   it, else the latest, with a note; an older release can fail against today's dependencies
+   (every 2025 `mcp-server-time` dies importing `mcp` 2.x), and the card quotes the server's own
+   error.
 3. **The repository's Dockerfile** (or Containerfile) in the linked folder. A monorepo
-   Dockerfile that names its own folder (`COPY src/fs …`) builds from the repository root.
-4. **A generated container** — Node: install with the lockfile's manager (npm ci, pnpm, yarn),
-   run the `build` script when there is one, start package.json's `bin` (the one named like the
-   package, else one with "mcp" in it) or `main`. Python: `uv tool install` the checkout and run
-   its console script (PEP 621 or Poetry); a checkout with a `uv.lock` syncs exactly what it
-   locked (`uv sync --frozen`) instead.
+   Dockerfile that names its own folder (`COPY src/fs …`) builds from the repository root. A
+   Dockerfile that `EXPOSE`s a port is reported (`repo.exposes`), and the install dialog offers
+   HTTP on that port (path `/mcp`) beside the default stdio.
+4. **A generated container** — Node: install with the lockfile's manager (`npm ci`, pnpm,
+   yarn with `--frozen-lockfile`, or `--immutable` for Berry), run the `build` script when
+   there is one, start package.json's `bin` (the one named like the package, else one with
+   "mcp" in it) or `main`. Python: `uv tool install` the checkout and run its console script
+   (PEP 621 or Poetry); a checkout with a `uv.lock` syncs exactly what it locked
+   (`uv sync --frozen`) instead. A checkout with no lockfile gets a note: its dependencies
+   resolve when the image is built.
 
-Every step passed over leaves a note (no package of that name, one that points elsewhere, which
-of several commands was picked) and the dialog shows them; a repository with nothing runnable is
-refused with the list of what was looked for. The answer is a shelf entry, installed through the
-ordinary `POST /api/mcp/servers` and install dialog (env, run flags, the third-party
-acknowledgement).
+Every step passed over leaves a note and the dialog shows them; a repository with nothing
+runnable is refused with the list of what was looked for. The answer is a shelf entry, installed
+through the ordinary `POST /api/mcp/servers` and install dialog: a name (editable — two folders
+of one monorepo, or a marketplace server of the same title, would otherwise collide), env (the
+declared variables, plus free-form rows for a package that declares none), run flags, and the
+third-party acknowledgement. If a server already runs this repository and folder, the dialog
+says so (`installed`) and links to its update instead.
+
+Every package that came from a repository keeps its source on the row:
+`package.source = {url, ref, path, sha, how}` — the link, the ref it follows (none = the
+default branch), the folder, the commit installed and which step answered. That is what an
+update re-reads (below).
 
 Steps 3 and 4 install an **oci package whose image is built here**, not pulled. The row stores
 the recipe as `package.build` — repository URL, the exact commit, folder, `dockerfile` /
-`node` / `python`, context and entry — and the POST re-checks it and derives the image name from
-it (`talaria-mcp-src/<repo>:<commit12>-<recipe hash>`), never from the body. The build runs
-behind the POST's answer: `pull.state` reads `building`, then `ready` (and discovery runs, since
-the install could not ask a server that did not exist yet) or `error` with the build's last
-lines on the card. A build is a fresh fetch of that commit, one at a time per api, with the
-repository's own build steps and network, on BuildKit (the image carries the buildx plugin;
-the legacy builder refuses `RUN --mount`) — what the image *runs* gets every package's
-posture regardless (below). A built image the daemon has lost (pruned, a moved deployment) is
-rebuilt from its recipe on the next spawn; that call is told so. A build an api restart cut
-short is started again by the package pass (`resume_builds`, 30 s after boot, then every 5 min).
-The api lists a built server's tools itself once the image is ready and leaves the verdict on
-the card; a server that dies at startup is quoted there in its own last stderr lines, with
-every sealed value it was given cut out. The image runs as uid 65534 on a read-only root like
-every package, so a Dockerfile that only works as root (an interpreter under `/root`) fails
-with "permission denied" in its own words. A newer commit is a new install.
+`node` / `python`, context and entry — and the POST re-checks it, drops anything only a build
+may write, and names the image from it, never from the body. The build runs behind the POST's
+answer: `pull.state` reads `building`, then `ready` (and discovery runs, since the install
+could not ask a server that did not exist yet) or `error` with the build's last 40 lines on the
+card, secrets cut out; a failed build has **Retry the build** on its card. A generated recipe pins its base
+image by digest the first time it builds (`node:22-slim@sha256:…`, the uv image likewise) and
+keeps the exact Dockerfile it built (`build.dockerfileText`); the tag that was built
+(`talaria-mcp-src/<repo>:<commit12>-<hash of what was built>`) is written back as the image.
+So a built image the daemon has lost (pruned, a moved deployment) is rebuilt to the same tag
+from the same inputs on the next spawn, on that host, without touching the row's shared
+state; that call is told so. Builds run one at a time per api, on BuildKit (the image carries
+the buildx plugin; the legacy builder refuses `RUN --mount`), with the repository's own build
+steps and network, labelled with the instance that built them. A build or an update claims
+its row with a heartbeat every 30 s; the package pass (30 s after boot, then every 5 min)
+resumes one whose heartbeat has been quiet for 2 minutes — an api that stopped mid-build —
+on whichever api claims it first. Pull and build answers are written field by field and only
+while the row still describes what they were for, so a late answer never lands on a newer
+version. The image runs as uid 65534 on a read-only root like every package, so a Dockerfile
+that only works as root fails with "permission denied" in its own words.
+
+**Trust.** A repository's Dockerfile and build scripts run on this deployment's docker daemon
+with network access, as the repository's author wrote them: building is as much trust as
+running the image, which is why only an admin can do it. Not built: CPU and memory caps or
+egress filtering for build steps (that needs a dedicated buildx builder), a sparse fetch of a
+monorepo folder (the whole repository is fetched at one commit), and Talaria verifying an
+attestation's signature itself (the registry's record is read).
+
+## Updating a server
+
+Every package server — from a repository, the marketplace, or added by package name — can be
+moved forward from its card. What it follows depends on where it came from:
+
+| Installed from | Follows | Update available when |
+|---|---|---|
+| a repository, on a branch (or the default branch) | that branch | `git ls-remote` names a different commit |
+| a repository, at a tag | the repository's tags | a tag newer by version order exists |
+| a repository, at a commit | nothing (pinned) | never — follow a branch or tag from the update dialog |
+| npm / PyPI at a version | the registry's latest | it is newer than the installed version |
+| an image at a version tag | the marketplace mirror's newest version of that image | it is newer |
+| an image at a moving tag (`latest`, `main`) | the tag | the registry's digest for it differs from the pinned one |
+
+A hosted (remote) server updates itself and has nothing to update here.
+
+**Checking.** The leased job `mcp-upkeep-check` asks every enabled package server's source every
+6 hours (first run 10 minutes after boot); an admin can ask one now (Manage → **Check now**,
+the card's **Check for updates**, `POST /api/mcp/servers/{id}/update/check`). The answer stays
+on the row (`package.upkeep.check`: when, what is available, or the source's error). A release
+newer than the last one announced files one bell notice to the admins, linking to its update
+dialog; updating resolves it. The card shows **Update available** and an **Update** action.
+
+**The update dialog** is open while `?update=<server>` is in the URL. It previews before
+anything runs (`POST …/update/preview`): what runs now and what would, a link to the commits
+between them (GitHub, GitLab), the resolver's notes, a warning when the repository now runs
+differently (say, a Dockerfile where there was an npm package), and fields for the
+environment variables the new version declares that this server has not been given (a
+registry release's declarations come from the marketplace mirror's entry for that release; when
+the mirror does not list it, the dialog says its settings are not known here). A newer
+commit can declare an *older* release of the same package (a monorepo whose folder was not
+bumped); the preview then leads with "This would install … OLDER than the … running now". For a
+repository it can switch what the server follows — another branch, a tag, a commit, or `HEAD`
+for the default branch — and previews that instead.
+
+**An update is a run the api owns** (`POST …/update`, answered 202 at once; 409 while another
+run holds the server). Its state is on the row, `package.upkeep.run`: `preparing` → `switching`
+→ `verifying` → `done` or `failed`, with a 30 s heartbeat, so a reload, a closed tab or another
+admin sees the same thing. It:
+
+1. **Prepares beside what runs** — a repository is resolved again at the new commit and its
+   image built; an image is pulled; nothing is stopped yet.
+2. **Switches** the row to the new package, keeping the old one as `package.previous`, and
+   gives the server any new credentials from the dialog.
+3. **Verifies** — the server starts and lists its tools. Every api runs each package with a
+   fingerprint of what it was started from (image or package and version, transport, run
+   flags, the sealed env): a call whose row no longer matches restarts it, so an update reaches
+   every api, not only the one that ran it.
+4. **Rolls back on its own** when the new version does not start, and says so: "2.3.0 did not
+   start: …; 2.2.2 is running again".
+
+The run's end files a bell notice to whoever started it. An api that stops mid-run leaves the
+heartbeat to go quiet; the package pass then closes a run that had not switched yet ("nothing
+changed") or verifies one that had, rolling back if it does not start.
+
+**Rebuild** rebuilds a repository image from the same commit on its base image's newest digest
+(a new tag; the old image is the roll back target), or pulls an image's tag again; a pull that
+brings the same digest only restarts the server. **Roll back** goes one step back, and the
+version it left becomes the roll back target, so it can be undone the same way.
+
+**Updating automatically** is a per-server switch (`PUT … {autoUpdate}`; the card's menu, the
+Manage dialog). The check job then runs the update itself as `talaria`, with the same verify
+and roll back. It never installs a package that no provenance ties to its repository, nor an
+older release than the one running, and a release that failed automatically is not tried again
+until a newer one appears.
+
+**Settings** (`?configure=<server>`) change a package server's environment and run arguments
+after install: `PUT /api/mcp/servers/{id}` with `env` (`{NAME: "value"}` sets, `{NAME: null}`
+removes; merged into the sealed env, never echoed — the row carries only the names set, as
+`envKeys`, to admins) and `argValues` (by declaration index, like the install). Saving restarts
+the server on every api by the same fingerprint.
+
+**Images.** The package pass removes `talaria-mcp-src/*` images this instance built that no row
+needs — not the one a server runs, not its roll back target, not a run's build in flight — once
+they are an hour old; deleting a server runs the same sweep. Fetch checkouts an api left behind are
+removed after two hours.
 
 ## Health checks
 

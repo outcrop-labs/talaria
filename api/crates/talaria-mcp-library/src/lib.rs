@@ -271,6 +271,12 @@ pub struct LibraryPackage {
     /// every registry entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<Value>,
+    /// Where a repository install came from (talaria-mcp-source's
+    /// `Source`: the repository, what it follows, the folder, the commit,
+    /// how it ran) — what an update reads again. Absent on every registry
+    /// entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -493,6 +499,7 @@ fn classify_package(server: &Value) -> Option<LibraryPackage> {
         run_args,
         declared_env,
         build: None,
+        source: None,
     })
 }
 

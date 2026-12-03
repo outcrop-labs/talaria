@@ -13,6 +13,10 @@ export interface RepoFoundInput {
   repo: { sha: string; how: RepoHow }
   entry: {
     url: string
+    /** False only for a registry package nothing proves came from this
+     *  repository (no provenance naming it): the dialog asks for an explicit
+     *  acknowledgement before installing it. */
+    verified?: boolean
     package: {
       kind: 'npm' | 'pypi' | 'oci'
       identifier: string
@@ -36,7 +40,11 @@ export function repoFoundLine(r: RepoFoundInput): string {
       return pkg ? `The repository's server.json: ${registryWord(pkg.kind)} ${named}` : `The repository's server.json: hosted endpoint ${entry.url}`
     case 'npm':
     case 'pypi':
-      return `Published package ${named} (its ${registryWord(repo.how)} page points back to this repository)`
+      // Verified means the registry's provenance record names this
+      // repository; an unverified one only claims it.
+      return entry.verified === false
+        ? `Published package ${named} (its ${registryWord(repo.how)} page names this repository, but nothing proves it was published from it)`
+        : `Published package ${named} (${registryWord(repo.how)}'s provenance shows it was published from this repository)`
     case 'dockerfile':
       return `Builds the repository's Dockerfile (${pkg?.build?.dockerfile ?? 'Dockerfile'}) at ${sha7}`
     case 'node':

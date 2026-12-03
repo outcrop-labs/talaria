@@ -11,14 +11,17 @@
   import McpField from './McpField.svelte'
   import McpInstallDialog from './McpInstallDialog.svelte'
   import McpServerMark from './McpServerMark.svelte'
+  import { openServerDialog } from './mcp-dialogs'
   import {
     installLibraryServer,
+    readsWithoutAsking,
     repoFoundLine,
     repoInstallLink,
     resolveRepo,
     useMcpServers,
     type InstallOpts,
     type InstallOutcome,
+    type LibraryServerRow,
     type McpServerRow,
     type RepoResolution,
   } from './mcp'
@@ -33,9 +36,11 @@
    *  acknowledgement are asked exactly once, the same way.
    *
    *  THE DIALOG IS URL STATE (`/mcp?install=<url>&ref=<ref>`, Mcp.svelte):
-   *  `url`/`ref` seed the fields and, when a link arrives with a repository,
-   *  it is read at once. `onResolved` writes what was read back to the URL,
-   *  so the address bar is always the share link. */
+   *  `url`/`ref` seed the fields and, when a link arrives with a repository
+   *  on a well-known host, it is read at once. A link to any other host waits
+   *  for Read repository: reading makes this server fetch that address, and
+   *  a shared link should not do that unasked. `onResolved` writes what was
+   *  read back to the URL, so the address bar is always the share link. */
   let {
     url: initialUrl,
     gitRef: initialRef,
@@ -64,6 +69,9 @@
   let resolving = $state(false)
   let error = $state<string | null>(null)
   let found = $state<RepoResolution | null>(null)
+  /** Which way to install: -1 = what the api recommends, else an
+   *  alternative's index (a published package it could not verify). */
+  let choice = $state(-1)
   /** What the person asked for when `found` was read — the share link
    *  carries their words (a monorepo folder link included), not the api's
    *  normalized repository URL. */
@@ -79,6 +87,7 @@
     resolving = true
     error = null
     found = null
+    choice = -1
     outcome = null
     try {
       const ref = gitRef.trim() || null
@@ -92,12 +101,12 @@
     }
   }
 
-  // A link that names a repository is read once, as soon as the session says
-  // an admin is looking (the read is admin-only; anyone else gets the note
-  // below instead of a refusal).
+  // A link that names a repository on a well-known host is read once, as soon
+  // as the session says an admin is looking (the read is admin-only; anyone
+  // else gets the note below instead of a refusal).
   let autoResolved = false
   $effect(() => {
-    if (autoResolved || !isAdmin || !openedWith) return
+    if (autoResolved || !isAdmin || !openedWith || !readsWithoutAsking(openedWith)) return
     autoResolved = true
     void resolve()
   })
@@ -108,21 +117,39 @@
     asked = null
   }
 
-  // Installed dedupe, the marketplace's rule: a package by its identifier
-  // (its url is a routing token), a hosted entry by its endpoint.
-  const already = $derived.by((): McpServerRow | undefined => {
-    const e = found?.entry
-    if (!e) return undefined
+  /** The entry the person is installing: the recommended one, or the
+   *  alternative they picked. */
+  const chosen = $derived.by((): (LibraryServerRow & { verified?: boolean }) | null => {
+    if (!found) return null
+    return choice >= 0 ? (found.alternatives?.[choice]?.entry ?? found.entry) : found.entry
+  })
+  /** Why the chosen package needs a second acknowledgement, if it does. */
+  const unverified = $derived.by((): string | null => {
+    if (!found || !chosen) return null
+    if (choice >= 0) return found.alternatives?.[choice]?.warning ?? null
+    return chosen.verified === false
+      ? 'Nothing proves this package was published from this repository: its registry page names the repository, and anyone publishing a package can write that.'
+      : null
+  })
+
+  // Installed already: the api answers with the server installed from the
+  // same repository and folder (whatever commit), and a second install of it
+  // is an update. A hosted entry is matched by its endpoint.
+  const already = $derived.by((): { name: string; label: string; current: string | null } | undefined => {
+    if (!found) return undefined
+    if (found.installed) return { name: found.installed.name, label: found.installed.label, current: found.installed.current }
+    const e = found.entry
     const rows = existingQuery.data ?? []
-    return e.package ? rows.find((s) => s.package?.identifier === e.package!.identifier) : rows.find((s) => !s.package && s.url === e.url)
+    const row = e.package ? rows.find((s) => s.package?.identifier === e.package!.identifier) : rows.find((s) => !s.package && s.url === e.url)
+    return row ? { name: row.name, label: row.label, current: row.upkeep?.current ?? null } : undefined
   })
 
   const register = async (opts: InstallOpts) => {
-    if (!found) return
+    if (!found || !chosen) return
     busy = true
     error = null
     try {
-      const out = await installLibraryServer(found.entry, opts)
+      const out = await installLibraryServer(chosen, opts)
       installing = false
       outcome = out
       await qc.invalidateQueries({ queryKey: ['mcp-servers'] })
@@ -143,8 +170,8 @@
   // hosted endpoint asking for nothing installs in one step, as in the
   // marketplace.
   const proceed = () => {
-    if (!found) return
-    const e = found.entry
+    if (!found || !chosen) return
+    const e = chosen
     if (e.package || e.requiredHeaders.length > 0) installing = true
     else void register({})
   }
@@ -241,9 +268,15 @@
         </div>
       </details>
 
+      {#if openedWith && !readsWithoutAsking(openedWith) && !found && !resolving && !error && url.trim() === openedWith}
+        <p class="font-sans text-[13px] leading-5 text-muted">
+          This link names a repository outside GitHub, GitLab, Bitbucket and Codeberg. Reading it makes this deployment fetch that address, so it waits for
+          you to choose Read repository.
+        </p>
+      {/if}
       {#if resolving}
         <div class="flex items-center gap-2 font-sans text-[13px] leading-5 text-muted">
-          <WaitingMark site="mcp/search" size={12} />
+          <WaitingMark site="mcp/repo" size={12} />
           Reading the repository. This takes a few seconds.
         </div>
       {/if}
@@ -270,9 +303,36 @@
             </ul>
           {/if}
           {#if already && !outcome}
-            <p class="font-sans text-[13px] leading-5 text-muted">Already installed as {already.label}.</p>
+            <p class="font-sans text-[13px] leading-5 text-muted">
+              Already installed as {already.label}{already.current ? `, running ${already.current}` : ''}.
+              {#if isAdmin}
+                <button type="button" class="text-fg underline decoration-line underline-offset-4 hover:decoration-fg" onclick={() => openServerDialog('update', already.name)}>
+                  Update it
+                </button>
+              {/if}
+            </p>
           {/if}
         </div>
+        {#if (found.alternatives?.length ?? 0) > 0 && !already && !outcome}
+          <!-- The recommended way first; an alternative says why it is not
+               the default before anyone picks it. -->
+          <fieldset class="space-y-2">
+            <legend class="mb-1 font-sans text-[13px] font-medium leading-5 text-fg">Install it</legend>
+            <label class="flex items-start gap-2 font-sans text-[13px] leading-5 text-fg">
+              <input type="radio" name="mcp-repo-choice" checked={choice === -1} onchange={() => (choice = -1)} class="mt-1 accent-accent" />
+              <span>{repoFoundLine(found)} (recommended)</span>
+            </label>
+            {#each found.alternatives ?? [] as alt, i (i)}
+              <label class="flex items-start gap-2 font-sans text-[13px] leading-5 text-fg">
+                <input type="radio" name="mcp-repo-choice" checked={choice === i} onchange={() => (choice = i)} class="mt-1 accent-accent" />
+                <span>
+                  {alt.label}
+                  <span class="block text-xs leading-4 text-warning">{alt.warning}</span>
+                </span>
+              </label>
+            {/each}
+          </fieldset>
+        {/if}
         {#if outcome}
           {@const line = outcomeLine(outcome, found)}
           <p class={line.tone === 'danger' ? 'font-sans text-[13px] leading-5 text-danger' : 'font-sans text-[13px] leading-5 text-fg'} role="status">{line.text}</p>
@@ -284,8 +344,21 @@
         {/if}
       {/if}
     {/if}
-    {#if installing && found}
-      <McpInstallDialog server={found.entry} {busy} onCancel={() => (installing = false)} onInstall={(opts) => void register(opts)} />
+    {#if installing && found && chosen}
+      <!-- HTTP is offered only for the repository's own Dockerfile, whose
+           EXPOSE is what the port came from. -->
+      <McpInstallDialog
+        server={chosen}
+        {busy}
+        error={error}
+        exposes={chosen.package?.build?.recipe === 'dockerfile' ? (found.repo.exposes ?? null) : null}
+        {unverified}
+        onCancel={() => {
+          installing = false
+          error = null
+        }}
+        onInstall={(opts) => void register(opts)}
+      />
     {/if}
     {#if credentialsFor}
       <McpCredentialsModal server={credentialsFor} onClose={() => (credentialsFor = null)} />

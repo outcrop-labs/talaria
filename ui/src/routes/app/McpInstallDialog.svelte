@@ -12,9 +12,12 @@
   import {
     composeHeaders,
     emptyHeaderRow,
+    envNameOk,
     headerFields,
     headersOfRows,
     literalHeaders,
+    serverNameProblem,
+    slugify,
     type HeaderField,
     type HeaderRow,
     type InstallOpts,
@@ -36,11 +39,22 @@
     busy,
     onCancel,
     onInstall,
+    error = null,
+    exposes = null,
+    unverified = null,
   }: {
     server: LibraryServerRow
     busy: boolean
     onCancel: () => void
     onInstall: (opts: InstallOpts) => void
+    /** The install's refusal ("that name is taken"), shown here where the
+     *  field to fix it is. */
+    error?: string | null
+    /** A repository Dockerfile's EXPOSEd port: offer HTTP on it. */
+    exposes?: number | null
+    /** Why nothing proves this package came from the repository it was read
+     *  from: installing it then takes a second, explicit acknowledgement. */
+    unverified?: string | null
   } = $props()
 
   // The marketplace opens this from an agent's dialog in comms too, where the
@@ -81,6 +95,17 @@
   let argValues = $state<Record<string, string>>({})
   /** Headers the registry did not declare but the server may still want. */
   let extraRows = $state<HeaderRow[]>([emptyHeaderRow()])
+  /** Env variables nothing declared: detected packages and repository builds
+   *  declare none, and most still read a key. */
+  let envRows = $state<HeaderRow[]>([])
+  // svelte-ignore state_referenced_locally -- reason: seeded once from the entry's title; the person's edits win
+  let name = $state(slugify(l.title))
+  const nameProblem = $derived(serverNameProblem(name))
+  const badEnvName = $derived(envRows.find((r) => r.name.trim() && !envNameOk(r.name))?.name.trim() ?? null)
+  /** stdio unless the person picks the port a Dockerfile exposes. */
+  let overHttp = $state(false)
+  let httpPath = $state('/mcp')
+  let trusted = $state(false)
 
   // headerFields over env declarations — the Input shape is identical, so
   // the helpers compose env values exactly as they do header values.
@@ -89,25 +114,34 @@
   }
 
   const missing = $derived(authMode === 'org' && fields.some((f) => f.isRequired && !values[f.key]?.trim()))
-  const blocked = $derived(isPkg ? (!acknowledged || missingArgs) : (authMode === 'org' && missing))
+  const blocked = $derived(
+    (sans && !!nameProblem) ||
+      (isPkg ? !acknowledged || missingArgs || !!badEnvName || (!!unverified && !trusted) : authMode === 'org' && missing),
+  )
   const submit = () => {
     if (busy || blocked) return
     if (isPkg) {
       // Env declarations share the Input schema with headers — templates
       // compose, fixed values apply themselves.
-      const env = composeHeaders(pkg!.declaredEnv, values)
+      const env = { ...headersOfRows(envRows), ...composeHeaders(pkg!.declaredEnv, values) }
       onInstall({
         env,
         argValues: Object.fromEntries(Object.entries(argValues).filter(([, v]) => v.trim())),
+        ...(sans ? { name: name.trim() } : {}),
+        ...(overHttp && exposes
+          ? { packageOverride: { transport: 'http' as const, containerPort: exposes, transportPath: httpPath.trim() || '/mcp' } }
+          : {}),
       })
     } else if (authMode === 'org') {
       const headers = { ...composeHeaders(l.requiredHeaders, values), ...headersOfRows(extraRows) }
-      onInstall(Object.keys(headers).length ? { headers } : {})
+      const named = sans ? { name: name.trim() } : {}
+      onInstall(Object.keys(headers).length ? { headers, ...named } : named)
     } else {
       // Fixed publisher-set headers ride on the org row in both modes; the
       // per-person secret is entered later in Settings → Connections.
       const headers = literalHeaders(l.requiredHeaders)
-      onInstall(Object.keys(headers).length ? { headers, authMode: 'per-user' } : { authMode: 'per-user' })
+      const named = sans ? { name: name.trim() } : {}
+      onInstall(Object.keys(headers).length ? { headers, authMode: 'per-user', ...named } : { authMode: 'per-user', ...named })
     }
   }
 </script>
@@ -162,6 +196,17 @@
   {/each}
 {/snippet}
 
+{#snippet otherEnv()}
+  <Disclosure title={sans ? 'Other environment variables' : 'Other environment variables (if the server reads more)'} class={sans ? undefined : 'mt-3'}>
+    <div class={sans ? 'py-1' : 'p-2'}>
+      <McpHeaderRows bind:rows={envRows} namePlaceholder="API_KEY" valuePlaceholder="value" addLabel={envRows.length ? 'Another variable' : 'Add a variable'} />
+      {#if badEnvName}
+        <p class="mt-1 font-sans text-[13px] leading-5 text-danger">"{badEnvName}" is not a variable name: letters, digits and _, not starting with a digit.</p>
+      {/if}
+    </div>
+  </Disclosure>
+{/snippet}
+
 {#snippet signIn()}
   <Combobox
     size={sans ? 'sm' : 'md'}
@@ -194,6 +239,9 @@
 {#if sans}
   <Modal open onClose={onCancel} title={`Add ${l.title}`} {footer} width="max-w-md">
     <div class="space-y-5">
+      <McpField label="Name" for="install-name" hint={nameProblem ?? 'How agents and the gateway address it. Lowercase, unique in this deployment.'}>
+        <Input id="install-name" size="sm" value={name} oninput={(e) => (name = e.currentTarget.value)} class="w-64 font-mono" autocomplete="off" />
+      </McpField>
       {#if isPkg}
         <!-- The package path: acknowledge the runtime, fill the declared env,
              fill the required run flags. One org-shared container — there is
@@ -205,13 +253,33 @@
             Installing runs the publisher's code in a locked-down container on your deployment, with the credentials you enter here. Only an admin can install one.
           </span>
         </label>
+        {#if unverified}
+          <label class="flex items-start gap-3 rounded-md border border-danger/40 bg-danger/5 p-3 font-sans text-[13px] leading-5 text-fg">
+            <input type="checkbox" bind:checked={trusted} class="mt-1 accent-accent" />
+            <span>{unverified} Install it only if you trust whoever published it.</span>
+          </label>
+        {/if}
         {#if buildLine}<p class="font-sans text-[13px] leading-5 text-muted">{buildLine}</p>{/if}
+        {#if exposes}
+          <McpField label="Runs as" for="install-transport" hint={`Its Dockerfile exposes port ${exposes}. Pick HTTP only if the server listens there; most servers speak over standard input and output.`}>
+            <div class="flex items-center gap-2">
+              <Select id="install-transport" size="sm" value={overHttp ? 'http' : 'stdio'} onchange={(e) => (overHttp = e.currentTarget.value === 'http')} class="w-56">
+                <option value="stdio">Standard input and output</option>
+                <option value="http">HTTP on port {exposes}</option>
+              </Select>
+              {#if overHttp}
+                <Input size="sm" value={httpPath} oninput={(e) => (httpPath = e.currentTarget.value)} class="w-28 font-mono" aria-label="Path" placeholder="/mcp" />
+              {/if}
+            </div>
+          </McpField>
+        {/if}
         {#if fields.length === 0 && argFields.length === 0}
-          <p class="font-sans text-[13px] leading-5 text-muted">This package asks for no credentials.</p>
+          <p class="font-sans text-[13px] leading-5 text-muted">It declares no settings. If it reads an API key or other variables, add them below.</p>
         {/if}
         {@render declared(false)}
         {@render runFlags()}
-        <p class="font-sans text-[13px] leading-5 text-muted">Credentials are stored encrypted and given only to the container.</p>
+        {@render otherEnv()}
+        <p class="font-sans text-[13px] leading-5 text-muted">Credentials are stored encrypted and given only to the container. Change them later under the server's Settings.</p>
       {:else}
         <McpField label="Sign-in" hint="This server asks for credentials. Choose how your org provides them.">
           {@render signIn()}
@@ -238,6 +306,7 @@
           <p class="font-sans text-[13px] leading-5 text-muted">Credentials are stored encrypted and sent only by Talaria.</p>
         {/if}
       {/if}
+      {#if error}<div class="whitespace-pre-wrap font-sans text-[13px] leading-5 text-danger" role="alert">{error}</div>{/if}
     </div>
   </Modal>
 {:else}
@@ -273,6 +342,7 @@
         {#if argFields.length > 0}
           <div class="mt-3 space-y-3">{@render runFlags()}</div>
         {/if}
+        {@render otherEnv()}
         <div class="mt-3 font-sans text-[11px] text-muted/80">Credentials are sealed at rest and spoken only to the container; never rendered into an agent config.</div><!-- voice-ok: mono branch -->
       {:else}
         <p class="mt-2 font-sans text-xs text-muted">This server declares credentials. Choose how your org authenticates:</p>
@@ -300,6 +370,7 @@
         {/if}
       {/if}
 
+      {#if error}<div class="mt-3 font-sans text-xs text-danger" role="alert">{error}</div>{/if}
       <div class="mt-4 flex justify-end gap-2 border-t border-line pt-3">{@render actions()}</div>
     </div>
   </Modal>

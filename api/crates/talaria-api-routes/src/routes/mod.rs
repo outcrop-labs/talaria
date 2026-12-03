@@ -1835,6 +1835,33 @@ pub fn router(state: AppState) -> Router {
             delete(talaria_routes_fleet::mcp::mcp_servers_id_oauth::delete)
                 .fallback(|| async { method_not_allowed("DELETE") }),
         )
+        // A package server's upkeep (admin): check for a newer release,
+        // preview an update, and the runs — update, rebuild, roll back.
+        .route(
+            "/api/mcp/servers/{id}/update",
+            post(talaria_routes_fleet::mcp::mcp_servers_upkeep::update)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
+        .route(
+            "/api/mcp/servers/{id}/update/check",
+            post(talaria_routes_fleet::mcp::mcp_servers_upkeep::check)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
+        .route(
+            "/api/mcp/servers/{id}/update/preview",
+            post(talaria_routes_fleet::mcp::mcp_servers_upkeep::preview)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
+        .route(
+            "/api/mcp/servers/{id}/rebuild",
+            post(talaria_routes_fleet::mcp::mcp_servers_upkeep::rebuild)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
+        .route(
+            "/api/mcp/servers/{id}/rollback",
+            post(talaria_routes_fleet::mcp::mcp_servers_upkeep::rollback)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
         .route(
             "/api/me/mcp",
             get(talaria_routes_integrations::account::me_mcp::get)

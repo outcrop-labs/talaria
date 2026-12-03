@@ -56,6 +56,7 @@ mod hermes_channel_live;
 mod internal_routes;
 mod llm_models;
 mod malformed_path_ids;
+mod mcp_upkeep_live;
 mod me_threads_sent_live;
 mod notifications_reads;
 mod notify_contract_live;

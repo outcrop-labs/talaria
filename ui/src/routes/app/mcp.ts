@@ -51,6 +51,22 @@ export {
 import type { HeaderDecl } from '@/lib/mcp-headers'
 export { repoFoundLine, repoInstallLink, type RepoHow } from '@/lib/mcp-repo'
 import type { RepoHow } from '@/lib/mcp-repo'
+export {
+  checkedAgo,
+  envMerge,
+  envNameOk,
+  lastRunFailed,
+  readsWithoutAsking,
+  runActive,
+  runDetail,
+  runLabel,
+  runOutcome,
+  serverNameProblem,
+  updateAvailable,
+  type UpkeepRow,
+  type UpkeepRunRow,
+} from '@/lib/mcp-upkeep'
+import { runActive, type UpkeepRow } from '@/lib/mcp-upkeep'
 
 /** A marketplace package install (npm/pypi/oci): how the runtime container
  *  is built. Declarations only — env values are sealed server-side. */
@@ -69,6 +85,25 @@ export interface LibraryPackageRow {
    *  than pulled or downloaded (`resolveRepo`). The api re-validates it and
    *  names the image itself. */
   build?: RepoBuildRow
+  /** Where a repository install came from, whatever it resolved to: the
+   *  link, the ref it follows, the commit installed. Updates re-read it. */
+  source?: RepoSourceRow
+  /** The api's pull/build state for the image (never sent by the UI). */
+  pull?: { state: 'pulling' | 'building' | 'ready' | 'error'; error?: string | null; log?: string[] | null } | null
+  /** Apply updates as they appear (the api's update check, through the same
+   *  update run a person starts). */
+  autoUpdate?: boolean
+}
+
+/** A repository install's origin, recorded for every outcome (server.json,
+ *  a verified package, a Dockerfile, a generated container). */
+export interface RepoSourceRow {
+  url: string
+  /** The branch, tag or commit it follows; null = the default branch. */
+  ref: string | null
+  path: string
+  sha: string
+  how: RepoHow
 }
 
 /** How a repository install builds its image: the repository at one pinned
@@ -85,6 +120,8 @@ export interface RepoBuildRow {
   context: string
   /** What the built container runs (node/python recipes). */
   entry: string | null
+  /** The base image pinned by digest at the first build (generated recipes). */
+  base?: string | null
 }
 
 /** Where the OAuth app gets created, for providers the api has a row for. */
@@ -149,6 +186,13 @@ export interface McpServerRow {
   assignments: Array<{ agentModel: string; tools: string[] | null }>
   userAccess: Array<{ userId: string; allowed: boolean; tools: string[] | null }>
   teamAccess: Array<{ teamId: string; allowed: boolean; tools: string[] | null }>
+  /** Package servers: what runs, what updates follow, the last check and the
+   *  update/rebuild/roll back run in flight or last finished. Computed by the
+   *  api; null for servers that are not packages. */
+  upkeep?: UpkeepRow | null
+  /** Admins, package servers: the NAMES of the env variables set (values are
+   *  sealed and never leave the api). */
+  envKeys?: string[]
 }
 
 export const connectPopup = (serverId: string, scope: 'org' | 'me') =>
@@ -163,8 +207,15 @@ export function useMcpServers(enabled: () => boolean = () => true) {
     // have. Only a genuine empty registry earns that screen.
     queryFn: (): Promise<McpServerRow[]> => getList<McpServerRow>('/api/mcp/servers', 'servers'),
     enabled: enabled(),
+    // A build or an update runs on the api for minutes; the rows say how far
+    // along it is. Ask again while one is in flight, and stop when none is.
+    refetchInterval: (q: { state: { data?: McpServerRow[] } }) => (serversBusy(q.state.data) ? 4_000 : false),
   }))
 }
+
+/** Whether any row is mid-build, mid-pull or mid-run — what the list polls for. */
+export const serversBusy = (rows: McpServerRow[] | undefined): boolean =>
+  !!rows?.some((s) => s.pkgStatus === 'building' || s.pkgStatus === 'pulling' || runActive(s.upkeep?.run))
 
 /** Where a registered server's mark might live, best first: the one rule
  *  for the Tools page and for the same server's row on Connections. */
@@ -298,6 +349,11 @@ export interface InstallOpts {
   authMode?: 'org' | 'per-user'
   env?: Record<string, string>
   argValues?: Record<string, string>
+  /** The registry name; the title's slug when absent. */
+  name?: string
+  /** Package fields the person chose in the dialog (HTTP instead of stdio
+   *  for a Dockerfile that exposes a port). */
+  packageOverride?: Partial<Pick<LibraryPackageRow, 'transport' | 'containerPort' | 'transportPath'>>
 }
 
 export interface InstallOutcome {
@@ -332,14 +388,16 @@ export const needsOauthApp = (m: OauthMeta | null) => !!m && !m.clientSet && (!m
  *  refused package flag) throws; discovery's does not. */
 export async function installLibraryServer(l: LibraryServerRow, opts: InstallOpts): Promise<InstallOutcome> {
   const { server } = await postJson<{ server: { id: string; oauthMeta: OauthMeta | null } }>('/api/mcp/servers', {
-    name: slugify(l.title),
+    name: opts.name?.trim() || slugify(l.title),
     label: l.title,
     url: l.package ? undefined : l.url,
     description: l.description,
     headers: opts.headers,
     authMode: l.package ? 'org' : opts.authMode,
     requiredHeaders: l.requiredHeaders,
-    package: l.package ?? undefined,
+    // `source` rides inside the package as the resolver wrote it, so the
+    // server knows where to look for updates.
+    package: l.package ? { ...l.package, ...opts.packageOverride } : undefined,
     env: l.package ? opts.env : undefined,
     argValues: l.package ? opts.argValues : undefined,
     // The person chose "show unreachable" and picked this one: that is the
@@ -379,8 +437,24 @@ export interface RepoResolution {
     path: string
     how: RepoHow
     notes: string[]
+    /** The port its Dockerfile EXPOSEs, when it does: the server may speak
+     *  HTTP there instead of stdio. */
+    exposes?: number | null
   }
-  entry: LibraryServerRow
+  entry: LibraryServerRow & { verified?: boolean }
+  /** Other ways the repository could run, each with why it is not the
+   *  default (a published package nothing proves came from it). */
+  alternatives?: RepoAlternative[]
+  /** The server already installed from this repository (same link and
+   *  folder), if any: the answer to a second install is an update. */
+  installed?: { id: string; name: string; label: string; current: string } | null
+}
+
+export interface RepoAlternative {
+  how: RepoHow
+  label: string
+  warning: string
+  entry: LibraryServerRow & { verified?: boolean }
 }
 
 /** Admin: read a repository at one commit and say how its MCP server runs.
@@ -388,6 +462,32 @@ export interface RepoResolution {
  *  own words when the fetch fails) throws verbatim. */
 export const resolveRepo = (url: string, ref?: string) =>
   postJson<RepoResolution>('/api/mcp/library/repo', { url, ref: ref?.trim() ? ref.trim() : undefined })
+
+// ── keeping a package current ───────────────────────────────────────────────
+// Every route is admin-only; the run itself is the api's (its state is the
+// row's `upkeep`), so these only start things and read answers.
+
+export interface UpdatePreview {
+  from: string
+  to: string
+  upToDate: boolean
+  compareUrl?: string | null
+  how?: RepoHow | string | null
+  /** The repository now runs another way than the installed version did. */
+  howChanged?: { from: string; to: string } | null
+  notes: string[]
+  /** Variables the new version declares that are not set yet. */
+  needsEnv: Array<{ name: string; description?: string | null; isRequired: boolean; isSecret: boolean }>
+  tracks: string
+}
+
+export const checkUpdates = (id: string) => postJson<{ upkeep: UpkeepRow }>(`/api/mcp/servers/${id}/update/check`)
+export const previewUpdate = (id: string, ref?: string | null) =>
+  postJson<UpdatePreview>(`/api/mcp/servers/${id}/update/preview`, ref?.trim() ? { ref: ref.trim() } : {})
+export const startUpdate = (id: string, body: { ref?: string; env?: Record<string, string> }) =>
+  postJson<{ upkeep: UpkeepRow }>(`/api/mcp/servers/${id}/update`, body)
+export const rebuildServer = (id: string) => postJson<{ upkeep: UpkeepRow }>(`/api/mcp/servers/${id}/rebuild`)
+export const rollbackServer = (id: string) => postJson<{ upkeep: UpkeepRow }>(`/api/mcp/servers/${id}/rollback`)
 
 /** A catalog tier's name. `word` is the settings area's, a quiet word on the
  *  publisher's line; `label` and `cls` are the mono chip the agent dialog

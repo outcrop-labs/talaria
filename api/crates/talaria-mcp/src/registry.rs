@@ -1043,6 +1043,11 @@ pub async fn delete_mcp_server(pg: &PgPool, id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if let Some((name,)) = pkg_row {
         crate::pkg::stop_pkg(&name).await;
+        // Its images go with it (the sweep keeps what another row still
+        // names, and anything built within the hour — the next pass takes
+        // those).
+        let pg = pg.clone();
+        tokio::spawn(async move { crate::pkg::gc_images(&pg).await });
     }
     Ok(())
 }
