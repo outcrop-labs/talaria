@@ -199,6 +199,21 @@ fn image_repo(image: &str) -> &str {
     }
 }
 
+/// The name a registry release goes by in a sentence: an image's repository,
+/// an npm or PyPI package's name as it is — a scoped npm name starts with
+/// `@`, which `image_repo` would take for a digest. Pure.
+fn release_name(package: &Value) -> &str {
+    match str_at(package, "kind") {
+        Some("oci") => image_repo(
+            str_at(package, "image")
+                .filter(|i| !i.is_empty())
+                .or_else(|| str_at(package, "identifier"))
+                .unwrap_or_default(),
+        ),
+        _ => str_at(package, "identifier").unwrap_or_default(),
+    }
+}
+
 /// The tag an image reference names, if any. Pure.
 fn tag_of(image: &str) -> Option<&str> {
     let image = image.split('@').next().unwrap_or(image);
@@ -945,7 +960,7 @@ pub async fn plan_update(
             }
             None => notes.push(format!(
                 "The marketplace does not list {} {}, so the settings it reads are not known here: if it needs one this server lacks, it will not start and the update rolls back on its own",
-                str_at(package, "identifier").map(image_repo).unwrap_or_default(),
+                release_name(package),
                 a.target
             )),
         }
@@ -2030,6 +2045,16 @@ mod tests {
             Some("ghcr.io/x/y:v1, the image before")
         );
         assert_eq!(previous_label(&npm("2.0.0")), None);
+    }
+
+    #[test]
+    fn a_release_is_named_by_its_package_or_its_image_repository() {
+        let npm = json!({ "kind": "npm", "identifier": "@roychri/mcp-server-asana" });
+        assert_eq!(release_name(&npm), "@roychri/mcp-server-asana");
+        let pypi = json!({ "kind": "pypi", "identifier": "mcp-server-fetch" });
+        assert_eq!(release_name(&pypi), "mcp-server-fetch");
+        let img = json!({ "kind": "oci", "identifier": "ghcr.io/x/y:1", "image": "ghcr.io/x/y" });
+        assert_eq!(release_name(&img), "ghcr.io/x/y");
     }
 
     #[test]
