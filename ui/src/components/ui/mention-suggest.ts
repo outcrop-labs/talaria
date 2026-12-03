@@ -94,7 +94,10 @@ export interface MentionSuggestOptions {
    *  mount-time list into the plugin: every surface builds its mentionables
    *  with `$derived` over async queries, so the picker showed whoever had
    *  resolved by editor creation — cached users, never the agents that land
-   *  with the fleet — and an empty-at-mount list meant no picker at all. */
+   *  with the fleet — and an empty-at-mount list meant no picker at all.
+   *  The getter is called outside Svelte's graph, so hand it a `liveRead`
+   *  (lib/live-read.svelte.ts), never a closure over props: a query only the
+   *  plugin reads is never delivered, and the menu stays empty. */
   items: () => Mentionable[]
 }
 

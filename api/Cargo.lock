@@ -4538,6 +4538,7 @@ dependencies = [
  "sqlx",
  "talaria-agent-auth",
  "talaria-agent-writes",
+ "talaria-boards",
  "talaria-error",
  "talaria-gateway",
  "talaria-notify",
