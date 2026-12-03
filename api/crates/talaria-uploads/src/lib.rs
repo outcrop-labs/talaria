@@ -681,12 +681,18 @@ pub async fn can_access_upload(pg: &PgPool, upload_id: &str, viewer: UploadViewe
         if ch.is_some() {
             return true;
         }
-        // A personal assistant reads through its owner's conversations.
+        // A conversation's own agent reads what was attached in it — its
+        // prompt already carried those files, and a clipped one names its
+        // upload so the agent can fetch the rest. A personal assistant also
+        // reads through any of its owner's conversations.
         let conv: Option<(i32,)> = sqlx::query_as(
             "select 1 as ok from messages m \
              join conversations c on c.id = m.conversation_id \
-             join agent_defs d on d.owner_user_id = c.user_id and d.model = $2 \
-             where m.attachments @> $1::jsonb limit 1",
+             where m.attachments @> $1::jsonb \
+             and (c.agent_model = $2 \
+                  or exists(select 1 from agent_defs d \
+                            where d.owner_user_id = c.user_id and d.model = $2)) \
+             limit 1",
         )
         .bind(&r#ref)
         .bind(model)
