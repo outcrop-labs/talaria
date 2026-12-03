@@ -982,21 +982,23 @@ pub async fn release_declared_env(pg: &PgPool, package: &Value, version: &str) -
     if key.is_empty() {
         return None;
     }
-    let column = if kind == "oci" { "image" } else { "identifier" };
-    let row: Option<(Option<Value>,)> = sqlx::query_as(&format!(
+    let sql = if kind == "oci" {
         "select entry->'package'->'declaredEnv' from mcp_library_entries \
-          where entry->'package'->>'kind' = $1 \
-            and entry->'package'->>'{column}' = $2 \
-            and entry->'package'->>'version' = $3 \
-          limit 1"
-    ))
-    .bind(kind)
-    .bind(key)
-    .bind(version)
-    .fetch_optional(pg)
-    .await
-    .ok()
-    .flatten();
+          where entry->'package'->>'kind' = $1 and entry->'package'->>'image' = $2 \
+            and entry->'package'->>'version' = $3 limit 1"
+    } else {
+        "select entry->'package'->'declaredEnv' from mcp_library_entries \
+          where entry->'package'->>'kind' = $1 and entry->'package'->>'identifier' = $2 \
+            and entry->'package'->>'version' = $3 limit 1"
+    };
+    let row: Option<(Option<Value>,)> = sqlx::query_as(sql)
+        .bind(kind)
+        .bind(key)
+        .bind(version)
+        .fetch_optional(pg)
+        .await
+        .ok()
+        .flatten();
     row.and_then(|(declared,)| declared).filter(Value::is_array)
 }
 
