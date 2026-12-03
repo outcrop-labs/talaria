@@ -462,8 +462,12 @@ async fn a_clipped_attachment_reads_in_full_to_its_conversations_agent() {
 
     // Past one page, with pair-wide chars throughout, so the read pages and
     // has to put the text back together without splitting one.
-    let report: String = (0..1_400)
-        .map(|i| format!("Row {i}: page_view fired twice \u{1F4C8} — tag and gtag both live\n"))
+    let report: String = (0..1_000)
+        .map(|i| {
+            format!(
+                "Row {i}: the figure for this line \u{1F4C8} — carried over from the source sheet\n"
+            )
+        })
         .collect();
     let total = report.encode_utf16().count();
     assert!(
@@ -521,7 +525,10 @@ async fn a_clipped_attachment_reads_in_full_to_its_conversations_agent() {
     let sb = state.secretbox().await.unwrap_or_default();
     let blocks =
         talaria_api::uploads::attachment_text_blocks(&state.pg, &sb, &json!([att]), 3).await;
-    assert!(blocks.contains("Row 0: page_view fired twice"), "{blocks}");
+    assert!(
+        blocks.contains("Row 0: the figure for this line"),
+        "{blocks}"
+    );
     assert!(
         blocks.ends_with(&format!(
             "[clipped: this is the first 6000 of {total} characters. Read the whole file with fetch_attachment, uploadId \"{id}\".]"
