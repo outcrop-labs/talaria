@@ -1000,13 +1000,12 @@ async fn mentioned_among(pg: &PgPool, ids: &[String], content: &str) -> HashSet<
 /// Of `ids`, the people a ticket's text @mentions whose mention row lands —
 /// the question its mention door asks: on the door's roster, named by the
 /// text (the mention producers' token rules), kept by their setting for the
-/// board (`mention_listeners`). The roster is the board's direct members
-/// (`talaria_boards::list_members`): the comment route's and the create
-/// door's, and the task room's too whenever the board has a direct member
-/// (its roster falls back to the team only when nobody is). So a team-leg
-/// member is told by no mention row and stays in the caller's fan-out — a
-/// row too many in that one corner, never none. A roster read that fails
-/// answers nobody, for the same reason.
+/// board (`mention_listeners`). The roster is every door's: the board's whole
+/// audience, direct members and the owning team's
+/// (`talaria_boards::list_audience`) — the comment route, the create and edit
+/// doors, and the task room all read it, so whoever this answers was told by a
+/// mention row. A roster read that fails answers nobody: the caller's fan-out
+/// keeps them, a row too many rather than none.
 async fn ticket_mentions_land(
     pg: &PgPool,
     board_id: &str,
@@ -1017,7 +1016,7 @@ async fn ticket_mentions_land(
     if ids.is_empty() || !text.contains('@') {
         return HashSet::new();
     }
-    let roster: HashSet<String> = match talaria_boards::list_members(pg, board_id).await {
+    let roster: HashSet<String> = match talaria_boards::list_audience(pg, board_id).await {
         Ok(m) => m.into_iter().map(|m| m.user_id).collect(),
         Err(e) => {
             tracing::error!("tasks: ticket mention roster read failed: {e}");
@@ -1122,8 +1121,7 @@ pub async fn notify_comment_participants(
     // Whoever the comment @mentions is told by the mention producer; their
     // mention row is the louder one, so they are left out here — only when
     // that row lands (`ticket_mentions_land`): someone whose setting drops
-    // @mentions but keeps comments, or who is on no mention door's roster (a
-    // team-leg member), hears the comment here instead of nothing.
+    // @mentions but keeps comments hears the comment here instead of nothing.
     let ids: Vec<String> = people.iter().map(|c| c.user_id.clone()).collect();
     let mention_lands =
         ticket_mentions_land(pg, &meta.board_id, &meta.task_id, &ids, content).await;

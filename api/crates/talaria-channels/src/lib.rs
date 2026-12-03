@@ -113,37 +113,33 @@ pub async fn is_task_room(pg: &PgPool, channel_id: &str) -> Result<bool, sqlx::E
 }
 
 /// A task room's human roster — the board's whole audience, both membership
-/// legs, one row per person (a board row wins over their team row so a board
-/// owner lists as owner). Nobody provisions these; the room reads its door.
+/// legs, one row per person at their strongest role
+/// (`talaria_boards::list_audience`, the roster every ticket @mention resolves
+/// against). Nobody provisions these; the room reads its door. Its own join
+/// once dropped every team member whenever the board had a direct one — and a
+/// creator always is — so a team board's room offered nobody to @mention.
 pub async fn list_task_room_members(
     pg: &PgPool,
     channel_id: &str,
 ) -> Result<Vec<ChannelMember>, sqlx::Error> {
-    let rows: Vec<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
-        "select * from ( \
-            select distinct on (u.id) u.id::text, u.email, u.name, \
-              coalesce(bm.role, 'member') as role \
-            from channels c \
-            join tasks t on t.id = c.task_id \
-            join boards b on b.id = t.board_id \
-            left join board_members bm on bm.board_id = b.id \
-            left join team_members tm on tm.team_id = b.team_id \
-            join users u on u.id = coalesce(bm.user_id, tm.user_id) \
-            where c.id = $1::uuid \
-            order by u.id, (bm.role = 'owner') desc \
-         ) roster \
-         order by (role = 'owner') desc, email asc",
+    let board: Option<(String,)> = sqlx::query_as(
+        "select t.board_id::text from channels c join tasks t on t.id = c.task_id \
+         where c.id = $1::uuid",
     )
     .bind(channel_id)
-    .fetch_all(pg)
+    .fetch_optional(pg)
     .await?;
-    Ok(rows
+    let Some((board_id,)) = board else {
+        return Ok(Vec::new());
+    };
+    Ok(talaria_boards::list_audience(pg, &board_id)
+        .await?
         .into_iter()
-        .map(|(user_id, email, name, role)| ChannelMember {
-            user_id,
-            email,
-            name,
-            role,
+        .map(|m| ChannelMember {
+            user_id: m.user_id,
+            email: m.email,
+            name: m.name,
+            role: m.role,
         })
         .collect())
 }

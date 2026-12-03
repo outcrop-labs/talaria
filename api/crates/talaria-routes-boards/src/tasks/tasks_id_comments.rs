@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use talaria_agent_auth::{AgentSubject, agent_caller};
-use talaria_boards::{board_allows_agent, board_role, list_members};
+use talaria_boards::{board_allows_agent, board_role, list_audience};
 use talaria_body::{optional_uuid_member, parse, string_member};
 use talaria_error::{house_error, internal, object_or_400};
 use talaria_mentions::{MentionOpts, MentionSender, Mentionee, TicketScope, notify_mentions_with};
@@ -190,7 +190,7 @@ pub async fn post(
     let mention_content = comment.content.clone();
     let task_id = id.clone();
     tokio::spawn(async move {
-        let Ok(members) = list_members(&pg, &board_id).await else {
+        let Ok(members) = list_audience(&pg, &board_id).await else {
             return;
         };
         let members: Vec<Mentionee> = members

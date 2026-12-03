@@ -32,6 +32,7 @@
   import { MentionSuggest } from '@/components/ui/mention-suggest'
   import { BlockEscape } from '@/components/ui/editor-behavior'
   import type { Mentionable } from '@/components/chat/mentions.svelte'
+  import { liveRead } from '@/lib/live-read.svelte'
   import { cn } from '@/lib/cn'
   import EditorToolbar from './EditorToolbar.svelte'
   import { AttachmentChip } from './attachment-chip'
@@ -95,6 +96,9 @@
   let saveTimer: ReturnType<typeof setTimeout> | null = null
 
   let editor = $state() as Readable<Editor>
+  // The @ menu's candidates as an effect keeps them (live-read.svelte.ts):
+  // the menu reads them from outside Svelte's graph.
+  const mentionPool = liveRead(() => mentions ?? [])
 
   // Insert a pasted/dropped/attached file at the cursor. Images keep their
   // existing path (upload → image node, ![alt](/api/uploads/<id>)); every
@@ -138,7 +142,7 @@
         Markdown.configure({ html: false, breaks: true, transformPastedText: true }),
         BlockEscape,
         ...(slash ? [SlashCommands] : []),
-        ...(mentions ? [MentionSuggest.configure({ items: () => mentions })] : []),
+        ...(mentions ? [MentionSuggest.configure({ items: mentionPool })] : []),
       ],
       content: value,
       // min-height goes on the contenteditable itself (not a wrapper) so clicking
