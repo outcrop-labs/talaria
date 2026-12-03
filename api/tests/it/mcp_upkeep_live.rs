@@ -17,7 +17,8 @@ use std::collections::HashMap;
 use talaria_api::secretbox::SecretBox;
 use talaria_mcp::pkg::{STALE_MS, identity, mutate_package, set_pull, stale_builds};
 use talaria_mcp::upkeep::{
-    env_keys, merge_env, restore_previous, stale_runs, switch_package, upkeep_wire,
+    env_keys, merge_env, release_declared_env, restore_previous, stale_runs, switch_package,
+    upkeep_wire,
 };
 
 const PREFIX: &str = "mcp-upkeep-live";
@@ -256,4 +257,67 @@ async fn only_quiet_heartbeats_are_resumed() {
     assert!(stale.contains(&left));
     assert!(!stale.contains(&live) && !stale.contains(&over));
     sweep(&pg, t).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_release_s_settings_come_from_its_own_mirror_entry() {
+    let pg = pg().await;
+    let entries = [
+        (
+            "settings-a",
+            json!({"kind": "npm", "identifier": "@live/settings-a", "image": "", "version": "1.0.0",
+            "declaredEnv": [{"name": "A_KEY", "isRequired": true}]}),
+        ),
+        (
+            "settings-b",
+            json!({"kind": "npm", "identifier": "@live/settings-b", "image": "", "version": "1.0.0",
+            "declaredEnv": [{"name": "B_KEY", "isRequired": true}]}),
+        ),
+        (
+            "settings-img",
+            json!({"kind": "oci", "identifier": "ghcr.io/live/srv:2.0", "image": "ghcr.io/live/srv",
+            "version": "2.0", "declaredEnv": [{"name": "C_KEY", "isRequired": false}]}),
+        ),
+    ];
+    for (name, pkg) in &entries {
+        sqlx::query(
+            "insert into mcp_library_entries (registry_name, title, kind, entry) values ($1, $1, 'package', $2) \
+             on conflict (registry_name) do update set entry = excluded.entry",
+        )
+        .bind(format!("{PREFIX}/{name}"))
+        .bind(json!({ "package": pkg }))
+        .execute(&pg)
+        .await
+        .expect("mirror row");
+    }
+    let names = |v: Option<Value>| -> Option<Vec<String>> {
+        v.map(|d| {
+            d.as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["name"].as_str().unwrap().to_string())
+                .collect()
+        })
+    };
+    let npm_b =
+        json!({"kind": "npm", "identifier": "@live/settings-b", "image": "", "version": "0.9.0"});
+    assert_eq!(
+        names(release_declared_env(&pg, &npm_b, "1.0.0").await),
+        Some(vec!["B_KEY".to_string()])
+    );
+    // A package the mirror does not list matches no other package's entry
+    // at the same version, though every npm entry's image is empty.
+    let npm_none = json!({"kind": "npm", "identifier": "@live/settings-none", "image": "", "version": "0.9.0"});
+    assert_eq!(release_declared_env(&pg, &npm_none, "1.0.0").await, None);
+    let img = json!({"kind": "oci", "identifier": "ghcr.io/live/srv:1.0", "image": "ghcr.io/live/srv", "version": "1.0"});
+    assert_eq!(
+        names(release_declared_env(&pg, &img, "2.0").await),
+        Some(vec!["C_KEY".to_string()])
+    );
+    sqlx::query("delete from mcp_library_entries where registry_name like $1")
+        .bind(format!("{PREFIX}/%"))
+        .execute(&pg)
+        .await
+        .expect("sweep mirror rows");
 }
