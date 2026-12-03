@@ -964,27 +964,41 @@ pub async fn plan_update(
 }
 
 /// The environment a registry release declares, from the marketplace
-/// mirror's entry for exactly that release of this package (npm and PyPI by
-/// name, an image by its repository). None when the mirror does not list it.
-async fn release_declared_env(pg: &PgPool, package: &Value, version: &str) -> Option<Value> {
+/// mirror's entry for exactly that release of this package: npm and PyPI by
+/// name, an image by its repository (an npm or PyPI entry's image is empty,
+/// so matching on it would take any package's entry at that version). None
+/// when the mirror does not list it.
+pub async fn release_declared_env(pg: &PgPool, package: &Value, version: &str) -> Option<Value> {
     let kind = str_at(package, "kind")?;
-    let identifier = str_at(package, "identifier").unwrap_or_default();
-    let repo = image_repo(str_at(package, "image").unwrap_or(identifier));
-    let row: Option<(Option<Value>,)> = sqlx::query_as(
+    let key = match kind {
+        "oci" => image_repo(
+            str_at(package, "image")
+                .filter(|i| !i.is_empty())
+                .or_else(|| str_at(package, "identifier"))?,
+        ),
+        "npm" | "pypi" => str_at(package, "identifier")?,
+        _ => return None,
+    };
+    if key.is_empty() {
+        return None;
+    }
+    let sql = if kind == "oci" {
         "select entry->'package'->'declaredEnv' from mcp_library_entries \
-          where entry->'package'->>'kind' = $1 \
-            and (entry->'package'->>'identifier' = $2 or entry->'package'->>'image' = $3) \
-            and entry->'package'->>'version' = $4 \
-          limit 1",
-    )
-    .bind(kind)
-    .bind(identifier)
-    .bind(repo)
-    .bind(version)
-    .fetch_optional(pg)
-    .await
-    .ok()
-    .flatten();
+          where entry->'package'->>'kind' = $1 and entry->'package'->>'image' = $2 \
+            and entry->'package'->>'version' = $3 limit 1"
+    } else {
+        "select entry->'package'->'declaredEnv' from mcp_library_entries \
+          where entry->'package'->>'kind' = $1 and entry->'package'->>'identifier' = $2 \
+            and entry->'package'->>'version' = $3 limit 1"
+    };
+    let row: Option<(Option<Value>,)> = sqlx::query_as(sql)
+        .bind(kind)
+        .bind(key)
+        .bind(version)
+        .fetch_optional(pg)
+        .await
+        .ok()
+        .flatten();
     row.and_then(|(declared,)| declared).filter(Value::is_array)
 }
 
