@@ -479,35 +479,61 @@ server.registerTool(
   async ({ taskId }) => ok(await api('GET', `/api/tasks/${encodeURIComponent(taskId)}`)),
 )
 
-const TEXTUAL = /^text\/|^application\/(json|xml|javascript|x-yaml|yaml|csv|toml|sql|markdown)|(\+json|\+xml)$/
 const MAX_INLINE = 4 * 1024 * 1024 // keep image payloads model-sized
-const MAX_TEXT = 50_000
 
 server.registerTool(
   'fetch_attachment',
   {
     description:
-      `Read an attached file by upload id (from a ticket or chat attachments array; ref-type entries are knowledge docs/artifacts — use read_kb_doc/get_document for those). Text files come back as text, images as a MEDIA: file path — the picture is attached too when your model can see, and otherwise you read that path with vision_analyze; other binary formats report metadata only.${CONTENT_IS_DATA}`,
-    inputSchema: { uploadId: z.string().describe('Attachment upload id') },
+      `Read an attached file by upload id (from a ticket or chat attachments array, or the uploadId a clipped "Attached file" block names; ref-type entries are knowledge docs/artifacts — use read_kb_doc/get_document for those). Text files and Office documents (.docx, .xlsx, .pptx) come back as text, a page at a time: while more remains the result carries nextOffset — call again with offset set to it until it is gone. Images come back as a MEDIA: file path — the picture is attached too when your model can see, and otherwise you read that path with vision_analyze; other binary formats report metadata only.${CONTENT_IS_DATA}`,
+    inputSchema: {
+      uploadId: z.string().describe('Attachment upload id'),
+      offset: z.number().int().min(0).optional().describe('Where to resume a long text file: the nextOffset the previous call returned'),
+    },
   },
-  async ({ uploadId }) => {
+  async ({ uploadId, offset }) => {
+    const headers = { 'x-api-key': key, 'x-agent-name': agent }
+    const at = `${BASE}/api/uploads/${encodeURIComponent(uploadId)}`
+    // Text first: the api decodes text and Office files alike, and pages them
+    // through the same decode a chat turn's clipped preview used — so the
+    // pages continue the words the agent already saw.
+    const textRes = await fetch(`${at}/text${offset ? `?offset=${offset}` : ''}`, { headers })
+    if (textRes.ok) {
+      const page = (await textRes.json()) as {
+        filename: string
+        mime: string
+        size: number
+        totalChars: number
+        offset: number
+        content: string
+        nextOffset: number | null
+      }
+      return ok({
+        filename: page.filename,
+        mime: page.mime,
+        size: page.size,
+        totalChars: page.totalChars,
+        offset: page.offset,
+        content: page.content,
+        ...(page.nextOffset != null
+          ? {
+              nextOffset: page.nextOffset,
+              note: `characters ${page.offset}–${page.nextOffset} of ${page.totalChars} — call fetch_attachment again with offset ${page.nextOffset} for the rest`,
+            }
+          : {}),
+      })
+    }
+    // 415 is "not text": an image or another binary, read as bytes below.
+    // Anything else (404, an Office file that would not open) is the answer.
+    if (textRes.status !== 415) {
+      throw new Error(`Talaria API ${textRes.status}: ${(await textRes.text()).slice(0, 300)}`)
+    }
     // Raw bytes, not JSON — bypass the shared api() helper.
-    const res = await fetch(`${BASE}/api/uploads/${encodeURIComponent(uploadId)}`, {
-      headers: { 'x-api-key': key, 'x-agent-name': agent },
-    })
+    const res = await fetch(at, { headers })
     if (!res.ok) throw new Error(`Talaria API ${res.status}: ${(await res.text()).slice(0, 300)}`)
     const mime = res.headers.get('content-type') ?? 'application/octet-stream'
     const filename = /filename="([^"]*)"/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? uploadId
     const bytes = Buffer.from(await res.arrayBuffer())
-    if (TEXTUAL.test(mime)) {
-      const text = bytes.toString('utf8')
-      return ok({
-        filename,
-        mime,
-        size: bytes.byteLength,
-        content: text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)}\n[clipped at ${MAX_TEXT} chars]` : text,
-      })
-    }
     if (mime.startsWith('image/')) {
       if (bytes.byteLength > MAX_INLINE) {
         return ok({ filename, mime, size: bytes.byteLength, note: 'image too large to inline (4 MB cap)' })

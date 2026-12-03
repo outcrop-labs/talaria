@@ -137,8 +137,14 @@ static TEXT_MIME: LazyLock<regex::Regex> = LazyLock::new(|| {
 });
 
 /// How much of a file's text rides in one block: a transcript is context, not
-/// an archive.
+/// an archive. A longer file arrives as its opening plus a marker that says
+/// how much is missing and where the rest is read (read_text_page).
 const FILE_CLIP: usize = 6_000;
+
+/// How much of a file's text one page of the full read carries — the agent
+/// toolkit's `fetch_attachment` pages through a long file at this size. Most
+/// attachments fit in one call; a 25 MB log never lands in one tool result.
+pub const TEXT_PAGE: usize = 50_000;
 
 /// An attachment chip's declared mime and filename. Both are the UPLOADER's
 /// word, which is exactly why office_kind wants the pair: a .docx posted from a
@@ -184,6 +190,92 @@ pub async fn attachment_as_data_url(pg: &PgPool, sb: &SecretBox, id: &str) -> Op
     Some(url)
 }
 
+/// Why an upload's bytes did not become text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Undecodable {
+    /// Neither a text mime nor an Office file: an image, a PDF, any other
+    /// binary. Its bytes are served as they are, never as text.
+    NotText,
+    /// An Office file whose words could not be extracted; the extension
+    /// names the format it failed to read as.
+    Office(&'static str),
+}
+
+/// An upload's bytes as text — the one decode the prompt block and the full
+/// read share, so the words a clipped preview shows are the words the full
+/// read pages through. The ROW's mime and filename decide, not a chip's: the
+/// row is what the upload was recorded as, and a chip is a copy that a later
+/// edit can have left behind.
+async fn decode_text(
+    id: &str,
+    bytes: Vec<u8>,
+    mime: &str,
+    filename: &str,
+) -> Result<String, Undecodable> {
+    match office_kind(mime, filename) {
+        // Off the executor: inflating and walking up to 20 MiB of XML is CPU
+        // work, and a prompt being assembled must not stall every other turn
+        // on this thread while it happens.
+        Some(kind) => tokio::task::spawn_blocking(move || extract_text(&bytes, kind))
+            .await
+            .unwrap_or_else(|e| Err(talaria_office::OfficeError::Malformed(e.to_string())))
+            .map_err(|e| {
+                let ext = kind.extension();
+                tracing::warn!("[uploads] {ext} extract failed for {id}: {e}");
+                Undecodable::Office(ext)
+            }),
+        // Bytes become text lossily — invalid sequences turn into U+FFFD
+        // rather than failing the read.
+        None if TEXT_MIME.is_match(mime) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        None => Err(Undecodable::NotText),
+    }
+}
+
+/// The window of `text` that starts at the first char boundary at or after
+/// `offset` and spans at most `len` UTF-16 units — the unit the agent's JS
+/// counts as characters. A surrogate pair is never split: a char belongs to
+/// the window only when all of it fits — except a window's first char, which
+/// always rides, so paging cannot stall on a pair wider than the window.
+/// Answers the slice, where it actually starts, and where the next window
+/// starts (None when this one reaches the end of the text).
+fn text_window(text: &str, offset: usize, len: usize) -> (&str, usize, Option<usize>) {
+    let mut units = 0;
+    let mut start: Option<(usize, usize)> = None;
+    for (i, c) in text.char_indices() {
+        if start.is_none() && units >= offset {
+            start = Some((i, units));
+        }
+        let width = c.len_utf16();
+        if let Some((byte, from)) = start
+            && units > from
+            && units + width > from + len
+        {
+            return (&text[byte..i], from, Some(units));
+        }
+        units += width;
+    }
+    match start {
+        Some((byte, from)) => (&text[byte..], from, None),
+        None => ("", units, None),
+    }
+}
+
+/// One file's prompt block. A file longer than FILE_CLIP is cut, and the cut
+/// says so in numbers and names the upload: a bare "[clipped]" left a model
+/// holding half a report with no way to know how much was gone, or to ask for
+/// the rest.
+fn file_block(id: &str, filename: &str, text: &str) -> String {
+    let (head, _, next) = text_window(text, 0, FILE_CLIP);
+    let body = match next {
+        Some(shown) => format!(
+            "{head}\n[clipped: this is the first {shown} of {} characters. Read the whole file with fetch_attachment, uploadId \"{id}\".]",
+            talaria_body::utf16_len(text)
+        ),
+        None => head.to_string(),
+    };
+    format!("\n\n--- Attached file: \"{filename}\" ---\n{body}")
+}
+
 /// The prompt block a message's readable file uploads contribute: up to
 /// `max_files` attachments — text mimes and Office documents alike — each
 /// re-read from storage and clipped. Ref chips are NOT file uploads (they
@@ -202,49 +294,78 @@ pub async fn attachment_text_blocks(
         let Ok(Some((bytes, mime, filename))) = get_upload(pg, sb, id).await else {
             continue;
         };
-        // The ROW's mime and filename decide, not the chip's: the row is what
-        // the upload was recorded as, and the chip is a copy that a later
-        // edit can have left behind.
-        let text = match office_kind(&mime, &filename) {
-            // Off the executor: inflating and walking up to 20 MiB of XML is
-            // CPU work, and a prompt being assembled must not stall every
-            // other turn on this thread while it happens.
-            Some(kind) => match tokio::task::spawn_blocking(move || extract_text(&bytes, kind))
-                .await
-                .unwrap_or_else(|e| Err(talaria_office::OfficeError::Malformed(e.to_string())))
-            {
-                Ok(text) => text,
-                Err(e) => {
-                    // A document we could not open still contributes a line.
-                    // Silence would tell the model the attachment was never
-                    // there, and it would answer about a message that is
-                    // missing its subject; this way it can say what went
-                    // wrong and ask for another copy.
-                    let ext = kind.extension();
-                    tracing::warn!("[uploads] {ext} extract failed for {id}: {e}");
-                    blocks.push(format!(
-                        "\n\n--- Attached file: \"{filename}\" ---\n[this file could not be read as {ext}]"
-                    ));
-                    continue;
-                }
-            },
-            // Bytes become text lossily — invalid sequences turn into U+FFFD
-            // rather than failing the block.
-            None => String::from_utf8_lossy(&bytes).into_owned(),
-        };
-        let clipped = if talaria_body::utf16_len(&text) > FILE_CLIP {
-            format!(
-                "{}\n[clipped]",
-                talaria_body::truncate_utf16(&text, FILE_CLIP)
-            )
-        } else {
-            text
-        };
-        blocks.push(format!(
-            "\n\n--- Attached file: \"{filename}\" ---\n{clipped}"
-        ));
+        match decode_text(id, bytes, &mime, &filename).await {
+            Ok(text) => blocks.push(file_block(id, &filename, &text)),
+            // A document we could not open still contributes a line. Silence
+            // would tell the model the attachment was never there, and it
+            // would answer about a message that is missing its subject; this
+            // way it can say what went wrong and ask for another copy.
+            Err(Undecodable::Office(ext)) => blocks.push(format!(
+                "\n\n--- Attached file: \"{filename}\" ---\n[this file could not be read as {ext}]"
+            )),
+            // The chip said text and the row says otherwise — the row wins.
+            Err(Undecodable::NotText) => {}
+        }
     }
     blocks.join("")
+}
+
+/// One page of an upload's text, as the full read serves it. Every count is
+/// in UTF-16 units, the characters the agent's JS counts.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextPage {
+    pub id: String,
+    pub filename: String,
+    pub mime: String,
+    /// The stored file's size in bytes.
+    pub size: usize,
+    /// The whole text's length.
+    pub total_chars: usize,
+    /// Where this page starts.
+    pub offset: usize,
+    pub content: String,
+    /// Where the next page starts; null when this page reaches the end.
+    pub next_offset: Option<usize>,
+}
+
+/// What a full read of one upload found.
+#[derive(Debug)]
+pub enum TextRead {
+    /// No such row, or its blob is gone.
+    Missing,
+    Undecodable(Undecodable),
+    Page(TextPage),
+}
+
+/// The full read behind a clipped preview: the page of an upload's text that
+/// starts at `offset`, TEXT_PAGE long, through the same decode the prompt
+/// block used. An offset past the end answers an empty last page.
+pub async fn read_text_page(
+    pg: &PgPool,
+    sb: &SecretBox,
+    id: &str,
+    offset: usize,
+) -> Result<TextRead, sqlx::Error> {
+    let Some((bytes, mime, filename)) = get_upload(pg, sb, id).await? else {
+        return Ok(TextRead::Missing);
+    };
+    let size = bytes.len();
+    let text = match decode_text(id, bytes, &mime, &filename).await {
+        Ok(text) => text,
+        Err(why) => return Ok(TextRead::Undecodable(why)),
+    };
+    let (content, from, next_offset) = text_window(&text, offset, TEXT_PAGE);
+    Ok(TextRead::Page(TextPage {
+        id: id.to_string(),
+        filename,
+        mime,
+        size,
+        total_chars: talaria_body::utf16_len(&text),
+        offset: from,
+        content: content.to_string(),
+        next_offset,
+    }))
 }
 
 // ── Serving: the inline/download decision ──────────────────────────────────
@@ -1048,5 +1169,93 @@ mod tests {
         assert_eq!(safe_ext("x./weird\\name.png"), ".png");
         // A dotfile's dot is the name, not an extension.
         assert_eq!(safe_ext(".hidden"), "");
+    }
+
+    /// The full read is only as good as its paging: every page, chained by
+    /// the offset the previous one answered, has to put the text back
+    /// together exactly — with surrogate pairs sitting on the boundaries,
+    /// where a unit-counted cut would split one.
+    #[test]
+    fn text_window_pages_reassemble_the_text_exactly() {
+        let text = "ab\u{1F600}cd\u{1F600}\u{1F600}e".repeat(7);
+        for len in 1..=9 {
+            let mut joined = String::new();
+            let mut offset = 0;
+            let mut pages = 0;
+            loop {
+                let (page, from, next) = text_window(&text, offset, len);
+                assert_eq!(from, offset, "a chained offset is always a boundary");
+                assert!(talaria_body::utf16_len(page) <= len.max(2));
+                joined.push_str(page);
+                pages += 1;
+                assert!(pages < 200, "paging never ends at len {len}");
+                match next {
+                    Some(n) => offset = n,
+                    None => break,
+                }
+            }
+            assert_eq!(joined, text, "len {len} lost or doubled text");
+        }
+    }
+
+    #[test]
+    fn text_window_never_splits_a_pair_and_rounds_a_bad_offset_up() {
+        let text = "a\u{1F600}b";
+        // A two-unit window holds the "a" but not the emoji's two units
+        // after it: it stops short and hands the emoji over whole.
+        assert_eq!(text_window(text, 0, 2), ("a", 0, Some(1)));
+        // A window narrower than the pair still carries it, or paging stalls.
+        assert_eq!(text_window(text, 1, 1), ("\u{1F600}", 1, Some(3)));
+        assert_eq!(text_window(text, 1, 2), ("\u{1F600}", 1, Some(3)));
+        // An offset inside the pair starts at the next boundary.
+        assert_eq!(text_window(text, 2, 10), ("b", 3, None));
+        // Past the end: an empty last page at the end.
+        assert_eq!(text_window(text, 99, 10), ("", 4, None));
+        assert_eq!(text_window("", 0, 10), ("", 0, None));
+    }
+
+    /// The bug this marker exists for: a report attached to a chat arrived
+    /// as its first half and a bare "[clipped]", so the agent could neither
+    /// tell how much was gone nor fetch the rest.
+    #[test]
+    fn a_clipped_block_says_how_much_is_missing_and_where_the_rest_is() {
+        let short = file_block("u1", "notes.md", "all of it");
+        assert_eq!(short, "\n\n--- Attached file: \"notes.md\" ---\nall of it");
+
+        let long = "x".repeat(FILE_CLIP + 500);
+        let block = file_block("0b7c", "report.md", &long);
+        assert!(block.contains(&format!("{}\n[clipped:", "x".repeat(FILE_CLIP))));
+        assert!(!block.contains(&"x".repeat(FILE_CLIP + 1)));
+        assert!(
+            block.ends_with(&format!(
+                "[clipped: this is the first {FILE_CLIP} of {} characters. Read the whole file with fetch_attachment, uploadId \"0b7c\".]",
+                FILE_CLIP + 500
+            )),
+            "{block}"
+        );
+    }
+
+    /// One decode serves the preview and the full read. The row's mime is
+    /// the word: text decodes, an Office file is extracted, anything else is
+    /// not text, and an Office file that cannot be opened names its format.
+    #[tokio::test]
+    async fn decode_text_reads_text_and_office_and_refuses_the_rest() {
+        assert_eq!(
+            decode_text("t", b"plain \xff words".to_vec(), "text/markdown", "a.md").await,
+            Ok("plain \u{FFFD} words".to_string())
+        );
+        let docx = talaria_office::markdown_to_docx("Brief", "# Brief\n\nThe words inside.");
+        let text = decode_text("d", docx, "application/octet-stream", "brief.docx")
+            .await
+            .expect("a .docx decodes by its extension");
+        assert!(text.contains("The words inside."), "{text}");
+        assert_eq!(
+            decode_text("i", vec![0x89, b'P'], "image/png", "a.png").await,
+            Err(Undecodable::NotText)
+        );
+        assert_eq!(
+            decode_text("b", b"not a zip".to_vec(), "", "broken.docx").await,
+            Err(Undecodable::Office("docx"))
+        );
     }
 }
