@@ -1,6 +1,5 @@
 <script lang="ts">
   import { useQueryClient } from '@tanstack/svelte-query'
-  import SettingsField from '@/components/settings/SettingsField.svelte'
   import SettingsGroup from '@/components/settings/SettingsGroup.svelte'
   import SettingsRow from '@/components/settings/SettingsRow.svelte'
   import Button from '@/components/ui/Button.svelte'
@@ -8,19 +7,18 @@
   import DangerLink from '@/components/ui/DangerLink.svelte'
   import Generating from '@/components/ui/Generating.svelte'
   import InfoTip from '@/components/ui/InfoTip.svelte'
-  import Input from '@/components/ui/Input.svelte'
   import Modal from '@/components/ui/Modal.svelte'
   import Select from '@/components/ui/Select.svelte'
   import StatusDot from '@/components/ui/StatusDot.svelte'
   import Toggle from '@/components/ui/Toggle.svelte'
   import { confirm } from '@/components/ui/confirm.svelte'
-  import { submitOnEnter } from '@/components/ui/control'
   import { patchEndpoint, removeEndpoint, useAvailableModels, type EndpointOpResult } from '@/lib/models'
   import type { LlmEndpoint } from '@/lib/fleet-defs'
   import ModelsModelAdder from './ModelsModelAdder.svelte'
   import ModelsEffortRow from './ModelsEffortRow.svelte'
   import ModelsPrivacyRow from './ModelsPrivacyRow.svelte'
   import ModelName from '@/components/models/ModelName.svelte'
+  import SealedKeyField from '@/components/models/SealedKeyField.svelte'
   import { useModelNames } from '@/components/models/model-names.svelte'
   import { PRICING_QUERY_KEYS, UNPRICED_ANCHOR, clearPrice, includedBody, setPrice, settingLabel } from '@/components/observability/pricing'
   import { toastError } from '@/lib/toast.svelte'
@@ -35,8 +33,6 @@
   const availableQuery = useAvailableModels(() => ep.id)
   const available = $derived(availableQuery.data)
   let err = $state<string | null>(null)
-  let key = $state('')
-  let savingKey = $state(false)
   // Registry edits change the gateway catalog too — refresh it so the Member
   // access panel and every model picker see additions/removals immediately.
   const refresh = () =>
@@ -76,14 +72,11 @@
     }
   }
 
-  const saveKey = async (value: string | null) => {
-    savingKey = true
-    try {
-      await run(patchEndpoint(ep.id, { apiKey: value }))
-      key = ''
-    } finally {
-      savingKey = false
-    }
+  // Clearing is its own word: an empty apiKey is the masked field
+  // round-tripping, which the route keeps.
+  const removeKey = async () => {
+    if (!(await confirm({ title: 'Remove key', message: `Remove the key stored for ${ep.name}?`, confirmLabel: 'Remove key', danger: true }))) return
+    await run(patchEndpoint(ep.id, { removeKey: true }))
   }
 
   const run = async (p: Promise<{ error?: string }>) => {
@@ -176,43 +169,24 @@
       {/if}
     </dl>
 
-    <!-- The key is stored encrypted at rest and never shown again. -->
-    <SettingsField
-      label="API key"
-      for="endpoint-key"
-      info="Encrypted with the Talaria secret (AES-256-GCM). Stored in the database, never in a config file."
+    <SealedKeyField
+      id="endpoint-key"
+      hasKey={ep.hasKey ?? false}
+      autofocus={focusKey}
+      onSave={(apiKey) => run(patchEndpoint(ep.id, { apiKey }))}
+      onRemove={removeKey}
     >
-      <div class="flex items-center gap-2">
-        <Input
-          id="endpoint-key"
-          size="sm"
-          type="password"
-          bind:value={key}
-          onkeydown={submitOnEnter(() => key.trim() && !savingKey && void saveKey(key.trim()))}
-          placeholder={ep.hasKey ? 'Paste a new key to replace it' : 'Paste the provider key'}
-          autocomplete="off"
-          autofocus={focusKey}
-        />
-        <Button size="md" disabled={!key.trim() || savingKey} onclick={() => void saveKey(key.trim())}>
-          {ep.hasKey ? 'Replace key' : 'Save key'}
-        </Button>
-      </div>
-      <div class="flex items-center gap-2 font-sans text-[13px] leading-5 text-muted">
-        {#if ep.hasKey}
-          <StatusDot status="ok" />Key stored
-          <DangerLink class="ml-auto" onClick={() => void saveKey('')} disabled={savingKey}>Remove key</DangerLink>
+      {#snippet missing()}
+        <StatusDot status={ep.apiKeyEnv ? 'idle' : ep.class === 'cloud' ? 'warn' : 'idle'} />
+        {#if ep.apiKeyEnv}
+          No key stored. Using <span class="font-mono text-xs">${ep.apiKeyEnv}</span>
+        {:else if ep.class === 'cloud'}
+          Needs a key
         {:else}
-          <StatusDot status={ep.apiKeyEnv ? 'idle' : ep.class === 'cloud' ? 'warn' : 'idle'} />
-          {#if ep.apiKeyEnv}
-            No key stored. Using <span class="font-mono text-xs">${ep.apiKeyEnv}</span>
-          {:else if ep.class === 'cloud'}
-            Needs a key
-          {:else}
-            No key stored. A self-hosted server usually needs none.
-          {/if}
+          No key stored. A self-hosted server usually needs none.
         {/if}
-      </div>
-    </SettingsField>
+      {/snippet}
+    </SealedKeyField>
 
     <section>
       <h3 class={heading}>Models</h3>

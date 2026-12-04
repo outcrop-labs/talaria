@@ -1,10 +1,12 @@
-// /api/fleet/endpoints/{id}. PUT → edit an endpoint (class, pricing, model
-// catalog). Removing catalog models that agents use returns 409 with the
-// blast radius; retry with force:true to cascade (agents get new versions
-// with the tier stripped). DELETE → remove the endpoint, same double-opt-in
-// flow (?force=1). An agent's MAIN model is never cascaded — reassign it
-// first. An id that names no endpoint is a 404 on both: a PUT to nothing
-// wrote nothing, and a DELETE of nothing removed nothing.
+// /api/fleet/endpoints/{id}. PUT → edit an endpoint (class, key, pricing,
+// model catalog): a non-empty apiKey replaces the sealed key, removeKey:true
+// clears it, and an empty or absent apiKey keeps it. Removing catalog models
+// that agents use returns 409 with the blast radius; retry with force:true
+// to cascade (agents get new versions with the tier stripped). DELETE →
+// remove the endpoint, same double-opt-in flow (?force=1). An agent's MAIN
+// model is never cascaded — reassign it first. An id that names no endpoint
+// is a 404 on both: a PUT to nothing wrote nothing, and a DELETE of nothing
+// removed nothing.
 
 use crate::fleet::fleet_endpoints::price_record;
 use axum::Json;
@@ -130,6 +132,9 @@ pub async fn put(
     let mut after = serde_json::Map::new();
     if patch.rotates_key {
         after.insert("apiKeyRotated".into(), json!(true));
+    }
+    if patch.removes_key {
+        after.insert("apiKeyRemoved".into(), json!(true));
     }
     if let Some(models) = &patch.models {
         after.insert("models".into(), json!(models.len()));
@@ -277,6 +282,7 @@ struct ValidatedPatch {
     models: Option<Vec<String>>,
     force: bool,
     rotates_key: bool,
+    removes_key: bool,
 }
 
 /// The PUT patch: every member optional. Price fields are ignored — spend
@@ -308,14 +314,27 @@ fn validate_patch(obj: &serde_json::Map<String, Value>) -> Result<ValidatedPatch
     };
     // Empty string = an untouched masked field round-tripping — keep the
     // stored key. Only a non-empty value rotates it. A present NULL round-
-    // trips the same way: this route can only ROTATE a key, never clear
-    // one.
+    // trips the same way: `apiKey` can only ROTATE a key, never clear one;
+    // clearing is `removeKey`, below, and nothing else.
     let api_key_raw = present_nullable_max_string_member(obj, "apiKey", 400)?;
     let rotates = api_key_raw
         .as_ref()
         .and_then(|o| o.as_deref())
         .is_some_and(|k| !k.trim().is_empty());
-    let api_key = if rotates { api_key_raw.flatten() } else { None };
+    // true clears the sealed key: calls fall back to the key env, as for an
+    // endpoint that never had a stored key. Absent or false keeps the key.
+    let removes_key = optional_boolean_member(obj, "removeKey")?.unwrap_or(false);
+    if removes_key && rotates {
+        return Err("send apiKey or removeKey, not both".to_string());
+    }
+    let api_key = if rotates {
+        api_key_raw.flatten()
+    } else if removes_key {
+        // The registry reads a present empty key as "clear".
+        Some(String::new())
+    } else {
+        None
+    };
     let rotates_key = rotates;
     let force = optional_boolean_member(obj, "force")?.unwrap_or(false);
     Ok(ValidatedPatch {
@@ -332,6 +351,7 @@ fn validate_patch(obj: &serde_json::Map<String, Value>) -> Result<ValidatedPatch
         models,
         force,
         rotates_key,
+        removes_key,
     })
 }
 
@@ -397,4 +417,59 @@ fn effort_record(v: &Value, key_max: usize) -> Result<Value, String> {
         out.insert(k.clone(), json!(ladder));
     }
     Ok(Value::Object(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn patch(body: Value) -> Result<ValidatedPatch, String> {
+        validate_patch(body.as_object().expect("an object"))
+    }
+
+    #[test]
+    fn remove_key_clears_and_nothing_else_does() {
+        // `removeKey: true` is the one way to clear: the registry reads a
+        // present empty key as "clear the cipher".
+        let p = patch(json!({ "removeKey": true })).unwrap();
+        assert_eq!(p.endpoint.api_key.as_deref(), Some(""));
+        assert!(p.removes_key && !p.rotates_key);
+        // The masked field round-tripping beside it changes nothing.
+        let p = patch(json!({ "removeKey": true, "apiKey": "" })).unwrap();
+        assert_eq!(p.endpoint.api_key.as_deref(), Some(""));
+        assert!(p.removes_key);
+
+        // An absent, empty or null apiKey KEEPS the key. 'Remove key' sent
+        // `apiKey: ''` once and nothing was removed: that answer stands, and
+        // the button no longer sends it.
+        for keeps in [
+            json!({}),
+            json!({ "apiKey": "" }),
+            json!({ "apiKey": "   " }),
+            json!({ "apiKey": null }),
+            json!({ "removeKey": false }),
+            json!({ "class": "cloud" }),
+        ] {
+            let p = patch(keeps.clone()).unwrap();
+            assert_eq!(p.endpoint.api_key, None, "{keeps}");
+            assert!(!p.removes_key && !p.rotates_key, "{keeps}");
+        }
+
+        // A non-empty key rotates.
+        let p = patch(json!({ "apiKey": "sk-new" })).unwrap();
+        assert_eq!(p.endpoint.api_key.as_deref(), Some("sk-new"));
+        assert!(p.rotates_key && !p.removes_key);
+    }
+
+    #[test]
+    fn remove_key_refuses_a_new_key_beside_it_and_a_non_boolean() {
+        assert_eq!(
+            patch(json!({ "removeKey": true, "apiKey": "sk-new" }))
+                .err()
+                .as_deref(),
+            Some("send apiKey or removeKey, not both")
+        );
+        assert!(patch(json!({ "removeKey": "yes" })).is_err());
+        assert!(patch(json!({ "removeKey": 1 })).is_err());
+    }
 }

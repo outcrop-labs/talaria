@@ -305,61 +305,13 @@ async fn send(
         .await
         .map_err(NoAnswer::Unreachable)?;
     if !(200..300).contains(&status) {
-        let message = upstream_message(&text);
+        let message = talaria_gateway::provider::quote_error(&text);
         // Still logged — a call site that fell back silently leaves this as
         // the only trace that it did.
         tracing::warn!("decide: {url} answered {status}: {message}");
         return Err(NoAnswer::Refused { status, message });
     }
     serde_json::from_str(&text).map_err(|_| NoAnswer::Unreadable)
-}
-
-/// Pull the endpoint's OWN sentence out of an error body. Four envelopes, each
-/// one observed rather than guessed at:
-///
-///   `{"detail":{"error_type":…,"message":"…"}}`  TypeSafe's auth and model
-///                                                refusals
-///   `{"detail":[{"loc":…,"msg":"…"}]}`           FastAPI request validation
-///   `{"detail":"Not Found"}`                     a bare route miss
-///   `{"error":{"message":"…"}}`                  every OpenAI-compatible
-///                                                endpoint the chat wire talks to
-///
-/// Anything else falls back to the body itself, clipped: bytes we cannot parse
-/// are still the most informative thing we have, and a message of our own
-/// invention is the failure this whole function exists to undo.
-fn upstream_message(text: &str) -> String {
-    let clipped = || talaria_body::truncate_utf16(text.trim(), 300).to_string();
-    let Ok(v) = serde_json::from_str::<Value>(text) else {
-        return clipped();
-    };
-    let one = |x: &Value| -> Option<String> {
-        x.get("message")
-            .or_else(|| x.get("msg"))
-            .and_then(Value::as_str)
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-    };
-    let from = |field: &str| -> Option<String> {
-        match v.get(field)? {
-            Value::String(m) if !m.trim().is_empty() => Some(m.trim().to_string()),
-            Value::Object(_) => one(v.get(field)?),
-            // Several validation complaints join, because the one that matters
-            // is as likely to be the second as the first.
-            Value::Array(a) => {
-                let msgs: Vec<String> = a.iter().filter_map(one).collect();
-                if msgs.is_empty() {
-                    None
-                } else {
-                    Some(msgs.join("; "))
-                }
-            }
-            _ => None,
-        }
-    };
-    from("detail")
-        .or_else(|| from("error"))
-        .or_else(|| one(&v))
-        .unwrap_or_else(clipped)
 }
 
 // ── Asking the endpoint which models it accepts ──────────────────────────────
@@ -1517,66 +1469,6 @@ mod tests {
         assert_eq!(state_text(&json!("plain")), "plain");
         assert_eq!(state_text(&json!(["a", "b"])), "a\nb");
         assert!(state_text(&json!({"k": "v"})).contains("\"k\""));
-    }
-
-    // ── What the provider said when it refused ───────────────────────────────
-
-    #[test]
-    fn the_refusal_body_is_read_in_every_envelope_these_endpoints_actually_send() {
-        // CAPTURED, not imagined — these three are verbatim what
-        // api.typesafe.ai answered to a real unauthenticated GET, a real bad
-        // bearer, and a real unknown path.
-        assert_eq!(
-            upstream_message(
-                r#"{"detail":{"error_type":"authentication_error","message":"Must supply an API key! Check your request and try again."}}"#
-            ),
-            "Must supply an API key! Check your request and try again."
-        );
-        assert_eq!(
-            upstream_message(
-                r#"{"detail":{"error_type":"authentication_error","message":"Cannot authenticate with the server. Please check your API key and try again."}}"#
-            ),
-            "Cannot authenticate with the server. Please check your API key and try again."
-        );
-        assert_eq!(upstream_message(r#"{"detail":"Not Found"}"#), "Not Found");
-
-        // FastAPI's validation shape, which the same service answers 422 with.
-        // Both complaints join: the one that matters is as likely to be the
-        // second.
-        assert_eq!(
-            upstream_message(
-                r#"{"detail":[{"loc":["body","model"],"msg":"field required"},{"loc":["body","state"],"msg":"not a valid dict"}]}"#
-            ),
-            "field required; not a valid dict"
-        );
-
-        // The OpenAI envelope — every endpoint the chat wire talks to.
-        assert_eq!(
-            upstream_message(
-                r#"{"error":{"message":"model not found","type":"invalid_request_error"}}"#
-            ),
-            "model not found"
-        );
-        // A top-level message is the simplest thing a custom endpoint sends.
-        assert_eq!(upstream_message(r#"{"message":"nope"}"#), "nope");
-    }
-
-    #[test]
-    fn an_unparseable_or_empty_refusal_falls_back_to_the_bytes_rather_than_to_a_sentence_of_ours() {
-        // The whole point: never substitute our guess for the endpoint's
-        // answer. Bytes we cannot parse are still the most informative thing
-        // available.
-        assert_eq!(upstream_message("  502 Bad Gateway\n"), "502 Bad Gateway");
-        assert_eq!(upstream_message("<html>nginx</html>"), "<html>nginx</html>");
-        // An envelope present but empty is not a message.
-        assert_eq!(
-            upstream_message(r#"{"detail":"   "}"#),
-            r#"{"detail":"   "}"#
-        );
-        assert_eq!(upstream_message(r#"{"detail":[]}"#), r#"{"detail":[]}"#);
-        // And it is clipped, so a megabyte of HTML cannot become a panel.
-        let long = format!("x{}", "y".repeat(1_000));
-        assert!(upstream_message(&long).chars().count() <= 310, "clipped");
     }
 
     // ── The catalog ──────────────────────────────────────────────────────────

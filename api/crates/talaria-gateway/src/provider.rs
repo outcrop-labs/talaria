@@ -713,6 +713,110 @@ async fn fetch_models(
     }
 }
 
+// ── What a provider said when it refused ─────────────────────────────────────
+
+/// Pull the provider's OWN sentence out of an error body. Five envelopes, each
+/// one observed rather than guessed at:
+///
+///   `{"detail":{"error_type":…,"message":"…"}}`  TypeSafe's auth and model
+///                                                refusals
+///   `{"detail":[{"loc":…,"msg":"…"}]}`           FastAPI request validation
+///   `{"detail":"Not Found"}`                     a bare route miss (Cerebras,
+///                                                Mistral, Nebius say their
+///                                                auth refusals this way too)
+///   `{"error":{"message":"…"}}`                  every OpenAI-compatible
+///                                                endpoint, Anthropic included
+///   `{"error":"…"}`                              Baseten, Hugging Face
+///
+/// Anything else falls back to the body itself, clipped: bytes we cannot parse
+/// are still the most informative thing we have, and a message of our own
+/// invention is the failure this whole function exists to undo. Shared by the
+/// decision wires (talaria-decide) and the model catalogs below, so a refusal
+/// reads the same wherever the operator meets it.
+pub fn quote_error(text: &str) -> String {
+    let clipped = || talaria_body::truncate_utf16(text.trim(), 300).to_string();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return clipped();
+    };
+    let one = |x: &serde_json::Value| -> Option<String> {
+        x.get("message")
+            .or_else(|| x.get("msg"))
+            .and_then(serde_json::Value::as_str)
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+    };
+    let from = |field: &str| -> Option<String> {
+        match v.get(field)? {
+            serde_json::Value::String(m) if !m.trim().is_empty() => Some(m.trim().to_string()),
+            serde_json::Value::Object(_) => one(v.get(field)?),
+            // Several validation complaints join, because the one that matters
+            // is as likely to be the second as the first.
+            serde_json::Value::Array(a) => {
+                let msgs: Vec<String> = a.iter().filter_map(one).collect();
+                if msgs.is_empty() {
+                    None
+                } else {
+                    Some(msgs.join("; "))
+                }
+            }
+            _ => None,
+        }
+    };
+    from("detail")
+        .or_else(|| from("error"))
+        .or_else(|| one(&v))
+        .unwrap_or_else(clipped)
+}
+
+/// The note a failed catalog read carries: the status, then the provider's
+/// own words (`quote_error`), never a sentence of ours in their place. Only a
+/// 404 keeps a next step after the quote, because "Not Found" alone does not
+/// say what to do: most often the provider publishes no catalog at all.
+///
+/// Two bodies are not quoted. An empty one has nothing to say. An HTML page is
+/// a website's error page (observed: Together's Next.js 404, Hugging Face's
+/// 401), and three hundred characters of its markup would bury the status.
+///
+/// THE KEY WE SENT IS NEVER QUOTED BACK. A provider that echoes the bearer in
+/// its refusal (a hand-rolled proxy, a debug build) would otherwise put the
+/// plaintext key in an admin's browser. A key shorter than eight characters is
+/// left alone: it is too short to tell apart from ordinary words, and too
+/// short to be worth hiding.
+fn catalog_refusal(status: u16, body: &str, sent_key: Option<&str>) -> String {
+    let trimmed = body.trim_start();
+    let html = trimmed
+        .get(..15)
+        .is_some_and(|h| h.eq_ignore_ascii_case("<!doctype html>"))
+        || trimmed
+            .get(..5)
+            .is_some_and(|h| h.eq_ignore_ascii_case("<html"));
+    // Struck from the body BEFORE the quote is clipped (so a key cut at the
+    // 300th character leaves no prefix behind) and again after it is parsed
+    // (so a key JSON escaped on the wire cannot come back out unescaped).
+    let strike = |text: &str| match sent_key.map(str::trim).filter(|k| k.len() >= 8) {
+        Some(key) => text.replace(key, "[redacted key]"),
+        None => text.to_string(),
+    };
+    let quote = if html || trimmed.is_empty() {
+        String::new()
+    } else {
+        strike(&quote_error(&strike(body)))
+    };
+    let mut note = format!("provider answered {status}");
+    if html {
+        note.push_str(" with an HTML page");
+    } else if !quote.is_empty() {
+        note.push_str(": ");
+        note.push_str(&quote);
+    }
+    if status == 404 {
+        note.push_str(
+            " — this provider doesn't publish a model catalog; type model ids from its docs",
+        );
+    }
+    note
+}
+
 /// The models a provider reports right now, WITH everything it says about
 /// them. Err carries the human message (logged inside
 /// the refresh result; a failed fetch keeps the old entry).
@@ -749,6 +853,8 @@ pub async fn catalog_models(
         .or_else(|| default_key_env(&ep.provider).map(String::from))
         .unwrap_or_else(|| "ANTHROPIC_API_KEY".to_string());
     let key = resolve_endpoint_key(state, ep).await;
+    // Kept for one job: striking it from a refusal the provider echoes it in.
+    let sent_key = key.clone();
 
     let mut headers: Vec<(String, String)> = Vec::new();
     if ep.provider == "anthropic" {
@@ -783,14 +889,9 @@ pub async fn catalog_models(
         let r = fetch_models(base, &headers, &qs).await?;
         if !r.status().is_success() {
             let status = r.status().as_u16();
-            let hint = match status {
-                401 => ": check the API key env",
-                404 => {
-                    ": this provider doesn't publish a model catalog; type model ids from its docs"
-                }
-                _ => "",
-            };
-            return Err(format!("provider answered {status}{hint}"));
+            // An unreadable body is an empty one: the status still stands.
+            let body = r.text().await.unwrap_or_default();
+            return Err(catalog_refusal(status, &body, sent_key.as_deref()));
         }
         let j: serde_json::Value = r.json().await.map_err(|e| e.to_string())?;
         let list: Vec<&serde_json::Value> = match &j {
@@ -926,5 +1027,223 @@ mod tests {
         );
         // A clock that went backwards saturates rather than panics.
         assert_eq!(us_pool_decision(now + 1_000, Some(now + 2_000), now), Serve);
+    }
+
+    // ── What the provider said when it refused ───────────────────────────────
+    //
+    // Moved here from talaria-decide's wire.rs with `quote_error` itself: the
+    // decision wires and the model catalogs quote a refusal the same way.
+
+    #[test]
+    fn quote_error_reads_every_envelope_these_endpoints_actually_send() {
+        // CAPTURED, not imagined — these three are verbatim what
+        // api.typesafe.ai answered to a real unauthenticated GET, a real bad
+        // bearer, and a real unknown path.
+        assert_eq!(
+            quote_error(
+                r#"{"detail":{"error_type":"authentication_error","message":"Must supply an API key! Check your request and try again."}}"#
+            ),
+            "Must supply an API key! Check your request and try again."
+        );
+        assert_eq!(
+            quote_error(
+                r#"{"detail":{"error_type":"authentication_error","message":"Cannot authenticate with the server. Please check your API key and try again."}}"#
+            ),
+            "Cannot authenticate with the server. Please check your API key and try again."
+        );
+        assert_eq!(quote_error(r#"{"detail":"Not Found"}"#), "Not Found");
+
+        // FastAPI's validation shape, which the same service answers 422 with.
+        // Both complaints join: the one that matters is as likely to be the
+        // second.
+        assert_eq!(
+            quote_error(
+                r#"{"detail":[{"loc":["body","model"],"msg":"field required"},{"loc":["body","state"],"msg":"not a valid dict"}]}"#
+            ),
+            "field required; not a valid dict"
+        );
+
+        // The OpenAI envelope — every endpoint the chat wire talks to.
+        assert_eq!(
+            quote_error(
+                r#"{"error":{"message":"model not found","type":"invalid_request_error"}}"#
+            ),
+            "model not found"
+        );
+        // A top-level message is the simplest thing a custom endpoint sends.
+        assert_eq!(quote_error(r#"{"message":"nope"}"#), "nope");
+    }
+
+    #[test]
+    fn an_unparseable_or_empty_refusal_falls_back_to_the_bytes_rather_than_to_a_sentence_of_ours() {
+        // The whole point: never substitute our guess for the endpoint's
+        // answer. Bytes we cannot parse are still the most informative thing
+        // available.
+        assert_eq!(quote_error("  502 Bad Gateway\n"), "502 Bad Gateway");
+        assert_eq!(quote_error("<html>nginx</html>"), "<html>nginx</html>");
+        // An envelope present but empty is not a message.
+        assert_eq!(quote_error(r#"{"detail":"   "}"#), r#"{"detail":"   "}"#);
+        assert_eq!(quote_error(r#"{"detail":[]}"#), r#"{"detail":[]}"#);
+        // And it is clipped, so a megabyte of HTML cannot become a panel.
+        let long = format!("x{}", "y".repeat(1_000));
+        assert!(quote_error(&long).chars().count() <= 310, "clipped");
+    }
+
+    // ── A failed catalog read ────────────────────────────────────────────────
+    //
+    // CAPTURED, not imagined. Each body below is what the provider's public
+    // catalog URL answered to a GET with no key, re-captured with curl on
+    // 2026-12-04 (UTC). Sources, in the order the tests use them:
+    //
+    //   https://api.groq.com/openai/v1/models         401 application/json
+    //   https://api.openai.com/v1/models               401 application/json
+    //   https://api.anthropic.com/v1/models            401 application/json
+    //   https://api.typesafe.ai/v1/models              403 application/json
+    //   https://api.cerebras.ai/v1/models              403 application/json
+    //   https://api.mistral.ai/v1/models               401 application/json
+    //   https://api.studio.nebius.com/v1/models        401 application/json
+    //   https://api.fireworks.ai/inference/v1/models   401 application/json
+    //   https://api.together.xyz/v1/models             401 text/plain
+    //   https://inference.baseten.co/v1/models         401 text/plain
+    //   https://api.typesafe.ai/v1/no-such/models      404 application/json
+    //   https://router.requesty.ai/v1/no-such/models   404 text/plain
+    //   https://api.together.xyz/no-such/models        404 text/html (the
+    //                                                  page's head, below)
+    //   https://api.perplexity.ai/models               404, empty body
+    //   https://api.openai.com/v1/models with the bearer
+    //     `sk-talaria-not-a-real-key-0123456789`     401 application/json
+
+    #[test]
+    fn a_failed_catalog_quotes_the_providers_own_words_after_the_status() {
+        let cases: &[(u16, &str, &str)] = &[
+            (
+                401,
+                r#"{"error":{"message":"Invalid API Key","type":"invalid_request_error","code":"invalid_api_key"}}"#,
+                "provider answered 401: Invalid API Key",
+            ),
+            (
+                401,
+                "{\n  \"error\": {\n    \"message\": \"Missing bearer authentication in header\",\n    \"type\": \"invalid_request_error\",\n    \"param\": null,\n    \"code\": null\n  }\n}",
+                "provider answered 401: Missing bearer authentication in header",
+            ),
+            (
+                401,
+                r#"{"type":"error","error":{"type":"authentication_error","message":"x-api-key header is required"},"request_id":"req_011ChfvG4RSA37TycpAXu99k"}"#,
+                "provider answered 401: x-api-key header is required",
+            ),
+            (
+                403,
+                r#"{"detail":{"error_type":"authentication_error","message":"Must supply an API key! Check your request and try again."}}"#,
+                "provider answered 403: Must supply an API key! Check your request and try again.",
+            ),
+            (
+                403,
+                r#"{"detail":"Not authenticated"}"#,
+                "provider answered 403: Not authenticated",
+            ),
+            (
+                401,
+                r#"{"detail":"Missing or unsupported credentials"}"#,
+                "provider answered 401: Missing or unsupported credentials",
+            ),
+            (
+                401,
+                r#"{"detail":"Couldn't authenticate. Reason: token is not present"}"#,
+                "provider answered 401: Couldn't authenticate. Reason: token is not present",
+            ),
+            (
+                401,
+                r#"{"error":{"message":"You must provide an API key. See https://docs.fireworks.ai/api-reference/introduction#authentication for more information.","param":null,"code":"UNAUTHORIZED","type":"error"},"request_id":"62a9b82e-9d9a-491b-a879-2135fd61876a"}"#,
+                "provider answered 401: You must provide an API key. See https://docs.fireworks.ai/api-reference/introduction#authentication for more information.",
+            ),
+            (
+                401,
+                "Missing API key",
+                "provider answered 401: Missing API key",
+            ),
+            (
+                401,
+                "No Authorization header provided\n",
+                "provider answered 401: No Authorization header provided",
+            ),
+        ];
+        for (status, body, want) in cases {
+            let note = catalog_refusal(*status, body, None);
+            assert_eq!(&note, want, "{body}");
+            // The sentence this replaced guessed at the cause; the provider
+            // says it.
+            assert!(!note.contains("check the API key env"), "{note}");
+        }
+    }
+
+    #[test]
+    fn a_catalog_404_keeps_its_next_step_after_the_quote() {
+        const NEXT: &str =
+            " — this provider doesn't publish a model catalog; type model ids from its docs";
+        assert_eq!(
+            catalog_refusal(404, r#"{"detail":"Not Found"}"#, None),
+            format!("provider answered 404: Not Found{NEXT}")
+        );
+        assert_eq!(
+            catalog_refusal(404, "404 page not found", None),
+            format!("provider answered 404: 404 page not found{NEXT}")
+        );
+        // A website's error page says nothing three hundred characters of its
+        // markup could: the status and the next step stand alone.
+        let page = r#"<!DOCTYPE html><html lang="en" translate="no" class="__variable_b297e4 __variable_f9c3d4"><head><meta charSet="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><link rel="stylesheet" href="/_next/static/css/73e3925f5ec64f50.css" data-precedence="next"/>"#;
+        assert_eq!(
+            catalog_refusal(404, page, None),
+            format!("provider answered 404 with an HTML page{NEXT}")
+        );
+        assert_eq!(
+            catalog_refusal(401, "<html><body>Unauthorized</body></html>", None),
+            "provider answered 401 with an HTML page"
+        );
+        // An empty body has nothing to quote.
+        assert_eq!(
+            catalog_refusal(404, "", None),
+            format!("provider answered 404{NEXT}")
+        );
+        assert_eq!(catalog_refusal(502, "  \n", None), "provider answered 502");
+    }
+
+    #[test]
+    fn a_catalog_refusal_never_quotes_back_the_key_it_was_sent() {
+        let key = "sk-talaria-not-a-real-key-0123456789";
+        // OpenAI masks the key itself; its own words, mask included, stand.
+        let openai = "{\n  \"error\": {\n    \"message\": \"Incorrect API key provided: sk-talar************************6789. You can find your API key at https://platform.openai.com/account/api-keys.\",\n    \"type\": \"invalid_request_error\",\n    \"param\": null,\n    \"code\": \"invalid_api_key\"\n  }\n}";
+        assert_eq!(
+            catalog_refusal(401, openai, Some(key)),
+            "provider answered 401: Incorrect API key provided: sk-talar************************6789. You can find your API key at https://platform.openai.com/account/api-keys."
+        );
+
+        // The defence, for an endpoint that echoes the bearer whole (no
+        // captured provider does; a hand-rolled proxy can).
+        assert_eq!(
+            catalog_refusal(
+                401,
+                &format!(r#"{{"error":{{"message":"bad key {key}"}}}}"#),
+                Some(key)
+            ),
+            "provider answered 401: bad key [redacted key]"
+        );
+        // Cut at the quote's 300th character, a key would leave its prefix
+        // behind if it were struck only after the clip.
+        let padded = format!("{}{key} rejected", "x".repeat(290));
+        let note = catalog_refusal(401, &padded, Some(key));
+        assert!(!note.contains("sk-talaria"), "{note}");
+        // A key JSON escapes on the wire comes back out unescaped.
+        let slashed = "abc/def/ghi/jkl/mno";
+        let note = catalog_refusal(
+            401,
+            r#"{"error":{"message":"bad key abc\/def\/ghi\/jkl\/mno"}}"#,
+            Some(slashed),
+        );
+        assert_eq!(note, "provider answered 401: bad key [redacted key]");
+        // Too short to tell from a word, and too short to be worth hiding.
+        assert_eq!(
+            catalog_refusal(401, "test failed", Some("test")),
+            "provider answered 401: test failed"
+        );
     }
 }

@@ -47,6 +47,7 @@ mod developer_agent_live;
 mod doc_save_base_live;
 mod fitness_arming;
 mod fitness_transcripts_live;
+mod fleet_endpoint_key_live;
 mod gateway_hot_caches;
 mod github_jwt;
 mod github_pem_repair;
