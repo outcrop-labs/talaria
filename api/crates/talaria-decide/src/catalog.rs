@@ -121,31 +121,46 @@ fn facts_of(row: &Value, members: &[&str]) -> Value {
     let mut m = Map::new();
     for k in members {
         let Some(v) = row.get(*k) else { continue };
-        let says = match v {
-            Value::Null => false,
-            Value::String(s) => !s.trim().is_empty(),
-            Value::Array(a) => !a.is_empty(),
-            _ => true,
-        };
-        if says {
+        if says_something(v) {
             m.insert((*k).to_string(), v.clone());
         }
     }
     Value::Object(m)
 }
 
+/// Whether a member states anything: a null, an empty string and an empty
+/// list say nothing. One rule for a fact and for a filter's marker, so a
+/// catalog whose every `capabilities` is `[]` (or `type` is `""`) is listed
+/// whole with the caveat, not filtered to no models.
+fn says_something(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        _ => true,
+    }
+}
+
 /// A per-model route a catalog states: a string, or — where it lists several
-/// endpoints — the one that names decisions, never simply the first.
+/// endpoints — the decisions route, never simply the first. That is the entry
+/// whose last path segment is `decisions` (OpenRouter's
+/// `/api/alpha/decisions`), not any entry that merely mentions the word: a
+/// `/api/alpha/decisions-preview` would be a route nobody validated.
 fn route_in(v: Option<&Value>) -> Option<String> {
     match v? {
         Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
         Value::Array(a) => a
             .iter()
             .filter_map(Value::as_str)
-            .find(|r| r.contains("decision"))
+            .find(|r| is_decisions_route(r))
             .map(str::to_string),
         _ => None,
     }
+}
+
+fn is_decisions_route(route: &str) -> bool {
+    let path = route.split(['?', '#']).next().unwrap_or_default();
+    path.trim_end_matches('/').rsplit('/').next() == Some("decisions")
 }
 
 /// One catalog row as a client sees it: `id` always, the rest only where the
@@ -319,7 +334,7 @@ pub fn read(spec: &CatalogSpec, v: &Value) -> Listing {
             let unmarked = filter.and_then(marker).filter(|field| {
                 !rows
                     .iter()
-                    .any(|r| r.get(*field).is_some_and(|m| !m.is_null()))
+                    .any(|r| r.get(*field).is_some_and(says_something))
             });
             let filter = if unmarked.is_some() { None } else { filter };
             let listed = read_rows(&rows, id_field, filter, route_field, facts);
@@ -749,6 +764,24 @@ mod tests {
             routed[2].get("route").is_none(),
             "no decisions route, none stated"
         );
+        // A route that only mentions the word is not the decisions route.
+        let near = json!({"data": [
+            {"id": "p", "endpoints": ["/api/alpha/decisions-preview", "/api/alpha/nondecisions"]},
+            {"id": "q", "endpoints": ["/api/alpha/decisions-preview", "/api/alpha/decisions/"]},
+        ]});
+        let routed = read_list(&near, Container::Data, Some("id"), None, Some("endpoints"));
+        assert!(routed[0].get("route").is_none(), "{routed:?}");
+        assert_eq!(routed[1]["route"], json!("/api/alpha/decisions/"));
+        assert_eq!(
+            ids(&read_list(
+                &near,
+                Container::Data,
+                Some("id"),
+                Some(CatalogFilter::RouteStated),
+                Some("endpoints")
+            )),
+            vec!["q"]
+        );
     }
 
     /// TEI's `Info` as its OpenAPI document gives it, assembled from each
@@ -981,6 +1014,17 @@ mod tests {
         let got = read(&spec_of("ollama"), &null);
         assert_eq!(ids(&got.rows), vec!["a", "b"]);
         assert!(got.caveat.is_some());
+        // Nor is an empty one: every row's `capabilities` is `[]`, or every
+        // LM Studio `type` is "" — listed whole with the caveat, not filtered
+        // to no models.
+        let empty = json!({"models": [{"name": "a", "capabilities": []}, {"name": "b", "capabilities": []}]});
+        let got = read(&spec_of("ollama"), &empty);
+        assert_eq!(ids(&got.rows), vec!["a", "b"]);
+        assert_eq!(got.caveat, Some(unmarked_caveat("capabilities")));
+        let blank = json!({"models": [{"key": "a", "type": ""}, {"key": "b", "type": " "}]});
+        let got = read(&spec_of("lmstudio"), &blank);
+        assert_eq!(ids(&got.rows), vec!["a", "b"]);
+        assert_eq!(got.caveat, Some(unmarked_caveat("type")));
         // But a list that carries the marker is filtered by it — a row
         // without it is not a decision model.
         let marked = json!({"models": [
