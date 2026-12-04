@@ -447,6 +447,7 @@ mod tests {
             NoAnswer::Unusable("x".into()).kind(),
             NoAnswer::Unreachable("x".into()).kind(),
             refused.kind(),
+            NoAnswer::Declined(String::new()).kind(),
             NoAnswer::Unreadable.kind(),
         ];
         let mut sorted = kinds.to_vec();

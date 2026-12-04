@@ -31,6 +31,24 @@ pub async fn pg() -> PgPool {
     PgPool::connect(&url).await.expect("connect")
 }
 
+/// The statement of ui/src/server/db/pg.ts's MIGRATIONS array that holds
+/// `needle`, verbatim: the text every database runs at boot. A statement
+/// carries no backtick (check-invariants.mjs refuses one), so the backticks
+/// either side of the needle are its own.
+pub fn migration_holding(needle: &str) -> String {
+    const PG_TS: &str = include_str!("../../../../ui/src/server/db/pg.ts");
+    let start = PG_TS
+        .find("const MIGRATIONS: string[] = [")
+        .expect("pg.ts has its MIGRATIONS array");
+    let at = start
+        + PG_TS[start..]
+            .find(needle)
+            .unwrap_or_else(|| panic!("no migration holds {needle:?}"));
+    let open = PG_TS[..at].rfind('`').expect("its opening backtick") + 1;
+    let close = at + PG_TS[at..].find('`').expect("its closing backtick");
+    PG_TS[open..close].to_string()
+}
+
 /// Set the boot-injected seams a test binary needs. A test binary never runs
 /// `register_all` (it is the scheduler's arming path, and wants an AppState),
 /// so any OnceLock edge a test exercises has to be set here, exactly the way
