@@ -125,8 +125,8 @@ confidence*, *Refused*, *Declined*, *No answer*, *Unreadable*, *Interrupted*, *H
 *Not usable*, the last two with the reason underneath. *Refused* means the host said no; a Test
 that timed out or could not reach the host reads *No answer*. When the pick runs anywhere but your own hardware,
 the section says that ticket and message text is sent to that host to be judged. A host you run
-counts as your hardware only at an address on your own network: the same classifier at a public
-URL is filed under Cloud and gets the notice.
+counts as your hardware only at an address on your own network: the same classifier, or LM
+Studio, at a public URL is filed under Cloud and gets the notice.
 
 **Test** (the section's button, and each model's own) asks the fixed questions, one per kind of
 question the host's wire answers: does a message about a duplicate charge ask for money back,

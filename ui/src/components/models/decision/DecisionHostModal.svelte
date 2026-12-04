@@ -20,6 +20,7 @@
   import SealedKeyField from '@/components/models/SealedKeyField.svelte'
   import { useModelNames } from '@/components/models/model-names.svelte'
   import { errorMessage, getJson } from '@/lib/fetch-json'
+  import type { LlmEndpoint } from '@/lib/fleet-defs'
   import { toastError } from '@/lib/toast.svelte'
   import DecisionCapabilities from './DecisionCapabilities.svelte'
   import DecisionTestResult from './DecisionTestResult.svelte'
@@ -42,6 +43,7 @@
     lenderUrl,
     presetOf,
     probeKey,
+    resolvedPick,
     rowPick,
     samePick,
     servesOne,
@@ -65,11 +67,14 @@
   let {
     host,
     data,
+    endpoints,
     focusKey = false,
     onClose,
   }: {
     host: DecideHost
     data: DecideData
+    /** Language models' endpoints, to read a pick saved before hosts. */
+    endpoints: LlmEndpoint[]
     /** Open with the cursor in the key field ("Add key" on the card). */
     focusKey?: boolean
     onClose: () => void
@@ -163,6 +168,11 @@
     }
   }
   const probeOf = (pick: Pick): Probe | undefined => shownProbe(data.probes, pick, pending)
+  // A pick saved before hosts (`endpoint:model`, no endpoint) names a row on
+  // Your language models: that row is the decision model, and until the row
+  // has a Test of its own it shows the one kept under the saved pick.
+  const usePick = $derived(resolvedPick(data.use, endpoints))
+  const savedBeforeHosts = $derived(!!data.use && usePick !== data.use)
 
   let other = $state('')
   const otherPick = $derived<Pick>({ host: host.id, model: other.trim() })
@@ -194,8 +204,8 @@
 </script>
 
 {#snippet modelRow(row: CatalogModel, pick: Pick)}
-  {@const inUse = samePick(data.use, pick)}
-  {@const probe = probeOf(pick)}
+  {@const inUse = samePick(usePick, pick)}
+  {@const probe = probeOf(pick) ?? (inUse && savedBeforeHosts && data.use ? probeOf(data.use) : undefined)}
   {@const tei = teiLine(row)}
   <SettingsRow saved={autosave.saved(`use:${encodePick(pick)}`)} wrap>
     {#snippet label()}<ModelName id={row.id} name={row.name ?? modelName(row.id) ?? undefined} />{/snippet}

@@ -23,6 +23,7 @@ import {
   needsKey,
   noConfidence,
   pickEndpoint,
+  resolvedPick,
   pct,
   pickOptions,
   pickState,
@@ -140,7 +141,12 @@ describe('the presets a host is added from', () => {
 describe('where a host runs', () => {
   it("files each host by its preset's word, or by its URL where the operator typed one", () => {
     expect(hostClass(OR, P('openrouter'))).toBe('cloud')
-    expect(hostClass(host({ id: 'lm', preset: 'lmstudio', url: 'https://lm.example' }), P('lmstudio'))).toBe('local')
+    // LM Studio is self-hosted at an address on your own network, and at a
+    // public one it is that address's class like any operator URL.
+    expect(hostClass(host({ id: 'lm', preset: 'lmstudio', url: 'http://localhost:1234' }), P('lmstudio'))).toBe('local')
+    expect(hostClass(host({ id: 'lm', preset: 'lmstudio', url: 'http://192.168.1.20:1234' }), P('lmstudio'))).toBe('local')
+    expect(hostClass(host({ id: 'lm', preset: 'lmstudio', url: 'https://lm.example' }), P('lmstudio'))).toBe('cloud')
+    expect(hostClass(host({ id: 'lm', preset: 'lmstudio' }), P('lmstudio'))).toBe('local')
     expect(hostClass(LAB, P('ollama'))).toBe('local')
     expect(hostClass(OLLAMA_CLOUD, P('ollama'))).toBe('cloud')
     expect(hostClass(YOURS, P(BUILTIN_HOST))).toBe('builtin')
@@ -166,6 +172,15 @@ describe('where a host runs', () => {
     expect(runsIn(TEI_HOSTED, P('tei'))).toBe('wherever that address is')
     // A word that makes no such claim stands.
     expect(runsIn(host({ id: 'c', preset: 'custom', url: 'https://decide.example', wire: 'chat' }), P('custom'))).toBe('wherever you point it')
+  })
+
+  it('files LM Studio at a public URL under Cloud, and says its text leaves the instance', () => {
+    const near = host({ id: 'lm', preset: 'lmstudio', label: 'LM Studio', url: 'http://localhost:1234' })
+    const far = host({ id: 'lm-far', preset: 'lmstudio', label: 'Studio box', url: 'https://lm.example' })
+    expect(runsIn(near, P('lmstudio'))).toBe('your hardware')
+    expect(egressNotice(near, P('lmstudio'))).toBeNull()
+    expect(runsIn(far, P('lmstudio'))).toBe('wherever that address is')
+    expect(egressNotice(far, P('lmstudio'))).toBe('Ticket and message text is sent to Studio box to be judged, so it leaves your instance.')
   })
 
   it('files a classifier at a public URL under Cloud, and says its text leaves the instance', () => {
@@ -206,6 +221,22 @@ describe('the endpoint a pick on Your language models runs on', () => {
     expect(pickEndpoint({ host: BUILTIN_HOST, model: 'gone:m' }, eps)).toBeUndefined()
     expect(pickEndpoint({ host: 'openrouter', model: 'ollama:x' }, eps)).toBeUndefined()
     expect(pickEndpoint(null, eps)).toBeUndefined()
+  })
+
+  it('reads a pick saved before hosts as the row it names, and leaves every other pick as it is', () => {
+    expect(resolvedPick({ host: BUILTIN_HOST, model: 'ollama:llama3:8b' }, eps)).toEqual({ host: BUILTIN_HOST, endpoint: EP, model: 'llama3:8b' })
+    expect(resolvedPick({ host: BUILTIN_HOST, model: 'openrouter:openai/gpt-4o' }, eps)).toEqual({ host: BUILTIN_HOST, endpoint: 'e2', model: 'openai/gpt-4o' })
+    // A bare id: the endpoint that serves it.
+    expect(resolvedPick({ host: BUILTIN_HOST, model: 'openai/gpt-4o' }, eps)).toEqual({ host: BUILTIN_HOST, endpoint: 'e2', model: 'openai/gpt-4o' })
+    // The row the resolved pick names is the same pick as the dialog's row.
+    expect(samePick(resolvedPick({ host: BUILTIN_HOST, model: 'ollama:llama3:8b' }, eps), { host: BUILTIN_HOST, endpoint: EP, model: 'llama3:8b' })).toBe(true)
+    const endpointForm = { host: BUILTIN_HOST, endpoint: EP, model: 'llama3:8b' }
+    expect(resolvedPick(endpointForm, eps)).toBe(endpointForm)
+    const unresolved = { host: BUILTIN_HOST, model: 'gone:m' }
+    expect(resolvedPick(unresolved, eps)).toBe(unresolved)
+    const elsewhere = { host: 'openrouter', model: 'ollama:x' }
+    expect(resolvedPick(elsewhere, eps)).toBe(elsewhere)
+    expect(resolvedPick(null, eps)).toBeNull()
   })
 })
 

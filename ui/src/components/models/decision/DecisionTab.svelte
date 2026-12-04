@@ -132,6 +132,6 @@
     />
   {/if}
   {#if openHost}
-    <DecisionHostModal host={openHost} {data} {focusKey} onClose={closeHost} />
+    <DecisionHostModal host={openHost} {data} endpoints={endpointsQuery.data ?? []} {focusKey} onClose={closeHost} />
   {/if}
 {/if}

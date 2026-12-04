@@ -42,6 +42,9 @@
   let path = $state('')
   let apiKey = $state('')
   // null: the default — borrow when a provider on Language models can lend.
+  // Typing a key is a choice not to: the lenders can answer after a key was
+  // pasted (a URL preset waits for the URL to settle), and a typed key is
+  // never dropped for a borrowed one the person did not choose.
   let borrow = $state<boolean | null>(null)
   let lender = $state<string | null>(null)
   let busy = $state(false)
@@ -54,6 +57,8 @@
     url = p?.defaultUrl ?? ''
     wire = ''
     path = ''
+    // A key belongs to the provider it was typed for.
+    apiKey = ''
     borrow = null
     lender = null
     err = null
@@ -162,7 +167,15 @@
             for="decide-host-key"
             hint={preset.key === 'optional' ? 'Optional. Stored encrypted; it is never shown again.' : 'Stored encrypted. It is never shown again.'}
           >
-            <Input id="decide-host-key" size="sm" type="password" bind:value={apiKey} placeholder="Paste the host's key" autocomplete="off" />
+            <Input
+              id="decide-host-key"
+              size="sm"
+              type="password"
+              bind:value={apiKey}
+              oninput={() => (borrow ??= false)}
+              placeholder="Paste the host's key"
+              autocomplete="off"
+            />
           </SettingsField>
         {/if}
       {/if}

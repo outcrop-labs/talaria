@@ -133,6 +133,33 @@ describe('every surface reads and writes the v2 wire', () => {
   })
 })
 
+describe('a pick saved before hosts', () => {
+  it("marks its own row on Your language models as the decision model, with the Test kept under the saved pick", () => {
+    // The saved pick has no endpoint; the dialog's rows do. Compared as
+    // saved, the row of the model that answers would offer Use and read Not
+    // tested.
+    const modal = ui('./DecisionHostModal.svelte')
+    expect(modal).toContain('const usePick = $derived(resolvedPick(data.use, endpoints))')
+    expect(modal).toContain('{@const inUse = samePick(usePick, pick)}')
+    expect(modal).not.toContain('samePick(data.use, pick)')
+    expect(modal).toMatch(/\{@const probe = probeOf\(pick\) \?\? \(inUse && savedBeforeHosts && data\.use \? probeOf\(data\.use\) : undefined\)\}/)
+    expect(ui('./DecisionTab.svelte')).toContain('<DecisionHostModal host={openHost} {data} endpoints={endpointsQuery.data ?? []}')
+  })
+})
+
+describe('adding a host', () => {
+  it('keeps a typed key when the lenders answer after it, and forgets it on another preset', () => {
+    const modal = ui('./DecisionAddHostModal.svelte')
+    // Typing a key decides against borrowing, so a lender that turns up
+    // later does not swap the key for a borrowed one.
+    const field = modal.slice(modal.indexOf('id="decide-host-key"'))
+    expect(field.slice(0, field.indexOf('/>'))).toContain('oninput={() => (borrow ??= false)}')
+    expect(modal).toContain('const borrowing = $derived(lenders.length > 0 && (borrow ?? true))')
+    const pickPreset = modal.slice(modal.indexOf('const pickPreset'), modal.indexOf('// Who may lend a key'))
+    expect(pickPreset).toContain("apiKey = ''")
+  })
+})
+
 describe('a link to one host', () => {
   it('is the address the Secrets page gives a host key, and it opens that host', () => {
     expect(api('talaria-secret-health/src/lib.rs')).toContain('format!("/models/decision?host={host}")')

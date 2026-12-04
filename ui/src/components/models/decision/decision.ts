@@ -233,11 +233,13 @@ export const lenderUrl = (raw: string): string | null => {
 export type HostClass = 'local' | 'cloud' | 'builtin'
 
 /** Self-hosted or cloud: the preset's own word, or — for a URL the operator
- *  typed — the rule Language models infers an endpoint's class by. */
+ *  typed — the rule Language models infers an endpoint's class by. A
+ *  self-hosted preset (LM Studio) at a public address is that address's
+ *  class too: what you run is your hardware only on your own network. */
 export function hostClass(host: DecideHost, preset: Preset | undefined): HostClass {
   if (host.builtin) return 'builtin'
   if (preset?.hosting === 'cloud') return 'cloud'
-  if (preset?.hosting === 'selfHosted') return 'local'
+  if (preset?.hosting === 'selfHosted' && !host.url) return 'local'
   return inferClass(host.url ?? preset?.base ?? null)
 }
 
@@ -252,14 +254,14 @@ export function hostGroups(hosts: DecideHost[], presets: Preset[]): Array<{ titl
 }
 
 /** Where a host's judgments are made, as a fact: the preset's word, or "your
- *  hardware" for an operator URL on your own network. A preset whose class
- *  is inferred may say "your hardware" itself (TEI's does); at an address
- *  that is not on your network that is not true, so it never reads that
- *  way — and the egress notice, which keys on it, still fires. */
+ *  hardware" for an operator URL on your own network. A preset that is not
+ *  a cloud may say "your hardware" itself (TEI's and LM Studio's do); at an
+ *  address that is not on your network that is not true, so it never reads
+ *  that way — and the egress notice, which keys on it, still fires. */
 export function runsIn(host: DecideHost, preset: Preset | undefined): string {
   const cls = hostClass(host, preset)
   if (cls === 'local' && preset?.hosting !== 'selfHosted') return 'your hardware'
-  if (cls === 'cloud' && preset?.hosting === 'inferred' && /^your hardware/i.test(preset.country)) return 'wherever that address is'
+  if (cls === 'cloud' && preset && preset.hosting !== 'cloud' && /^your hardware/i.test(preset.country)) return 'wherever that address is'
   return preset?.country ?? '—'
 }
 
@@ -296,6 +298,23 @@ export function pickEndpoint<E extends { id: string; name: string; provider: str
   if (at < 0) return endpoints.find((e) => e.models.includes(spec))
   const hint = spec.slice(0, at)
   return endpoints.find((e) => e.id === hint || e.name === hint || e.provider === hint)
+}
+
+/** A PICK SAVED BEFORE HOSTS, AS THE ROW IT NAMES: `endpoint:model` or a
+ *  bare id on Your language models becomes the endpoint-form pick the api
+ *  resolves it to, so the row of the model that answers reads as the
+ *  decision model. Any other pick, or one that resolves to nothing, is
+ *  returned as it is. */
+export function resolvedPick<E extends { id: string; name: string; provider: string; models: string[] }>(
+  pick: Pick | null | undefined,
+  endpoints: readonly E[],
+): Pick | null | undefined {
+  if (!pick || pick.host !== BUILTIN_HOST || pick.endpoint) return pick
+  const ep = pickEndpoint(pick, endpoints)
+  if (!ep) return pick
+  const spec = pick.model ?? ''
+  const at = spec.indexOf(':')
+  return { host: BUILTIN_HOST, endpoint: ep.id, model: at < 0 ? spec : spec.slice(at + 1) }
 }
 
 // ── A host card ──────────────────────────────────────────────────────────────
