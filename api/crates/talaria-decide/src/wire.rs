@@ -1479,7 +1479,7 @@ mod tests {
                     .map(|(_, v)| v.to_string())
                     .unwrap_or_default();
                 Box::pin(async move {
-                    Ok((
+                    Ok::<(u16, String), String>((
                         401,
                         format!(r#"{{"error":{{"message":"rejected {auth}"}}}}"#),
                     ))
