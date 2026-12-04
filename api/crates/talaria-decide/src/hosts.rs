@@ -358,7 +358,12 @@ pub fn resolve_route(base: &str, route: &str) -> Option<String> {
         },
         None => base,
     };
-    Some(join(origin, route))
+    // The joined URL is held to the base's origin too: a catalog-supplied
+    // reference (`//other.host/…`, a stray `@`) must never carry the key
+    // anywhere the host does not already call, whatever `join` does with it.
+    let joined = join(origin, route);
+    let same = url_origin(&joined).is_some_and(|o| url_origin(base) == Some(o));
+    same.then_some(joined)
 }
 
 /// WHERE A HOST'S REQUEST FOR ONE MODEL GOES — pure. The route the host's
@@ -926,6 +931,23 @@ mod tests {
             ("https://a.example", "https://"),
         ] {
             assert_eq!(resolve_route(base, route), None, "{base} + {route}");
+        }
+        // Nor does a relative reference: whatever it resolves to is held to
+        // the base's origin, as reqwest would parse it.
+        for route in [
+            "//evil.example/api/alpha/decisions",
+            "@evil.example/api/alpha/decisions",
+            "\\\\evil.example/api/alpha/decisions",
+            ":8443/api/alpha/decisions",
+        ] {
+            let base = "https://openrouter.ai";
+            if let Some(url) = resolve_route(base, route) {
+                assert_eq!(
+                    url_origin(&url),
+                    url_origin(base),
+                    "{route} resolved to {url}"
+                );
+            }
         }
         // Only OpenRouter's catalog states routes; the field is read only
         // where one does.

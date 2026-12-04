@@ -142,10 +142,11 @@ fn says_something(v: &Value) -> bool {
 }
 
 /// A per-model route a catalog states: a string, or — where it lists several
-/// endpoints — the decisions route, never simply the first. That is the entry
-/// whose last path segment is `decisions` (OpenRouter's
-/// `/api/alpha/decisions`), not any entry that merely mentions the word: a
-/// `/api/alpha/decisions-preview` would be a route nobody validated.
+/// endpoints — the decisions route, never simply the first. That is exactly
+/// the documented route (`DECISIONS_ROUTE`), not any entry that merely
+/// mentions the word or ends in it: `/api/alpha/decisions-preview` or an
+/// `/api/v1/decisions` of another shape would be a route nobody validated
+/// the System One body against.
 fn route_in(v: Option<&Value>) -> Option<String> {
     match v? {
         Value::String(s) => Some(s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -158,9 +159,15 @@ fn route_in(v: Option<&Value>) -> Option<String> {
     }
 }
 
+/// The decisions route OpenRouter's catalog names in a row's `endpoints`
+/// (or-submit-a-decisions-request.md; every row of the committed capture that
+/// serves decisions lists it). The only catalog that states a per-model route
+/// today: another host's would be named here, from its docs, before a row of
+/// it could route anywhere.
+pub const DECISIONS_ROUTE: &str = "/api/alpha/decisions";
+
 fn is_decisions_route(route: &str) -> bool {
-    let path = route.split(['?', '#']).next().unwrap_or_default();
-    path.trim_end_matches('/').rsplit('/').next() == Some("decisions")
+    route.trim().trim_end_matches('/') == DECISIONS_ROUTE
 }
 
 /// One catalog row as a client sees it: `id` always, the rest only where the
@@ -764,9 +771,10 @@ mod tests {
             routed[2].get("route").is_none(),
             "no decisions route, none stated"
         );
-        // A route that only mentions the word is not the decisions route.
+        // A route that only mentions the word, or ends in it with another
+        // shape behind it, is not the decisions route.
         let near = json!({"data": [
-            {"id": "p", "endpoints": ["/api/alpha/decisions-preview", "/api/alpha/nondecisions"]},
+            {"id": "p", "endpoints": ["/api/alpha/decisions-preview", "/api/alpha/nondecisions", "/api/v1/decisions", "//evil.example/api/alpha/decisions"]},
             {"id": "q", "endpoints": ["/api/alpha/decisions-preview", "/api/alpha/decisions/"]},
         ]});
         let routed = read_list(&near, Container::Data, Some("id"), None, Some("endpoints"));
