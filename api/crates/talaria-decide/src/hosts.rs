@@ -719,7 +719,7 @@ pub fn endpoint_use(s: &DecideState, ep: &LlmEndpoint, eps: &[LlmEndpoint]) -> E
     let hosts = s
         .hosts_in_order()
         .into_iter()
-        .filter(|(_, h)| borrows(*h))
+        .filter(|(_, h)| borrows(h))
         .map(|(_, h)| h.label.clone())
         .collect();
     let pick_host = s
@@ -727,7 +727,7 @@ pub fn endpoint_use(s: &DecideState, ep: &LlmEndpoint, eps: &[LlmEndpoint]) -> E
         .as_ref()
         .filter(|p| !s.has_key(&p.host))
         .and_then(|p| s.hosts.get(&p.host))
-        .filter(|h| borrows(*h))
+        .filter(|h| borrows(h))
         .map(|h| h.label.clone());
     EndpointUse {
         pick,
