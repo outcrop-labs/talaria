@@ -26,6 +26,14 @@ export interface PlatformAgentRow {
   assignable: boolean
 }
 
+/** A line under a slot's own: somewhere else that can do the same job. */
+export interface SlotNote {
+  text: string
+  /** The link's words, naming the page and the place on it. */
+  link: string
+  href: string
+}
+
 /** List identity: the kind-prefixed catalog id, unique across both catalogs. */
 export type Slot = { kind: 'role'; id: string; row: ModelRoleRow } | { kind: 'agent'; id: string; row: PlatformAgentRow }
 

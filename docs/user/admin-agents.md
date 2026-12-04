@@ -279,13 +279,15 @@ it produced are kept*. It cannot be undone.
 ## Agent policy (Admin → Agents)
 
 The decision model that led this tab is now on **Models → Decision models**
-([Admin: Models](./admin-models.md#decision-models)).
+([Admin: Models](./admin-models.md#decision-models)). The reranker that **Knowledge search** set
+is now on **Models → Retrieval models** ([Admin: Models](./admin-models.md#retrieval-models));
+Knowledge search keeps the collections, the index and its repairs.
 
 Three panels in the Admin area's **Agents** tab govern every agent at once:
 
 | Panel | Controls |
 | :--- | :--- |
-| **QA judge** | Run the judge on quality review, **Enforcing** or **Advisory**; each board can override (enforcing / advisory / off), and boards on "inherit" follow this stance |
+| **QA judge** | Run the judge on quality review, **Enforcing** or **Advisory**; each board can override (enforcing / advisory / off), and boards on "inherit" follow this stance. The judge model is shown here and picked on **Models → Roles → Judging**, which the line links to |
 | **Confab guard** | Mode — `Off` / `Observe` / `Annotate` / `Strict` — plus minimum confidence, coaching agents from findings, the findings feed, and a switch per check. A check marked **Judged by the decision model** (Implied completion) is answered by the model on **Models → Decision models**, which the mark links to |
 | **Proactive outreach** | Periodic check-ins (every N minutes), a DM cap per day, and which agents are proactive |
 

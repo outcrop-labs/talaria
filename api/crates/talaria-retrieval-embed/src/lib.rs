@@ -171,22 +171,27 @@ pub struct EmbedInfo {
 
 /// What the embedding service is serving RIGHT NOW (TEI /info + a live dim
 /// probe — never the process cache, since migration decisions hang on it).
-/// Any failure reads as "unknown": None.
+/// Any failure reads as "unknown": None. `probe_info` is the same probe with
+/// the reason kept.
 pub async fn embed_info(deps: &EmbedDeps) -> Option<EmbedInfo> {
-    let (status, text) = embed_fetch(deps, 5_000, "/info", "GET", None).await.ok()?;
+    probe_info(deps).await.ok()
+}
+
+/// `embed_info` that says why when it cannot answer: the error is the
+/// service's or the transport's own sentence, unreworded, so a page showing
+/// the served model can quote it. Models › Retrieval models reads this.
+pub async fn probe_info(deps: &EmbedDeps) -> Result<EmbedInfo, String> {
+    let (status, text) = embed_fetch(deps, 5_000, "/info", "GET", None).await?;
+    // A non-ok /info still has a dimension to report, under an unknown model.
     let j: Value = if (200..300).contains(&status) {
-        serde_json::from_str(&text).ok()?
+        serde_json::from_str(&text).map_err(|e| e.to_string())?
     } else {
         json!({})
     };
     // The dim comes from a LIVE embed call, deliberately not the cache: a
     // restarted service serving a different model must report differently.
-    let dim = embed(deps, &["dimension probe".to_string()])
-        .await
-        .ok()?
-        .first()?
-        .len();
-    Some(EmbedInfo {
+    let dim = embed_one(deps, "dimension probe").await?.len();
+    Ok(EmbedInfo {
         model_id: j
             .get("model_id")
             .and_then(Value::as_str)
@@ -389,5 +394,60 @@ mod tests {
             ],
         );
         assert_eq!(embed_info(&d).await.unwrap().model_id, "unknown");
+    }
+
+    #[tokio::test]
+    async fn the_probe_dials_only_the_embedding_service_and_keeps_its_own_words() {
+        // Answering: /info, then one live embed, and nothing else.
+        let (d, seen) = deps(
+            "http://127.0.0.1:8055",
+            vec![
+                (
+                    "http://127.0.0.1:8055/info",
+                    200,
+                    "{\"model_id\":\"BAAI/bge-small-en-v1.5\"}",
+                ),
+                ("http://127.0.0.1:8055/embed", 200, "[[0.1,0.2,0.3]]"),
+            ],
+        );
+        assert_eq!(
+            probe_info(&d).await,
+            Ok(EmbedInfo {
+                model_id: "BAAI/bge-small-en-v1.5".into(),
+                dim: 3
+            })
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "http://127.0.0.1:8055/info".to_string(),
+                "http://127.0.0.1:8055/embed".to_string()
+            ]
+        );
+        // Nothing answers: the transport's own sentence, as the edge said it.
+        let (d, _) = deps("http://127.0.0.1:8055", vec![]);
+        assert_eq!(probe_info(&d).await, Err("connection refused".into()));
+        // /info answers and the embed leg refuses: the embed leg's sentence.
+        let (d, _) = deps(
+            "http://127.0.0.1:8055",
+            vec![
+                ("http://127.0.0.1:8055/info", 200, "{\"model_id\":\"m\"}"),
+                ("http://127.0.0.1:8055/embed", 503, "overloaded"),
+            ],
+        );
+        assert_eq!(probe_info(&d).await, Err("embeddings 503".into()));
+        // An empty answer is said, not read as a zero-dimension model.
+        let (d, _) = deps(
+            "http://127.0.0.1:8055",
+            vec![
+                ("http://127.0.0.1:8055/info", 200, "{\"model_id\":\"m\"}"),
+                ("http://127.0.0.1:8055/embed", 200, "[]"),
+            ],
+        );
+        assert_eq!(
+            probe_info(&d).await,
+            Err("the embedding service returned no vector".into())
+        );
+        assert!(embed_info(&d).await.is_none());
     }
 }

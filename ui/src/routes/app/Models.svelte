@@ -12,6 +12,7 @@
   import { useSession } from '@/lib/session'
   import { useEndpoints } from '@/lib/models'
   import DecisionPanel from '@/components/models/decision/DecisionPanel.svelte'
+  import RetrievalModelsTab from '@/components/models/retrieval/RetrievalModelsTab.svelte'
   import ModelsAddProviderModal from './ModelsAddProviderModal.svelte'
   import ModelsEndpointCard from './ModelsEndpointCard.svelte'
   import ModelsEndpointModal from './ModelsEndpointModal.svelte'
@@ -119,6 +120,7 @@
       <!-- Its sections keep the spacing they had on Agent policy, as the
            Language models groups and Fitness do. -->
       {#if tab === 'decision'}<div class="space-y-8"><DecisionPanel /></div>{/if}
+      {#if tab === 'retrieval'}<div class="space-y-8"><RetrievalModelsTab /></div>{/if}
       {#if tab === 'roles'}<ModelsRolesPanel />{/if}
       {#if tab === 'fitness'}<ModelsFitnessPanel />{/if}
       {#if tab === 'access'}<ModelsMemberAccessPanel />{/if}

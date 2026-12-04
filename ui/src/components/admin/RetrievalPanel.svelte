@@ -16,15 +16,16 @@
   import { postJson } from '@/lib/fetch-json'
   import { slide } from '@/lib/motion'
   import { toastError } from '@/lib/toast.svelte'
+  import { rerankSummary } from '@/components/models/retrieval/retrieval-models'
   import CollectionRow from './CollectionRow.svelte'
   import NoticeRow from './NoticeRow.svelte'
-  import RerankSection from './RerankSection.svelte'
   import RowStatus from './RowStatus.svelte'
   import { COLLECTION_COLS, indexState, useCollections, useRagAdmin, type RagCollection } from './retrieval'
 
   // Admin governance of the RAG plane: the collections (auto + custom, with
   // who-can-search bindings and the KB spaces that feed each), service health
-  // and backfill, and the reranker provider.
+  // and backfill. The models it runs on — the embedding model and the
+  // reranker — are on Models › Retrieval models.
   const qc = useQueryClient()
   // A new collection is named and then created with a button, so this tab's
   // header never says every change saves by itself.
@@ -162,16 +163,11 @@
           {#snippet status()}<RowStatus status={rag.health.qdrant ? 'ok' : 'danger'}>{rag.health.qdrant ? 'Running' : 'Unreachable'}</RowStatus>{/snippet}
           <SettingsRowMenu label="Actions for the vector store" items={[]} />
         </SettingsRow>
-        <SettingsRow
-          label="Embeddings"
-          info="To change the model, set TALARIA_EMBED_MODEL, restart the embeddings container, then rebuild the index."
-        >
+        <!-- The service's health stays here, beside the index it feeds; the
+             model it serves is shown with the other retrieval models. -->
+        <SettingsRow label="Embeddings">
           {#snippet hint()}
-            {#if rag.upgrade?.embed}
-              <span class="font-mono text-xs">{rag.upgrade.embed.modelId}</span> · <span class="tabular-nums">{rag.upgrade.embed.dim.toLocaleString()}</span> dimensions
-            {:else}
-              Turns text into the vectors search compares.
-            {/if}
+            Embedding model · <a href="/models/retrieval" class="text-accent hover:underline">Models › Retrieval models</a>
           {/snippet}
           {#snippet status()}<RowStatus status={rag.health.embeddings ? 'ok' : 'danger'}>{rag.health.embeddings ? 'Running' : 'Unreachable'}</RowStatus>{/snippet}
           <SettingsRowMenu label="Actions for embeddings" items={[]} />
@@ -209,5 +205,16 @@
     </SettingsGroup>
   </SettingsSection>
 
-  {#if rag}<RerankSection {rag} />{/if}
+  <!-- FOR ONE RELEASE ONLY: the reranker was set here through v0.15.1, and an
+       operator who looks for it here is told where it went and what it is
+       set to. It ships in the first release after v0.15.1; remove it in the
+       release after that one. -->
+  {#if rag}
+    <SettingsGroup>
+      <NoticeRow status="idle">
+        The reranker is now on <a href="/models/retrieval" class="text-accent hover:underline">Models › Retrieval models</a>.
+        {rerankSummary(rag.rerank)}
+      </NoticeRow>
+    </SettingsGroup>
+  {/if}
 </div>

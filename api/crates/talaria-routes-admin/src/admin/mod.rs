@@ -27,6 +27,7 @@ pub mod admin_password_accounts;
 pub mod admin_permissions;
 pub mod admin_platform_agents;
 pub mod admin_rag;
+pub mod admin_rag_rerank;
 pub mod admin_search;
 pub mod admin_search_agents;
 pub mod admin_secrets;

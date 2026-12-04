@@ -1,7 +1,7 @@
 <script lang="ts">
   import InfoTip from '@/components/ui/InfoTip.svelte'
   import SlotBlock from './SlotBlock.svelte'
-  import type { RoleIssue, Slot } from './slot'
+  import type { RoleIssue, Slot, SlotNote } from './slot'
 
   // The selected job's half of the Roles pane: its name, one sentence on what
   // it is for, then one row per stage or setting, divided rather than nested.
@@ -13,6 +13,7 @@
     slots,
     models,
     issues,
+    notes = {},
     assignmentOf,
     effortOf,
     onSave,
@@ -26,6 +27,8 @@
     models: string[]
     /** The server's role-capability issues (advisory), passed through to rows. */
     issues: RoleIssue[]
+    /** A line under a slot's own, keyed by slot id: somewhere else that can do this job. */
+    notes?: Record<string, SlotNote>
     assignmentOf: (slot: Slot) => string | undefined
     effortOf: (slot: Slot) => string | null
     onSave: (slot: Slot, patch: { model?: string | null; effort?: string | null }) => void
@@ -49,6 +52,7 @@
         {models}
         effort={effortOf(slot)}
         {issues}
+        note={notes[slot.id]}
         onModel={(model) => onSave(slot, { model })}
         onEffort={(effort) => onSave(slot, { effort })}
       />

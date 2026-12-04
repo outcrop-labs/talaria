@@ -261,7 +261,12 @@ pub const DECIDE_SITES: &[SiteDef] = &[
         primitive: "score",
         acts: "Reorders retrieval candidates by judged relevance to the query, as the ninth provider in the rerank registry. A failure falls back to vector order and never breaks search. Records one comparison per search: did the reorder change what comes first?",
         default_on: false,
-        switch_lives_at: Some("the reranker provider picker on Retrieval — choose \"decide\""),
+        // Named by page and by the option's own words: the reranker moved to
+        // Models › Retrieval models, and its Provider picker lists this
+        // provider by its label, not its id.
+        switch_lives_at: Some(
+            "the reranker's Provider picker on Models › Retrieval models, set to \"The configured decision model\"",
+        ),
         measured_at: None,
         default_floor: 0.0,
         reads: FLOOR_LEAN,

@@ -258,9 +258,45 @@ describe('searchSettings', () => {
     for (const q of ['decision', 'decisions', 'jev']) {
       expect(searchSettings(groups, TABS, q).map((m) => m.rowTo), q).not.toContain('/admin/agents')
     }
-    // What still lives on Oversight is still found there.
-    expect(found('judge')).toEqual(['Agent policy'])
+    // What still lives on Oversight is still found there. The judge model is
+    // picked on Roles, so "judge" finds both.
+    expect(found('judge')).toEqual(['Models › Roles', 'Agent policy'])
     expect(found('guardrails')).toEqual(['Agent policy'])
+  })
+
+  it('finds Retrieval models at its own tab, under the words for the models that moved there', () => {
+    for (const q of ['rerank', 'reranker', 'Reranker', 'embedding', 'embeddings', 'embedding model', 'retrieval models']) {
+      expect(searchSettings(groups, TABS, q), q).toEqual([
+        { to: '/models/retrieval', label: 'Retrieval models', parent: 'Models', icon: 'models', rowTo: '/models', group: 'workspace' },
+      ])
+    }
+  })
+
+  it('still finds Knowledge search, where the index is built and repaired, and never lands "retrieval" on Oversight', () => {
+    expect(found('retrieval')).toEqual(['Models › Retrieval models', 'Agent policy › Knowledge search'])
+    for (const q of ['retrieval', 'index', 'collections', 'backfill', 'rebuild', 'qdrant']) {
+      expect(searchSettings(groups, TABS, q), q).toContainEqual({
+        to: '/admin/retrieval',
+        label: 'Knowledge search',
+        parent: 'Agent policy',
+        rowTo: '/admin/agents',
+        group: 'instance',
+      })
+      // The Agent policy row lands on Oversight, which holds none of this.
+      expect(searchSettings(groups, TABS, q).map((m) => m.to), q).not.toContain('/admin/agents')
+    }
+    for (const q of ['backfill', 'rebuild', 'qdrant']) expect(found(q), q).toEqual(['Agent policy › Knowledge search'])
+  })
+
+  it('finds where the judge model is picked under its name, apart from Quality review', () => {
+    expect(found('judge model')).toEqual(['Models › Roles'])
+    expect(found('quality review')).toEqual(['Agent policy'])
+  })
+
+  it('never finds Retrieval models or Knowledge search for a viewer who cannot open them', () => {
+    const member = { isAdmin: false, denied: ['/models'], appGrants: [] as string[] }
+    const theirs = settingsNav(CORE, [], member, '/agents').groups
+    for (const q of ['rerank', 'embedding', 'retrieval', 'backfill']) expect(searchSettings(theirs, TABS, q), q).toEqual([])
   })
 
   it('never finds Decision models for a viewer who cannot open Models', () => {
@@ -272,13 +308,20 @@ describe('searchSettings', () => {
   it('lists rows before tabs and does not repeat a page as its own tab', () => {
     expect(found('cost')).toEqual(['Observability', 'Observability › Cost'])
     expect(found('agents')).toEqual(['Agents'])
-    expect(found('models')).toEqual(['Models', 'Models › Language models', 'Models › Decision models'])
+    expect(found('models')).toEqual(['Models', 'Models › Language models', 'Models › Decision models', 'Models › Retrieval models'])
   })
 
   it('says which group each match is in, and lists them in the order of the groups', () => {
     const where = (q: string) => searchSettings(groups, TABS, q).map((m) => `${m.group}: ${m.label}`)
     expect(where('crm')).toEqual(['apps: CRM', 'apps: CRM setup'])
-    expect(where('model')).toEqual(['personal: Profile', 'workspace: Models', 'workspace: Language models', 'workspace: Decision models'])
+    expect(where('model')).toEqual([
+      'personal: Profile',
+      'workspace: Models',
+      'workspace: Language models',
+      'workspace: Decision models',
+      'workspace: Retrieval models',
+      'workspace: Roles',
+    ])
     expect(where('setup')).toEqual(['apps: CRM setup'])
   })
 

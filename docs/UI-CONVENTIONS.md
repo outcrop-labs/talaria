@@ -98,6 +98,12 @@ instead of styling its own panels:
   sidebar's lit row both read it through `instanceAt`. "Admin" is not a page
   name: copy names the page and the tab, and search still finds the three
   pages under "admin".
+- Every model and every model setting lives on Models (`/models`): Language
+  models, Decision models, Retrieval models, Roles, Fitness and Access. A
+  setting that moves there leaves one pointer where it was — a line that names
+  the value and links to its tab (Quality review's judge model), or, for one
+  release, a `NoticeRow` saying where it went (the decision model on
+  Oversight, the reranker on Knowledge search).
 - The page at `/mcp` is called Tools wherever a person reads its name: the
   label comes from `NAV` and `MANAGE_VIEWS` in `lib/nav.ts`. Its blurb names
   the protocol once, and search still finds it under "mcp".

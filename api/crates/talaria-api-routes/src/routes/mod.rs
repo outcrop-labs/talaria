@@ -1335,6 +1335,13 @@ pub fn router(state: AppState) -> Router {
                 .post(talaria_routes_admin::admin::admin_rag::post)
                 .fallback(|| async { method_not_allowed("GET, POST, PUT") }),
         )
+        // Models › Retrieval models: the reranker and the served embedding
+        // model, read without the vector-store probes the console above makes.
+        .route(
+            "/api/admin/rag/rerank",
+            get(talaria_routes_admin::admin::admin_rag_rerank::get)
+                .fallback(|| async { method_not_allowed("GET") }),
+        )
         // The rag family proper: the collection registry (list/create, then
         // one collection's bindings/delete) and the search the MCP
         // search_knowledge tool rides. Crossed together — the registry is

@@ -7,7 +7,7 @@
 > The **Returns** column is the first success-shaped `json!({…})` literal and is heuristic —
 > `…` means the shape is not a literal in source.
 
-41 routes.
+42 routes.
 
 | Route | Method | Auth |
 | :--- | :--- | :--- |
@@ -81,6 +81,7 @@
 | [`/api/admin/rag`](#apiadminrag) | GET | `admin` |
 | [`/api/admin/rag`](#apiadminrag) | POST | `admin` |
 | [`/api/admin/rag`](#apiadminrag) | PUT | `admin` |
+| [`/api/admin/rag/rerank`](#apiadminragrerank) | GET | `admin` |
 | [`/api/admin/search`](#apiadminsearch) | GET | `admin` |
 | [`/api/admin/search`](#apiadminsearch) | PUT | `admin` |
 | [`/api/admin/search/agents`](#apiadminsearchagents) | GET | `admin` |
@@ -724,7 +725,10 @@ Source: [`api/crates/talaria-routes-admin/src/admin/admin_invites.rs`](../../api
 Source: [`api/crates/talaria-routes-admin/src/admin/admin_judge.rs`](../../api/crates/talaria-routes-admin/src/admin/admin_judge.rs)
 
 > /api/admin/judge. The automated QA judge config (admin). GET → current +
-> available models. PUT → enable/disable + pick the judge model.
+> available models. PUT → enable/disable, the stance, and the judge model.
+> The model is picked on Models › Roles › Judging, which writes the same
+> row, so a PUT without `model` keeps it: Quality review's switch never
+> …
 
 | Method | Auth | Body | Returns | Status | Flags |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -736,8 +740,8 @@ Source: [`api/crates/talaria-routes-admin/src/admin/admin_judge.rs`](../../api/c
 | field | schema | notes |
 | :--- | :--- | :--- |
 | `enabled` | `bool` |  |
-| `model` | `string? nullish(200)` |  |
-| `mode` | `enum(advisory|enforcing)?` |  |
+| `model` | `string? nullable(200)` | Absent = keep the stored pick (Roles › Judging's); null or blank = clear. |
+| `mode` | `enum(advisory|enforcing)?` | mode defaults to 'enforcing' |
 
 ## `/api/admin/model-fitness`
 
@@ -779,7 +783,7 @@ Source: [`api/crates/talaria-routes-admin/src/admin/admin_model_roles.rs`](../..
 
 | field | schema | notes |
 | :--- | :--- | :--- |
-| `role` | `enum(research-recon|research-brief|research-expedition|utility|code-light|code-standard|code-heavy|vision|image-generation|embedding|reranker)` | Schema order: role, then model, then effort — an invalid role outranks an invalid model, which outranks an invalid effort. |
+| `role` | `enum(research-recon|research-brief|research-expedition|utility|code-light|code-standard|code-heavy|vision|image-generation)` | Schema order: role, then model, then effort — an invalid role outranks an invalid model, which outranks an invalid effort. |
 | `model` | `string? nullable(200)` |  |
 | `effort` | `string? nullable` | Absent = leave the preference alone (a model-only save); null = clear. |
 
@@ -914,6 +918,20 @@ source.
 Body is validated imperatively (`obj.get` dispatch / element-wise walks), not
 through the `crate::body` member vocabulary — the field set lives in the route
 source.
+
+## `/api/admin/rag/rerank`
+
+Source: [`api/crates/talaria-routes-admin/src/admin/admin_rag_rerank.rs`](../../api/crates/talaria-routes-admin/src/admin/admin_rag_rerank.rs)
+
+> /api/admin/rag/rerank. Models › Retrieval models. GET → the reranker's
+> providers and config, plus what the embedding service serves: one probe of
+> the served model (its own /info and a live dimension), never the vector
+> store, so the tab loads while Qdrant is down. Writes stay on
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| GET | `admin` | — | `{rerank, embed}` | 200 | — |
 
 ## `/api/admin/search`
 
