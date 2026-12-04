@@ -9,6 +9,7 @@
   import Disclosure from '@/components/ui/Disclosure.svelte'
   import Input from '@/components/ui/Input.svelte'
   import QueryError from '@/components/ui/QueryError.svelte'
+  import SkeletonRows from '@/components/ui/SkeletonRows.svelte'
   import Toggle from '@/components/ui/Toggle.svelte'
   import type { ContextMenuEntry } from '@/components/ui/context-menu.svelte'
   import { confirm } from '@/components/ui/confirm.svelte'
@@ -284,7 +285,12 @@
          unpriced is the part that did not load. -->
     <QueryError variant="compact" title="Could not load unpriced usage" error={query.error} onRetry={() => void query.refetch()} />
   {/if}
-  {#if rows.length === 0}
+  {#if rows.length === 0 && query.data === undefined && !query.isError}
+    <!-- With no listed models every row comes from the overview (a removed
+         provider's dialog), and "nothing to price" before it answers would be
+         a claim made from a read that has not landed. -->
+    <SettingsGroup><div class="px-5 py-4"><SkeletonRows rows={2} /></div></SettingsGroup>
+  {:else if rows.length === 0}
     <p class="font-sans text-[13px] leading-5 text-muted">No models to price yet.</p>
   {:else}
     <div bind:this={list}>
