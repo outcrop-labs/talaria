@@ -140,7 +140,7 @@ pub const SOURCES: &[Source] = &[
         fixture: "tests/fixtures/catalog/ollama-cloud-tags.json",
         url: "https://ollama.com/api/tags",
         captured: "2026-12-04",
-        taken: "verbatim — Ollama's CLOUD tag list, read with no key: {models:[{name, model, …, capabilities}]}, 27 rows, one of them (clef:27b) with \"decision\" among its capabilities. This is the only /api/tags reply observed: a local Ollama's was not captured",
+        taken: "verbatim — Ollama's CLOUD tag list, read with no key: {models:[{name, model, …, capabilities}]}, 27 rows, one of them (clef:27b) with \"decision\" among its capabilities. This is the only /api/tags reply observed: a local Ollama's was not captured, so the Ollama preset — its URL prefilled with a local server — names the documented local tags below and reports its catalog docs-sourced",
         observed: true,
     },
     Source {

@@ -807,7 +807,8 @@ mod tests {
         // fixture it names — never an imagined reply. Where the fixture is
         // documentation with no decision row in it, the sample is assembled
         // from what that documentation states, and the per-preset test below
-        // says how.
+        // says how. Ollama's documented local tags carry no marker at all, so
+        // they are read whole, with the caveat that says so.
         let sample = |spec: &CatalogSpec| -> Value {
             match spec.fixture {
                 "tests/fixtures/typesafe-openapi.json" => json!({
@@ -829,7 +830,9 @@ mod tests {
         for spec in specs {
             let got = read(&spec, &sample(&spec));
             assert!(!got.rows.is_empty(), "{}", spec.fixture);
-            assert_eq!(got.caveat, None, "{}: its marker is read", spec.fixture);
+            let unmarked = (spec.fixture == "tests/fixtures/catalog/ollama-local-tags.json")
+                .then(|| unmarked_caveat("capabilities"));
+            assert_eq!(got.caveat, unmarked, "{}: its marker is read", spec.fixture);
         }
     }
 
@@ -952,6 +955,9 @@ mod tests {
 
     #[test]
     fn ollamas_cloud_tags_offer_only_the_decision_capable_model() {
+        // The only /api/tags reply observed. The preset's spec names the
+        // documented local tags (its URL is prefilled with a local server),
+        // so this is the test that pins its filter against a real reply.
         let tags = fixture("tests/fixtures/catalog/ollama-cloud-tags.json");
         assert_eq!(tags["models"].as_array().map(Vec::len), Some(27));
         let got = read(&spec_of("ollama"), &tags);

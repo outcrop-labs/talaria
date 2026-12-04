@@ -233,6 +233,14 @@ pub enum CatalogRead {
 
 /// How a host's live catalog is asked and read, with the fixture its reader
 /// is pinned against (listed in `sources.rs`).
+///
+/// `fixture` IS THE SHAPE OF THE SERVER THE PRESET POINTS AT — its fixed base,
+/// or the server its URL is prefilled with — and `presets_public` reports
+/// `observed` from that row alone. A reply captured from some other server
+/// the same preset can reach proves nothing about the one an operator gets by
+/// default: Ollama's reader is pinned against ollama.com's observed tags too,
+/// but its URL is prefilled with a local server whose tags only Ollama's
+/// documentation shows, so its catalog is docs-sourced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogSpec {
     pub url: CatalogUrl,
@@ -643,6 +651,9 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
     // Ollama's OpenAPI documents no `capabilities` on a local server's tags,
     // and no local reply was captured: a list carrying no marker at all is
     // listed whole, with a caveat saying so, rather than filtered to nothing.
+    // DOCS-SOURCED for the server the URL is prefilled with: the spec names
+    // the documented local tags, not the cloud capture (`CatalogSpec`), and
+    // the cloud capture pins the filter in `catalog.rs`'s tests.
     DecideProviderMeta {
         id: "ollama",
         label: "Ollama",
@@ -668,7 +679,7 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
                 route_field: None,
                 facts: &[],
             },
-            fixture: "tests/fixtures/catalog/ollama-cloud-tags.json",
+            fixture: "tests/fixtures/catalog/ollama-local-tags.json",
         }),
         fallback_models: &[],
         fallback_source: None,
@@ -1937,7 +1948,9 @@ mod tests {
                 path: "/v1/systemone",
                 key: KeyNeed::Optional,
                 slugs: &[],
-                catalog: Some(("/api/tags", CatalogAuth::Public, true)),
+                // Docs-sourced: ollama.com's tags were observed, but the URL
+                // is prefilled with a local server's, which were not.
+                catalog: Some(("/api/tags", CatalogAuth::Public, false)),
                 fallback: &[],
             },
             Pinned {
@@ -2013,6 +2026,49 @@ mod tests {
             assert_eq!(route.is_some(), p.id == "openrouter", "{}", p.id);
             assert_eq!(by_route, p.id == "openrouter", "{}", p.id);
         }
+    }
+
+    #[test]
+    fn a_catalog_is_observed_only_where_the_server_its_preset_points_at_was_captured() {
+        // `observed` speaks for the server a preset points at: its fixed base,
+        // or the server its URL is prefilled with. A capture from anywhere
+        // else is no evidence about that server — ollama.com's tags, for a
+        // preset prefilled with a local Ollama, would show a docs-sourced
+        // reader as checked against a real reply.
+        for p in DECIDE_PROVIDERS {
+            let Some(c) = p.catalog else { continue };
+            let source = crate::sources::source_of(c.fixture)
+                .unwrap_or_else(|| panic!("{}: {} has no source row", p.id, c.fixture));
+            if !source.observed {
+                continue;
+            }
+            let at = match c.url {
+                CatalogUrl::Absolute(url) => url.to_string(),
+                CatalogUrl::Relative(path) => {
+                    let server = p.base.or(p.default_url).unwrap_or_else(|| {
+                        panic!("{}: observed, with no server it could be from", p.id)
+                    });
+                    format!("{server}{path}")
+                }
+            };
+            assert_eq!(source.url, at, "{}: observed at another server", p.id);
+        }
+        // Ollama's cloud tags were observed; its preset, prefilled with a
+        // local server, is pinned to the local docs and says docs-sourced.
+        assert!(
+            crate::sources::source_of("tests/fixtures/catalog/ollama-cloud-tags.json")
+                .is_some_and(|s| s.observed)
+        );
+        let ollama = meta_of("ollama")
+            .and_then(|m| m.catalog)
+            .expect("a catalog");
+        assert_eq!(
+            ollama.fixture,
+            "tests/fixtures/catalog/ollama-local-tags.json"
+        );
+        let public = presets_public();
+        let shown = public.iter().find(|v| v["id"] == "ollama").expect("listed");
+        assert_eq!(shown["catalog"]["observed"], json!(false));
     }
 
     #[test]
