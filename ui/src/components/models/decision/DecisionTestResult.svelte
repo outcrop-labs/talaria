@@ -3,7 +3,7 @@
   import Disclosure from '@/components/ui/Disclosure.svelte'
   import StatusDot from '@/components/ui/StatusDot.svelte'
   import { cn } from '@/lib/cn'
-  import { refusalSentence, testRows, type Probe, type TestResult } from './decision'
+  import { latencyWords, refusalSentence, testRows, type Probe, type TestResult } from './decision'
 
   // ONE TEST, AS THE SERVER KEPT IT. The Test is the server's: it is started
   // with a POST and kept under the GET's `probes`, so a reload mid-Test shows
@@ -48,7 +48,7 @@
                     ? `, ${Math.round((r.outcome.certainty ?? 0) * 100)}% certain`
                     : ', with no confidence'}
                 </span>
-                {#if r.outcome.latencyMs !== undefined}<span class="tabular-nums text-muted">{r.outcome.latencyMs} ms</span>{/if}
+                {#if latencyWords(r.outcome)}<span class="tabular-nums text-muted">{latencyWords(r.outcome)}</span>{/if}
                 {#if r.outcome.model}<span class="font-mono text-xs text-muted">{r.outcome.model}</span>{/if}
               {:else}
                 <StatusDot status="danger" class="translate-y-[-1px]" />

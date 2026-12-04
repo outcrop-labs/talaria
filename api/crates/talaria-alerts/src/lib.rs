@@ -609,9 +609,14 @@ async fn compute_alerts_fresh(state: &AppState, user_id: &str) -> Vec<Alert> {
     if let Some(cost) = cost.as_ref() {
         // Admins only: the fix (a price, "included in a plan", a retried
         // lookup) is an admin's to make, on an admin-only panel — the line
-        // used to send everyone to /models, where no price can be set.
-        if let Some(alert) = unpriced_alert(cost.totals.unpriced_cloud_tokens)
-            && is_admin(pg, user_id).await
+        // used to send everyone to /models, where no price can be set. A
+        // decision host's unpriced calls are not counted: no price of an
+        // admin's reaches them, so an alert whose fix is a price would never
+        // clear (the cost page shows them with the Decisions group).
+        if let Some(alert) = unpriced_alert(fixable_unpriced(
+            cost.totals.unpriced_cloud_tokens,
+            cost.totals.unpriced_decision_tokens,
+        )) && is_admin(pg, user_id).await
         {
             alerts.push(alert);
         }
@@ -1106,6 +1111,12 @@ pub fn refused_credentials_alert(rows: &[RefusedCredential]) -> Option<Alert> {
 /// here, so links in alert history keep working.
 pub const UNPRICED_HREF: &str = "/models";
 
+/// The unpriced cloud tokens a price can reach: every one but a decision
+/// host's, which only the charge on its own reply prices.
+pub fn fixable_unpriced(unpriced_cloud: i64, unpriced_decisions: i64) -> i64 {
+    (unpriced_cloud - unpriced_decisions).max(0)
+}
+
 /// The "Unpriced cloud usage" warning for the window's unpriced cloud tokens,
 /// or None when there are none — the whole decision, so a test can hold the
 /// alert to the ledger number that clears it.
@@ -1170,6 +1181,10 @@ mod tests {
     #[test]
     fn the_unpriced_alert_names_the_tokens_and_links_the_providers_that_price_them() {
         assert!(unpriced_alert(0).is_none(), "nothing unpriced, no alert");
+        // A decision host's unpriced tokens never raise it: no price of an
+        // admin's reaches them, so the alert would never clear.
+        assert!(unpriced_alert(fixable_unpriced(5_000, 5_000)).is_none());
+        assert_eq!(fixable_unpriced(7_000, 5_000), 2_000);
         let alert = unpriced_alert(1_234_567).expect("unpriced tokens raise it");
         assert_eq!(alert.severity, AlertSeverity::Warning);
         assert_eq!(alert.title, "Unpriced cloud usage");

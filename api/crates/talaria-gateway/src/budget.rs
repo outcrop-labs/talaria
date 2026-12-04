@@ -253,6 +253,10 @@ async fn cached_spend(
 /// The circuit breaker. Returns a denial when `caller` (or the org) is over
 /// budget, else None. Called BEFORE the upstream request — a refusal must
 /// cost nothing.
+///
+/// A DECISION CALL IS NEVER HERE: the decision port calls its host directly,
+/// and the spend this sums (`spend_since`) leaves decision rows out, so a
+/// decision call neither meets a budget nor uses one up.
 pub async fn check_budget(
     pg: &PgPool,
     caller: &str,
@@ -266,6 +270,18 @@ pub async fn check_budget(
         )
         .await,
     );
+    check_budget_under(pg, &policy, caller, key_caps).await
+}
+
+/// `check_budget` under a policy already read — the whole enforcement, so a
+/// test can hold it to an exact policy without writing the instance's one
+/// budget row.
+pub async fn check_budget_under(
+    pg: &PgPool,
+    policy: &BudgetPolicy,
+    caller: &str,
+    key_caps: BudgetLimits,
+) -> Option<BudgetDenial> {
     let admin = policy.caller_limits(caller);
     let caps = merge_caps(&key_caps, &admin);
     let org = policy.org.unwrap_or_default();

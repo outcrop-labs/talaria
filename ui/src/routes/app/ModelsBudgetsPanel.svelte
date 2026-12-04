@@ -85,10 +85,13 @@
 <!-- "LLM budgets" is the gateway's own word: its 429 says a caller "has
      reached its LLM budget" and names this tab (talaria-gateway budget.rs,
      BUDGETS_AT). -->
+<!-- Decision calls are metered, not capped (the owner's call): the gateway's
+     budget read leaves them out (talaria-gateway usage.rs, spend_since), and
+     the description says so in one line. -->
 <SettingsSection
   title="LLM budgets"
-  description="Ceilings that apply to every agent, API key and built-in feature."
-  info="A call is refused once the spend recorded in the window reaches a limit, and it resumes as older spend ages out. A dollar limit ignores models with no price set, which Language models flags on each provider. A token limit counts everything."
+  description="Ceilings that apply to every agent, API key and built-in feature. Decision calls are recorded under Observability › Cost as Decisions and are not counted against these budgets."
+  info="A call is refused once the spend recorded in the window reaches a limit, and it resumes as older spend ages out. A dollar limit ignores models with no price set, which Language models flags on each provider. A token limit counts every token those calls use."
 >
   <SettingsGroup>
     <!-- A failed read must never reach the form: blank boxes read as "no

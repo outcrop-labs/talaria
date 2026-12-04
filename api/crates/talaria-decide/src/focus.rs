@@ -116,7 +116,8 @@ pub async fn rank(state: &AppState, http: &HttpFetch, today: &str, items: &[Cand
     let mut ask = Ask::new(serde_json::json!({
         "today": today,
         "items": judged.iter().map(|c| &c.state).collect::<Vec<_>>(),
-    }));
+    }))
+    .site(SITE);
     for (i, c) in judged.iter().enumerate() {
         ask = ask.q(
             c.key.clone(),

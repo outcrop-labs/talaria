@@ -37,6 +37,7 @@ use talaria_gateway::provider::{
 };
 use talaria_gateway::registry::{LlmEndpoint, list_endpoints};
 use talaria_gateway::upstream::endpoint_defaults;
+use talaria_gateway::usage::DECISION_PREFIX;
 use talaria_state::AppState;
 
 use crate::NoAnswer;
@@ -443,6 +444,95 @@ pub struct Target {
     /// a System One request's own `provider` field, as the relay carries them
     /// into every chat call to that endpoint.
     pub provider_prefs: Option<Value>,
+    /// WHAT THE TOKEN LEDGER BOOKS THIS TARGET'S REQUESTS UNDER (`meter.rs`):
+    /// `decide:<host id>` for an added host, and the Language-models
+    /// endpoint's own name for a pick on Your language models — whose calls
+    /// are that endpoint's chat calls, priced as its chat calls are.
+    pub books_as: String,
+    /// Where it runs, as the ledger prices it: `local` ($0) or `cloud`. An
+    /// added host's preset decides when it says (Cloud, or self-hosted
+    /// software), else its URL does (`infer_class`); a Language-models
+    /// endpoint's own class decides for the built-in host.
+    pub class: &'static str,
+}
+
+/// LOCAL OR CLOUD BY ADDRESS — the rule Language models infers an
+/// endpoint's class by (`inferClass`, ui/src/lib/models.ts), so a host and
+/// the provider at the same address are filed alike. Your own network is an
+/// address that cannot be anyone else's: a loopback, private, link-local or
+/// shared (100.64.0.0/10, a tailnet's) IP literal, `localhost`, a name under a suffix reserved for private use
+/// (`.localhost`, `.local`, `.internal`, `.home.arpa`), or a bare name with
+/// no dot. Anything else is a cloud — `10.0.0.5.example.com` is a public
+/// name whatever it starts with. Pure.
+pub fn infer_class(url: &str) -> &'static str {
+    // A scheme and a host name are case-blind: `HTTPS://Host` is https://host.
+    let url = url.trim().to_ascii_lowercase();
+    let url = url.as_str();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    // An IPv6 literal is bracketed; any other host ends at its port.
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    if own_network(host.trim_end_matches('.')) {
+        "local"
+    } else {
+        "cloud"
+    }
+}
+
+/// The suffixes reserved for names that resolve only inside a network:
+/// RFC 6761 `.localhost`, mDNS `.local` (RFC 6762), ICANN's `.internal`, and
+/// RFC 8375 `.home.arpa`.
+const PRIVATE_SUFFIXES: [&str; 4] = [".localhost", ".local", ".internal", ".home.arpa"];
+
+fn own_network(host: &str) -> bool {
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        // 100.64.0.0/10, the shared space a tailnet (Tailscale) or a
+        // carrier's NAT hands out, is reachable only from inside it.
+        let [a, b, ..] = ip.octets();
+        let shared = a == 100 && (64..=127).contains(&b);
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local() || shared;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        let first = ip.segments()[0];
+        // Loopback, unique-local (fc00::/7) or link-local (fe80::/10).
+        return ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80;
+    }
+    host == "localhost"
+        || PRIVATE_SUFFIXES.iter().any(|s| host.ends_with(s))
+        || (!host.is_empty() && !host.contains('.'))
+}
+
+/// An added host's class, AS THE LEDGER PRICES IT: a Cloud preset is a cloud
+/// wherever it points, and a self-hosted preset (LM Studio: software you run,
+/// which never bills a token) is $0 wherever it points — at a LAN name, at
+/// `host.docker.internal`, behind a tunnel. Only a preset that could be
+/// either (Ollama, TEI, a custom endpoint) takes the class of the address its
+/// requests go to. This is the price, not the egress: the Decision models
+/// tab still files a self-hosted preset at a public address under Cloud and
+/// says the text leaves the instance (`hostClass`, decision.ts), because it
+/// does.
+pub fn host_class(hosting: crate::config::Hosting, url: &str) -> &'static str {
+    match hosting {
+        crate::config::Hosting::Cloud => "cloud",
+        crate::config::Hosting::SelfHosted => "local",
+        crate::config::Hosting::Inferred => infer_class(url),
+    }
+}
+
+/// A Language-models endpoint's class, as the ledger books it.
+fn endpoint_class(ep: &LlmEndpoint) -> &'static str {
+    if ep.class == "local" {
+        "local"
+    } else {
+        "cloud"
+    }
 }
 
 /// WHERE THIS PICK'S REQUEST GOES. Every refusal is a sentence for the Test
@@ -495,6 +585,8 @@ pub async fn target(state: &AppState, s: &DecideState, pick: &Pick) -> Result<Ta
         label: host.label.clone(),
         wire,
         ceiling: logprob_ceiling(&url),
+        books_as: format!("{DECISION_PREFIX}{}", pick.host),
+        class: host_class(meta.hosting, &url),
         url,
         key,
         model,
@@ -630,6 +722,8 @@ async fn builtin_target(
         timeout_ms: s.timeout(),
         endpoint: None,
         provider_prefs: None,
+        books_as: ep.name.clone(),
+        class: endpoint_class(ep),
     })
 }
 
@@ -665,6 +759,8 @@ pub fn endpoint_form_target(
             at_base: true,
         }),
         provider_prefs: None,
+        books_as: ep.name.clone(),
+        class: endpoint_class(ep),
     })
 }
 
@@ -1344,6 +1440,8 @@ mod tests {
             timeout_ms: 4_000,
             endpoint,
             provider_prefs,
+            books_as: "decide:openrouter".into(),
+            class: "cloud",
         };
         let ask = crate::Ask::new(json!({"ticket": "checkout is down"}))
             .q("q", crate::Question::noul("Is this urgent?"));
@@ -1842,5 +1940,76 @@ mod tests {
         // A host with a key of its own is not left without one.
         s.keys.insert("lab".into(), "seal".into());
         assert_eq!(endpoint_use(&s, &list[0], &list).pick_host, None);
+    }
+
+    #[test]
+    fn a_host_is_local_or_cloud_by_the_rule_language_models_files_an_endpoint_by() {
+        // inferClass (ui/src/lib/models.ts) holds the same table: your own
+        // network is $0 in the ledger; anything else is a cloud a price must
+        // come from.
+        for local in [
+            "http://localhost:1234/v1/systemone",
+            "http://127.0.0.1:8080/predict",
+            "http://10.0.0.5/v1",
+            "http://192.168.1.20:1234",
+            "http://172.16.0.2/v1",
+            "http://172.31.255.1/v1",
+            "http://169.254.10.1/v1",
+            "http://tei:8080/predict",
+            "http://gpu-box.local:8000/v1",
+            "http://host.docker.internal:1234",
+            "http://nas.home.arpa/v1",
+            "http://studio.localhost:1234",
+            "http://[::1]:1234/v1",
+            "http://[fd12:3456::1]/v1",
+            "http://[fe80::1]/v1",
+            "http://user:pw@192.168.1.2/v1",
+            "http://GPU-BOX.LOCAL./v1",
+            "HTTP://LOCALHOST:1234/v1",
+            "http://100.101.102.103:11434",
+        ] {
+            assert_eq!(infer_class(local), "local", "{local}");
+        }
+        for cloud in [
+            "https://openrouter.ai/api/alpha/decisions",
+            "https://lmstudio.example.com/api/v1",
+            "http://172.32.0.1/v1",
+            "http://8.8.8.8/v1",
+            // Public names that only look private at the front.
+            "http://10.0.0.5.example.com/v1",
+            "http://127.evil.example/v1",
+            "http://localhost.example.com/v1",
+            "http://192.168.1.300/v1",
+            "http://010.0.0.5/v1",
+            "http://192.168.001.2/v1",
+            "http://[2001:db8::1]/v1",
+            "http://192.168.1.2@decide.example.com/v1",
+            "HTTPS://provider.example/v1",
+            "http://100.128.0.1/v1",
+            "http://100.63.255.255/v1",
+        ] {
+            assert_eq!(infer_class(cloud), "cloud", "{cloud}");
+        }
+        // A Cloud preset is a cloud wherever it points, and a self-hosted
+        // preset is $0 wherever it points — LM Studio never bills a token,
+        // and no price could be set for it if it were filed a cloud. Only a
+        // preset that could be either takes its address's class.
+        use crate::config::Hosting;
+        assert_eq!(host_class(Hosting::Cloud, "http://127.0.0.1:9"), "cloud");
+        for url in [
+            "https://lmstudio.example.com",
+            "http://host.docker.internal:1234",
+            "http://localhost:1234",
+        ] {
+            assert_eq!(host_class(Hosting::SelfHosted, url), "local", "{url}");
+        }
+        assert_eq!(host_class(Hosting::Inferred, "http://192.168.1.2"), "local");
+        assert_eq!(
+            host_class(Hosting::Inferred, "https://ollama.com/api"),
+            "cloud"
+        );
+        // The one self-hosted preset there is, filed so.
+        let lmstudio = crate::config::meta_of("lmstudio").expect("the LM Studio preset");
+        assert_eq!(lmstudio.hosting, Hosting::SelfHosted);
     }
 }

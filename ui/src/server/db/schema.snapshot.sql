@@ -1803,7 +1803,8 @@ CREATE TABLE public.usage_events (
     cost_variant text,
     cost_fetched_at timestamp with time zone,
     generation_id text,
-    affinity_key text
+    affinity_key text,
+    latency_ms integer
 );
 CREATE TABLE public.user_agent_access (
     user_id uuid NOT NULL,

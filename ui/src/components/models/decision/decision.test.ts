@@ -17,6 +17,7 @@ import {
   hostHint,
   hostNeedsModel,
   hostSheet,
+  latencyWords,
   lenderUrl,
   measuredNoConfidence,
   mergeCapabilities,
@@ -798,5 +799,14 @@ describe('siteFacts', () => {
   it('lists the facts in a fixed order', () => {
     const all = shadow({ compared: 2, answered: 2, agreed: 2, acted: 1, p50Ms: 80, p99Ms: 200, models: [two[0]!], metered: 3, tokensIn: 90 })
     expect(labels(all)).toEqual(['Agreement', 'Speed', 'Decided alone', 'Answered by', 'Cost'])
+  })
+})
+
+describe('latency words', () => {
+  it("says an answer's own request time, and a shared one as shared", () => {
+    expect(latencyWords({ latencyMs: 812 })).toBe('812 ms')
+    expect(latencyWords({ latencyMs: 20_003, fanned: 1 })).toBe('20,003 ms')
+    expect(latencyWords({ latencyMs: 812, fanned: 3 })).toBe('812 ms, one request for 3 answers')
+    expect(latencyWords({})).toBeNull()
   })
 })

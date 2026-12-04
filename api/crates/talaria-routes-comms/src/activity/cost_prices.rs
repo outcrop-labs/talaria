@@ -8,7 +8,9 @@
 // doc: so a deleted endpoint's history can still be priced. Pricing is
 // doc: read-time: every past row of the model re-prices at once, and each
 // doc: answer says how (`repriced`). Precedence: the provider's own charge,
-// doc: then included, then a published price, then a manual rate.
+// doc: then included, then a published price, then a manual rate. A decision
+// doc: host's ledger text (`decide:<host id>`) is a 400: only the charge on
+// doc: the host's own reply prices its calls.
 
 use axum::Json;
 use axum::extract::State;
@@ -22,7 +24,8 @@ use talaria_body::{
 };
 use talaria_error::{house_error, internal, object_or_400};
 use talaria_price_oracle::unpriced::{
-    PriceInput, clear_price, repriced, set_price, setting_json, validate_price,
+    PriceInput, clear_price, endpoint_exists, refuse_decision_host_price, repriced, set_price,
+    setting_json, validate_price,
 };
 use talaria_session::{actor_of, require_admin};
 use talaria_state::AppState;
@@ -86,6 +89,13 @@ pub async fn put(
         Ok(i) => i,
         Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
     };
+    let exists = match endpoint_exists(&state.pg, &input.endpoint).await {
+        Ok(e) => e,
+        Err(e) => return Ok(internal("[cost] endpoint read failed", e)),
+    };
+    if let Err(msg) = refuse_decision_host_price(&input.endpoint, exists) {
+        return Ok(house_error(StatusCode::BAD_REQUEST, &msg));
+    }
     let actor = actor_of(&user);
     // What it replaces, for the audit's `before`.
     let before = match setting_json(&state.pg, &input.endpoint, &input.model).await {

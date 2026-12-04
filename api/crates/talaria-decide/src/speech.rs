@@ -94,7 +94,7 @@ pub async fn should_speak(
     if offered.is_empty() {
         return None;
     }
-    let mut ask = Ask::new(subject);
+    let mut ask = Ask::new(subject).site(SITE);
     for c in &offered {
         ask = ask.q(
             c.model.clone(),

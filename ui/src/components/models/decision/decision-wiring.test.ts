@@ -241,6 +241,38 @@ describe('a Test, rendered', () => {
     expect(body).toContain('with no confidence')
     expect(body).toContain('Raw reply')
   })
+
+  it("shows each answer's own request time, and says when one request answered several", () => {
+    // The chat wire: three requests, each its own time — never the whole
+    // Test's on every answer (a 20 s model read "60009 ms" three times).
+    const chat = html({
+      state: 'done',
+      ok: true,
+      latencyMs: 60_009,
+      outcomes: {
+        noul: { answered: true, calibrated: true, answer: 0.96, certainty: 0.92, latencyMs: 20_003, fanned: 1 },
+        choice: { answered: true, calibrated: true, answer: 'billing', certainty: 0.9, latencyMs: 20_001, fanned: 1 },
+      },
+    })
+    expect(chat).toContain('20,003 ms')
+    expect(chat).toContain('20,001 ms')
+    expect(chat).not.toContain('one request for')
+    // System One: one request, three answers, its time on each, said so.
+    const fanned = html({
+      state: 'done',
+      ok: true,
+      latencyMs: 812,
+      outcomes: { noul: { answered: true, calibrated: true, answer: 0.96, certainty: 0.92, latencyMs: 812, fanned: 3 } },
+    })
+    expect(fanned).toContain('812 ms, one request for 3 answers')
+  })
+
+  it('reads the outcome members the Test route writes', () => {
+    const probe = api('talaria-decide/src/probe.rs')
+    for (const k of ['answered', 'calibrated', 'answer', 'certainty', 'latencyMs', 'fanned', 'model']) {
+      expect(jsonKeys(probe, 'fn answered(')).toContain(k)
+    }
+  })
 })
 
 describe('the capability sheet, rendered', () => {

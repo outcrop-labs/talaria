@@ -59,6 +59,7 @@ pub mod enough;
 pub mod focus;
 pub mod guard;
 pub mod hosts;
+pub mod meter;
 pub mod probe;
 pub mod scope;
 pub mod shadow;
@@ -213,6 +214,11 @@ pub struct Ask {
     /// Question id → question. Ids are for code and are never sent, so the
     /// question text must carry its whole meaning on its own.
     pub questions: BTreeMap<String, Question>,
+    /// WHO IS ASKING — a site id from `DECIDE_SITES`, or `meter::TEST` for an
+    /// admin's Test. Never sent: it is what the token ledger books each
+    /// request under (`decide:<site>`), so the cost page can say which site
+    /// spent what. An ask that names none is booked as `unattributed`.
+    pub site: Option<&'static str>,
 }
 
 impl Ask {
@@ -220,11 +226,18 @@ impl Ask {
         Ask {
             state,
             questions: BTreeMap::new(),
+            site: None,
         }
     }
 
     pub fn q(mut self, id: impl Into<String>, question: Question) -> Ask {
         self.questions.insert(id.into(), question);
+        self
+    }
+
+    /// The same ask, booked under `site`.
+    pub fn site(mut self, site: &'static str) -> Ask {
+        self.site = Some(site);
         self
     }
 }
@@ -320,21 +333,24 @@ pub struct Judgment {
     /// and deciding whether to trust a model is the only thing that ledger is
     /// for. Falls back to the requested id on a wire that reports nothing.
     pub model: Option<String>,
+    /// THE TIME OF THE REQUEST THIS JUDGMENT CAME FROM — its own, where the
+    /// wire makes one request per question (chat, predict), and the one
+    /// request's where it answered several at once (`fanned` > 1). Never the
+    /// whole ask's: a chat host asked three questions of a 20 s model took
+    /// 20 s for each, not 60.
     pub latency_ms: u64,
     /// BILLABLE INPUT TOKENS for the request this judgment came from, where
-    /// the provider reports them. Recorded per judgment because a decision
-    /// port's cost is invisible otherwise: these calls do not go through the
-    /// metered relay (a decision is not a conversation) and so never reach the
-    /// token ledger. Without this an operator who switches five sites on has
-    /// no way to find out what that cost.
+    /// the provider reports them — the decision census's per-site figure.
+    /// The token ledger books the same request once, as its own row
+    /// (`meter.rs`), whatever this says.
     ///
-    /// On a fan-out the whole request's usage is attributed to EVERY judgment
-    /// it answered, because the request is what was billed and splitting it
-    /// per question would invent a number. `fanned` says how many answers
-    /// shared it, so a reader can divide.
+    /// When one request answered several questions its usage is attributed
+    /// to EVERY judgment it answered, because the request is what was billed
+    /// and splitting it per question would invent a number. `fanned` says how
+    /// many answers shared it, so a reader can divide.
     pub tokens_in: Option<u32>,
     pub tokens_out: Option<u32>,
-    /// How many judgments this one request answered.
+    /// How many judgments the request this one came from answered.
     pub fanned: u32,
 }
 
@@ -450,15 +466,18 @@ impl NoAnswer {
 
 // ── Asking ───────────────────────────────────────────────────────────────────
 
-/// Ask one question and take the judgment. The common case; `decide` is the
-/// fan-out.
+/// Ask one question and take the judgment, booked under `site`. The common
+/// case; `decide` is the fan-out.
 pub async fn ask_one(
     state: &AppState,
     http: &HttpFetch,
+    site: &'static str,
     subject: Value,
     question: Question,
 ) -> Option<Judgment> {
-    measure_one(state, http, subject, question).await.answer()
+    measure_one(state, http, site, subject, question)
+        .await
+        .answer()
 }
 
 /// What a MEASURING site got back — the one distinction `decide`'s `Option`
@@ -516,14 +535,15 @@ pub async fn measure(
     Measured::Asked(decide_with(state, http, &s, ask).await.ok())
 }
 
-/// `measure`, one question.
+/// `measure`, one question, booked under `site`.
 pub async fn measure_one(
     state: &AppState,
     http: &HttpFetch,
+    site: &'static str,
     subject: Value,
     question: Question,
 ) -> Measured<Judgment> {
-    let ask = Ask::new(subject).q("q", question);
+    let ask = Ask::new(subject).site(site).q("q", question);
     measure(state, http, &ask)
         .await
         .and_then(|mut m| m.remove("q"))

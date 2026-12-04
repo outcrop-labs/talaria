@@ -19,9 +19,19 @@
   import StatStripSkeleton from './StatStripSkeleton.svelte'
   import { table } from './grammar'
   import UnpricedPanel from './UnpricedPanel.svelte'
+  import {
+    decisionCostLabel,
+    decisionFeatureName,
+    decisionHostName,
+    decisionLines,
+    decisionUnpricedWhy,
+    decisionsSummary,
+  } from './decisions'
 
   // The token ledger: every agent generation (1:1 chat + channel replies) lands in
-  // usage_events, as real gateway-reported counts or char-based estimates (~).
+  // usage_events, as real gateway-reported counts or char-based estimates (~),
+  // and so does every decision request (source 'decision'), shown as its own
+  // group.
   const costQuery = useCost()
   // Admins get the unpriced list, whose rows open each model's provider on
   // Models, where the fix is theirs to make; everyone else keeps the note.
@@ -31,6 +41,13 @@
   const t = $derived(data?.totals)
   // By total tokens, largest first.
   const perAgent = $derived([...(data?.perAgent ?? [])].sort((a, b) => b.prompt + b.completion - (a.prompt + a.completion)))
+  // The agents' own generations: the decision calls in the 30-day total are
+  // their own group below, never an agent's.
+  const agentGenerations = $derived(perAgent.reduce((n, a) => n + a.generations, 0))
+  // Every decision request, by site, host and model (GET /api/cost
+  // `decisions`): in every total above, and against no LLM budget.
+  const decisions = $derived(data?.decisions)
+  const decisionRows = $derived(decisionLines(decisions))
   const perDay = $derived(data?.perDay ?? [])
   // "~" when the window is dominated by estimates rather than reported usage.
   const approx = $derived((t?.estimatedShare ?? 0) > 0.5 ? '~' : '')
@@ -132,7 +149,7 @@
 
         <SettingsSection
           title="Cost by agent"
-          description={`Tokens and spend per agent in the last 30 days, across ${(t?.month.generations ?? 0).toLocaleString('en-US')} generations.`}
+          description={`Tokens and spend per agent in the last 30 days, across ${agentGenerations.toLocaleString('en-US')} generations.`}
         >
           <SettingsGroup>
             <div class="overflow-x-auto">
@@ -181,6 +198,53 @@
             </ul>
           {/if}
         </SettingsSection>
+
+        {#if decisions && decisionRows.length > 0}
+          <!-- DECISIONS: the decision port's own calls, which never run as an
+               agent's turn. One row per request a host was sent, priced as
+               every call is, and counted against no LLM budget (the owner's
+               call: metered, not capped). -->
+          <SettingsSection
+            title="Decisions"
+            description={decisionsSummary(decisions)}
+            info="One count per request a decision host was sent: a host that answers several questions at once makes one, and a chat model asked three questions makes three. Priced as every call is: $0 on your own hardware, the charge the provider puts on its reply, or a Language-models provider's price for a pick on Your language models. A decision host whose replies carry no charge stays unpriced, because no price can be set for it."
+          >
+            <SettingsGroup>
+              <div class="overflow-x-auto">
+                <table class={table.root}>
+                  <thead>
+                    <tr>
+                      <th class={table.th}>Used by</th>
+                      <th class={table.th}>Host</th>
+                      <th class={table.th}>Model</th>
+                      <th class={cn(table.th, table.num)}>Requests</th>
+                      <th class={cn(table.th, table.num)}>Tokens</th>
+                      <th class={cn(table.th, table.num)}>Median</th>
+                      <th class={cn(table.th, table.num)}>Cost</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {#each decisionRows as d (`${d.feature}\u0000${d.host}\u0000${d.provider}\u0000${d.endpoint ?? ''}\u0000${d.llmModel ?? ''}\u0000${d.endpointClass ?? ''}`)}
+                      <tr class={table.tr}>
+                        <td class={cn(table.td, 'font-medium')}>{decisionFeatureName(d)}</td>
+                        <td class={cn(table.td, 'text-muted')}>{decisionHostName(d)}</td>
+                        <td class={table.td}>
+                          {#if d.llmModel}<span class="font-mono text-xs" title={d.llmModel}>{d.llmModel}</span>{:else}<span class="text-muted">—</span>{/if}
+                        </td>
+                        <td class={cn(table.td, table.num, 'text-muted')}>{d.calls.toLocaleString('en-US')}</td>
+                        <td class={cn(table.td, table.num)} title={`${formatTokens(d.inputTokens)} in · ${formatTokens(d.outputTokens)} out`}>
+                          {formatTokens(d.inputTokens + d.outputTokens)}
+                        </td>
+                        <td class={cn(table.td, table.num, 'text-muted')}>{d.medianMs === null ? '—' : `${d.medianMs.toLocaleString('en-US')} ms`}</td>
+                        <td class={cn(table.td, table.num, 'font-medium')} title={decisionUnpricedWhy(d)}>{decisionCostLabel(d)}</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            </SettingsGroup>
+          </SettingsSection>
+        {/if}
 
         {#if isAdmin}<UnpricedPanel />{/if}
       {/if}

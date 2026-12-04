@@ -5,7 +5,17 @@
   import SettingsGroup from '@/components/settings/SettingsGroup.svelte'
   import SettingsRow from '@/components/settings/SettingsRow.svelte'
   import SettingsSection from '@/components/settings/SettingsSection.svelte'
-  import { UNPRICED_ANCHOR, canFix, endpointLabel, reasonMeta, suggestionLabel, tokensLine, useUnpriced, type UnpricedModel } from '@/components/models/pricing'
+  import {
+    UNPRICED_ANCHOR,
+    canFix,
+    endpointLabel,
+    reasonMeta,
+    suggestionLabel,
+    tokensLine,
+    unpricedSource,
+    useUnpriced,
+    type UnpricedModel,
+  } from '@/components/models/pricing'
   import { endpointHref } from '@/components/models/provider-link'
   import { relativeTime } from '@/lib/fleet'
   import { formatTokens } from '@/lib/format'
@@ -17,6 +27,11 @@
   // the rest of its models' pricing. Each row opens that dialog at the model
   // (`/models?endpoint=<name>&model=<id>`): the provider of that name, or,
   // for history under a provider that is gone, Removed providers there.
+  //
+  // A DECISION HOST'S ROW OPENS NOTHING. Only the charge on the host's own
+  // reply prices its calls, so no page can fix it: the row names the host,
+  // says why in the api's words, and offers no link that would send an admin
+  // somewhere with nothing to do.
   const query = useUnpriced(true)
   const data = $derived(query.data)
   const unpriced = $derived(data?.unpriced ?? [])
@@ -48,7 +63,7 @@
   {:else if unpriced.length > 0}
     <SettingsSection
       title="Unpriced models"
-      description="Cloud models used in the last 30 days that have no price, so their spend is missing. Each one is priced on its provider."
+      description="Cloud models used in the last 30 days that have no price, so their spend is missing. Each one is priced on its provider, except a decision host's."
       info="Cloud usage with no provider-reported charge, no published price and no pricing of yours. Open a row to price it on its provider, on Models › Language models: set a price, mark it included in a plan (priced at $0 and labeled), or retry the lookup. Each fix re-prices that model's past calls."
     >
       <SettingsGroup>
@@ -57,26 +72,26 @@
           <div data-testid="unpriced-row">
             <SettingsRow
               openHref={canFix(m) ? endpointHref(m.endpoint, m.model) : undefined}
-              openLabel={`Price ${m.model} on ${endpointLabel(m.endpoint)}`}
+              openLabel={canFix(m) ? `Price ${m.model} on ${endpointLabel(m.endpoint)}` : undefined}
             >
               {#snippet label()}
                 {#if m.model}<span class="font-mono text-xs font-normal" title={m.model}>{m.model}</span>{:else}No model id{/if}
               {/snippet}
               {#snippet meta()}
-                <span class="shrink-0 font-mono text-xs text-muted">{endpointLabel(m.endpoint)}</span>
+                <span class="shrink-0 font-mono text-xs text-muted">{unpricedSource(m)}</span>
                 <Chip tone={reason.tone}>{sentence(reason.label)}</Chip>
               {/snippet}
               {#snippet hint()}
                 <p>
                   {m.reason.text}{#if m.reason.checkedAt}, checked {relativeTime(m.reason.checkedAt)}{/if}
                 </p>
-                <p class="tabular-nums">{formatTokens(m.tokens)} tokens ({tokensLine(m)}) in {m.generations.toLocaleString('en-US')} calls</p>
+                <p class="tabular-nums">{formatTokens(m.tokens)} tokens ({tokensLine(m)}) in {m.generations.toLocaleString('en-US')} {m.generations === 1 ? 'call' : 'calls'}</p>
                 {#if m.suggestion}
                   <p>
                     Suggested: the rate of <span class="font-mono text-xs">{m.suggestion.matchedId}</span>, {suggestionLabel(m.suggestion)}
                   </p>
                 {/if}
-                {#if !canFix(m)}
+                {#if m.model === ''}
                   <p>A call booked without a model id cannot be priced. These rows leave the 30-day window on their own.</p>
                 {/if}
               {/snippet}

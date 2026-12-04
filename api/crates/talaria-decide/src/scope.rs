@@ -61,6 +61,7 @@ pub async fn judge_crisp(
     measure_one(
         state,
         http,
+        SITE,
         serde_json::json!({
             "ask": question,
             // MODE-RELATIVE, and this is the field that makes the question
@@ -88,7 +89,9 @@ pub fn baseline_of(crisp: bool) -> String {
 /// both halves ready to record. Separate from `judge_crisp` so a caller that
 /// already holds an `Ask` is not forced to rebuild it.
 pub fn ask_for(question: &str, mode: &str) -> Ask {
-    Ask::new(serde_json::json!({ "ask": question, "depth": mode })).q(
+    Ask::new(serde_json::json!({ "ask": question, "depth": mode }))
+        .site(SITE)
+        .q(
         "crisp",
         Question::noul_meaning(
             "Can the `ask` below be researched as written at the stated `depth`, without someone clarifying it first?",

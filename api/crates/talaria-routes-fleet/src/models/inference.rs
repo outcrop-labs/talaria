@@ -108,12 +108,14 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
         Err(e) => return Ok(internal("[inference] generating read failed", e)),
     };
     // `lastAt` serializes Date-style: UTC with exactly three fraction digits.
+    // An agent list: a decision call (source 'decision', booked under its
+    // site) is not an agent's, and is counted on the Cost tab instead.
     let last_hour: Vec<(String, i32, i64, String)> = match sqlx::query_as(
         "select agent_model as \"agentModel\", count(*)::int as generations, \
                 coalesce(sum(prompt_tokens + completion_tokens), 0)::bigint as tokens, \
                 to_char(max(created_at) at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') as \"lastAt\" \
          from usage_events \
-         where created_at > now() - interval '1 hour' \
+         where created_at > now() - interval '1 hour' and source <> 'decision' \
          group by 1 order by tokens desc limit 20",
     )
     .fetch_all(pg)

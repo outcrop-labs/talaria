@@ -41,7 +41,7 @@ use crate::support::{call_json, live_app_state};
 
 const PREFIX: &str = "decide-hosts-live";
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The settings rows these tests write.
 const ROWS: [&str; 3] = ["decide_config", "decide_probe", "decide_catalog"];
@@ -49,7 +49,7 @@ const ROWS: [&str; 3] = ["decide_config", "decide_probe", "decide_catalog"];
 // ── The stand-in ─────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
-struct Seen {
+pub(crate) struct Seen {
     method: String,
     path: String,
     auth: Option<String>,
@@ -57,20 +57,20 @@ struct Seen {
 }
 
 #[derive(Clone)]
-struct StandIn {
-    base: String,
+pub(crate) struct StandIn {
+    pub(crate) base: String,
     seen: Arc<Mutex<Vec<Seen>>>,
     /// What every POST is answered with: status, body, delay.
     reply: Arc<Mutex<(u16, String, u64)>>,
 }
 
 impl StandIn {
-    fn answer(&self, status: u16, body: &str, delay_ms: u64) {
+    pub(crate) fn answer(&self, status: u16, body: &str, delay_ms: u64) {
         *self.reply.lock().unwrap() = (status, body.to_string(), delay_ms);
     }
 
     /// The POSTs to `path` — the only requests a test reads.
-    fn posts(&self, path: &str) -> Vec<Seen> {
+    pub(crate) fn posts(&self, path: &str) -> Vec<Seen> {
         self.seen
             .lock()
             .unwrap()
@@ -82,7 +82,7 @@ impl StandIn {
 }
 
 /// HTTP/1.1, one request per connection.
-async fn stand_in() -> StandIn {
+pub(crate) async fn stand_in() -> StandIn {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
@@ -175,7 +175,7 @@ fn fixture(path: &str) -> String {
 
 // ── The instance ─────────────────────────────────────────────────────────────
 
-async fn snapshot(pg: &PgPool) -> Vec<(&'static str, Option<Value>)> {
+pub(crate) async fn snapshot(pg: &PgPool) -> Vec<(&'static str, Option<Value>)> {
     let mut out = Vec::new();
     for key in ROWS {
         out.push((
@@ -188,7 +188,7 @@ async fn snapshot(pg: &PgPool) -> Vec<(&'static str, Option<Value>)> {
     out
 }
 
-async fn restore(pg: &PgPool, saved: Vec<(&'static str, Option<Value>)>) {
+pub(crate) async fn restore(pg: &PgPool, saved: Vec<(&'static str, Option<Value>)>) {
     for (key, v) in saved {
         match v {
             Some(v) => talaria_settings::set_setting(pg, key, &v)
@@ -206,7 +206,26 @@ async fn restore(pg: &PgPool, saved: Vec<(&'static str, Option<Value>)>) {
     }
 }
 
-async fn cleanup(pg: &PgPool) {
+pub(crate) async fn cleanup(pg: &PgPool) {
+    // The ledger rows these tests' decision calls booked: under an endpoint
+    // of ours (a pick on Your language models) or a `Live …` host's id. Their
+    // writes are detached, so each test's own cleanup also takes the last
+    // test's stragglers.
+    sqlx::query(
+        "delete from usage_events where source = 'decision' \
+           and (endpoint like $1 or starts_with(endpoint, 'decide:live-'))",
+    )
+    .bind(format!("{PREFIX}-%"))
+    .execute(pg)
+    .await
+    .unwrap();
+    // A price an admin set on one of our endpoints' models (the metering
+    // test's "included in a plan").
+    sqlx::query("delete from model_price_overrides where endpoint like $1")
+        .bind(format!("{PREFIX}-%"))
+        .execute(pg)
+        .await
+        .unwrap();
     sqlx::query(
         "delete from audit_log where target_type = 'endpoint' and target_id in \
          (select id::text from llm_endpoints where name like $1)",
@@ -229,7 +248,7 @@ async fn cleanup(pg: &PgPool) {
 }
 
 /// An admin with a session minted the way the auth routes mint one.
-async fn minted_admin(state: &AppState) -> String {
+pub(crate) async fn minted_admin(state: &AppState) -> String {
     let sub = format!("{PREFIX}:{}", uuid::Uuid::new_v4());
     let (id,): (String,) =
         sqlx::query_as("insert into users (sub, role) values ($1, 'admin') returning id::text")
@@ -253,7 +272,7 @@ async fn minted_admin(state: &AppState) -> String {
 }
 
 /// One Language-models endpoint, its key sealed the way the registry seals it.
-async fn endpoint(
+pub(crate) async fn endpoint(
     state: &AppState,
     provider: &str,
     base: &str,
@@ -280,7 +299,7 @@ async fn endpoint(
     (id, name)
 }
 
-async fn admin(
+pub(crate) async fn admin(
     state: &AppState,
     cookie: &str,
     method: &str,
@@ -291,7 +310,7 @@ async fn admin(
 }
 
 /// Add a host through the route, answering its id.
-async fn add_host(state: &AppState, cookie: &str, body: Value) -> String {
+pub(crate) async fn add_host(state: &AppState, cookie: &str, body: Value) -> String {
     let (status, got) = admin(state, cookie, "POST", "/api/admin/decide/hosts", Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{got}");
     got["host"]["id"]
@@ -300,7 +319,7 @@ async fn add_host(state: &AppState, cookie: &str, body: Value) -> String {
         .to_string()
 }
 
-async fn pick(state: &AppState, cookie: &str, pick: Value) {
+pub(crate) async fn pick(state: &AppState, cookie: &str, pick: Value) {
     let (status, got) = admin(
         state,
         cookie,
@@ -323,12 +342,12 @@ async fn host_view(state: &AppState, cookie: &str, id: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn label() -> String {
+pub(crate) fn label() -> String {
     format!("Live {}", &uuid::Uuid::new_v4().simple().to_string()[..8])
 }
 
 /// A System One reply answering the Test's three questions.
-const PROBE_ANSWERS: &str = r#"{"model":"stand-in-1","answers":{"noul":{"type":"noul","noul":0.96},"choice":{"type":"choice","choice":"billing","probabilities":{"billing":0.9,"technical":0.05,"sales":0.05},"confidence":0.9},"score":{"type":"score","score":1.8,"probabilities":{"0":0.05,"1":0.1,"2":0.85},"confidence":0.85}},"usage":{"input_tokens":40,"output_tokens":6}}"#;
+pub(crate) const PROBE_ANSWERS: &str = r#"{"model":"stand-in-1","answers":{"noul":{"type":"noul","noul":0.96},"choice":{"type":"choice","choice":"billing","probabilities":{"billing":0.9,"technical":0.05,"sales":0.05},"confidence":0.9},"score":{"type":"score","score":1.8,"probabilities":{"0":0.05,"1":0.1,"2":0.85},"confidence":0.85}},"usage":{"input_tokens":40,"output_tokens":6}}"#;
 
 // ── The tests ────────────────────────────────────────────────────────────────
 
