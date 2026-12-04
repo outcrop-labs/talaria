@@ -585,7 +585,9 @@ pub fn decision_host_of(endpoint: &str) -> (String, Option<String>) {
 /// per-agent, per-day and the Decisions group — the Observability cost page's
 /// whole read. The ten aggregates are independent and run concurrently
 /// (alerts + /cost call it on every load). Decision rows count in every
-/// total; the per-agent table leaves them to their own group.
+/// token and dollar total, never as a generation (a decision request is not
+/// one, wherever generations are counted); the per-agent table leaves them
+/// to their own group.
 pub async fn cost_overview(pg: &PgPool) -> Result<CostOverview, sqlx::Error> {
     let priced = priced();
     // AssertSqlSafe everywhere below: each string interpolates only the
@@ -597,7 +599,7 @@ pub async fn cost_overview(pg: &PgPool) -> Result<CostOverview, sqlx::Error> {
              select coalesce(sum(prompt_tokens),0)::int as prompt, \
                     coalesce(sum(completion_tokens),0)::int as completion, \
                     coalesce(sum(cache_write_tokens + cache_read_tokens),0)::int as cache, \
-                    count(*)::int as generations, \
+                    count(*) filter (where source <> '{DECISION_SOURCE}')::int as generations, \
                     coalesce(sum(cost), 0)::float8 as cost \
              from priced where created_at > now() - make_interval(days => $1)"
         );
@@ -2252,16 +2254,29 @@ mod live_db {
                 (g + i64::from(d.generations), t + i64::from(d.prompt))
             })
         };
-        let before = days(&cost_overview(&pg).await.expect("the overview"));
+        // The day, week and month totals' generations, which the cost
+        // alerts read as the agents' own.
+        let windows = |o: &CostOverview| {
+            [&o.totals.today, &o.totals.week, &o.totals.month].map(|w| i64::from(w.generations))
+        };
+        let o = cost_overview(&pg).await.expect("the overview");
+        let (before, before_windows) = (days(&o), windows(&o));
         for _ in 0..60 {
             book_decision(&pg, &a, 50_000).await;
         }
-        let after = days(&cost_overview(&pg).await.expect("the overview"));
+        let o = cost_overview(&pg).await.expect("the overview");
+        let (after, after_windows) = (days(&o), windows(&o));
         cleanup(&pg, &a).await;
         assert!(
             after.0 - before.0 < 60,
             "decision requests counted as generations: {before:?} → {after:?}"
         );
+        for (b, a) in before_windows.iter().zip(after_windows) {
+            assert!(
+                a - b < 60,
+                "a window counted decision requests as generations: {before_windows:?} → {after_windows:?}"
+            );
+        }
         assert!(
             after.1 - before.1 > 30 * 50_000,
             "the day's tokens lost the decision rows: {before:?} → {after:?}"

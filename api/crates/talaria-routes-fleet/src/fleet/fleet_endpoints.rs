@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use talaria_api_facades::gateway::provider::migrate_env_keys_to_cipher;
 use talaria_api_facades::gateway::registry::{create_endpoint, list_endpoints_wire};
+use talaria_api_facades::gateway::usage::DECISION_PREFIX;
 use talaria_audit::{AuditEntry, log_audit};
 use talaria_body::{
     js_numberify, optional_max_string_member, optional_string_array_member, parse, string_member,
@@ -121,6 +122,14 @@ struct Validated {
 /// modelPrices an {in,out} record.
 fn validate(obj: &serde_json::Map<String, Value>) -> Result<Validated, String> {
     let name = string_member(obj, "name", 2, 60)?;
+    // The ledger books a decision host's calls under `decide:<host>`; an
+    // endpoint named into that space would have its own calls read as a
+    // decision host's — never priceable, and out of the unpriced alert.
+    if name.starts_with(DECISION_PREFIX) {
+        return Err(format!(
+            "A provider's name cannot start with \"{DECISION_PREFIX}\": usage records decision hosts under it."
+        ));
+    }
     let provider = string_member(obj, "provider", 2, 40)?;
     // baseUrl — url, ≤300, nullish: absent and null both map to null.
     let base_url = match obj.get("baseUrl") {
@@ -215,4 +224,24 @@ pub(crate) fn price_record(v: &Value, key_max: usize) -> Result<Value, String> {
         out.insert(k.clone(), Value::Object(shaped));
     }
     Ok(Value::Object(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_provider_named_into_the_decision_hosts_ledger_space_is_refused() {
+        let body = |name: &str| json!({"name": name, "provider": "custom", "class": "cloud"});
+        let refused = validate(body("decide:lab").as_object().unwrap()).err();
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|e| e.contains("\"decide:\"")),
+            "{refused:?}"
+        );
+        // Only the ledger's own prefix: a name that merely starts alike is fine.
+        assert!(validate(body("decider lab").as_object().unwrap()).is_ok());
+        assert!(validate(body("Decide: lab").as_object().unwrap()).is_ok());
+    }
 }

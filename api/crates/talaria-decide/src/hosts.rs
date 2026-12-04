@@ -458,28 +458,45 @@ pub struct Target {
 
 /// LOCAL OR CLOUD BY ADDRESS — the rule Language models infers an
 /// endpoint's class by (`inferClass`, ui/src/lib/models.ts), so a host and
-/// the provider at the same address are filed alike: localhost, a loopback
-/// or private IPv4 address, or a bare name with no dot is your own network;
-/// anything else is a cloud. Pure.
+/// the provider at the same address are filed alike. Your own network is an
+/// address that cannot be anyone else's: a loopback, private or link-local
+/// IP literal, `localhost`, a name under a suffix reserved for private use
+/// (`.localhost`, `.local`, `.internal`, `.home.arpa`), or a bare name with
+/// no dot. Anything else is a cloud — `10.0.0.5.example.com` is a public
+/// name whatever it starts with. Pure.
 pub fn infer_class(url: &str) -> &'static str {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
         .unwrap_or(url);
-    let host = rest.split(['/', ':']).next().unwrap_or("");
-    let private_172 = host
-        .strip_prefix("172.")
-        .and_then(|r| r.split('.').next())
-        .and_then(|o| o.parse::<u8>().ok())
-        .is_some_and(|o| (16..=31).contains(&o));
-    let local = host == "localhost"
-        || host.starts_with("localhost.")
-        || host.starts_with("127.")
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || private_172
-        || !host.contains('.');
-    if local { "local" } else { "cloud" }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    // An IPv6 literal is bracketed; any other host ends at its port.
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if own_network(&host) { "local" } else { "cloud" }
+}
+
+/// The suffixes reserved for names that resolve only inside a network:
+/// RFC 6761 `.localhost`, mDNS `.local` (RFC 6762), ICANN's `.internal`, and
+/// RFC 8375 `.home.arpa`.
+const PRIVATE_SUFFIXES: [&str; 4] = [".localhost", ".local", ".internal", ".home.arpa"];
+
+fn own_network(host: &str) -> bool {
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local();
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        let first = ip.segments()[0];
+        // Loopback, unique-local (fc00::/7) or link-local (fe80::/10).
+        return ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80;
+    }
+    host == "localhost"
+        || PRIVATE_SUFFIXES.iter().any(|s| host.ends_with(s))
+        || (!host.is_empty() && !host.contains('.'))
 }
 
 /// An added host's class, AS THE LEDGER PRICES IT: a Cloud preset is a cloud
@@ -1917,8 +1934,9 @@ mod tests {
 
     #[test]
     fn a_host_is_local_or_cloud_by_the_rule_language_models_files_an_endpoint_by() {
-        // inferClass (ui/src/lib/models.ts): your own network is $0 in the
-        // ledger; anything else is a cloud a price must come from.
+        // inferClass (ui/src/lib/models.ts) holds the same table: your own
+        // network is $0 in the ledger; anything else is a cloud a price must
+        // come from.
         for local in [
             "http://localhost:1234/v1/systemone",
             "http://127.0.0.1:8080/predict",
@@ -1926,7 +1944,17 @@ mod tests {
             "http://192.168.1.20:1234",
             "http://172.16.0.2/v1",
             "http://172.31.255.1/v1",
+            "http://169.254.10.1/v1",
             "http://tei:8080/predict",
+            "http://gpu-box.local:8000/v1",
+            "http://host.docker.internal:1234",
+            "http://nas.home.arpa/v1",
+            "http://studio.localhost:1234",
+            "http://[::1]:1234/v1",
+            "http://[fd12:3456::1]/v1",
+            "http://[fe80::1]/v1",
+            "http://user:pw@192.168.1.2/v1",
+            "http://GPU-BOX.LOCAL./v1",
         ] {
             assert_eq!(infer_class(local), "local", "{local}");
         }
@@ -1935,6 +1963,13 @@ mod tests {
             "https://lmstudio.example.com/api/v1",
             "http://172.32.0.1/v1",
             "http://8.8.8.8/v1",
+            // Public names that only look private at the front.
+            "http://10.0.0.5.example.com/v1",
+            "http://127.evil.example/v1",
+            "http://localhost.example.com/v1",
+            "http://192.168.1.300/v1",
+            "http://[2001:db8::1]/v1",
+            "http://192.168.1.2@decide.example.com/v1",
         ] {
             assert_eq!(infer_class(cloud), "cloud", "{cloud}");
         }
