@@ -35,6 +35,11 @@ use talaria_error::{house_error, object_or_400};
 use talaria_session::{actor_of, require_admin};
 use talaria_state::AppState;
 
+/// A 400 with this route's own sentence.
+fn bad(msg: &str) -> Response {
+    house_error(StatusCode::BAD_REQUEST, msg)
+}
+
 /// A host id a path can name: an added host's slug, or the built-in host.
 /// Anything else is a 404 before any read.
 pub(crate) fn path_host(id: &str) -> Option<&str> {
@@ -160,40 +165,38 @@ pub async fn post(
     let user = require_admin(&state, &headers).await?;
     let parsed = parse(&body);
     let obj = object_or_400(&parsed)?;
-    let bad =
-        |msg: &str| -> Result<Response, Response> { Ok(house_error(StatusCode::BAD_REQUEST, msg)) };
 
     let presets = addable_presets();
     let preset = match enum_member(obj, "preset", &presets) {
         Ok(v) => v,
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let Some(meta) = meta_of(&preset) else {
-        return bad("unknown preset");
+        return Ok(bad("unknown preset"));
     };
     let label = match present_nullable_max_string_member(obj, "label", 60).map(trimmed) {
         Ok(v) => v.flatten().unwrap_or_else(|| meta.label.to_string()),
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let url = match present_nullable_max_string_member(obj, "url", 500).map(trimmed) {
         Ok(v) => v.flatten(),
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let wire = match optional_enum_member(obj, "wire", &ALL_WIRES) {
         Ok(v) => v,
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let path = match present_nullable_max_string_member(obj, "path", 200).map(trimmed) {
         Ok(v) => v.flatten(),
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let api_key = match present_nullable_max_string_member(obj, "apiKey", 500).map(trimmed) {
         Ok(v) => v.flatten(),
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let key_from = match optional_uuid_member(obj, "keyFrom") {
         Ok(v) => v.map(|k| k.to_ascii_lowercase()),
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let eps = list_endpoints(&state.pg).await.unwrap_or_default();
     let host = match new_host(
@@ -207,7 +210,7 @@ pub async fn post(
         &eps,
     ) {
         Ok(h) => h,
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     // Seal BEFORE the row is touched.
     let sealed = match &api_key {
@@ -245,7 +248,7 @@ pub async fn post(
     .await;
     let (id, s) = match written {
         Ok(done) => done,
-        Err(UpdateError::Refused(msg)) => return bad(&msg),
+        Err(UpdateError::Refused(msg)) => return Ok(bad(&msg)),
         Err(UpdateError::Db(e)) => {
             return Ok(talaria_error::internal(
                 "[admin] decide host write failed",

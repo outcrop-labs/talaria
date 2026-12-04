@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use talaria_gateway::params::now_ms;
 use talaria_gateway::provider::{CatalogModel, quote_refusal};
 use talaria_gateway::registry::list_endpoints;
-use talaria_gateway::settings::{get_setting, update_setting_locked};
+use talaria_gateway::settings::{get_setting, get_setting_hot, update_setting_locked};
 use talaria_retrieval_http::HttpFetch;
 use talaria_state::AppState;
 
@@ -253,6 +253,22 @@ pub async fn cached(pg: &sqlx::PgPool) -> Map<String, Value> {
         Value::Object(m) => m,
         _ => Map::new(),
     }
+}
+
+/// THE ROUTE A HOST'S CACHED CATALOG STATES FOR ONE MODEL, read on the
+/// dispatch path — through the settings serve window, which every writer of
+/// this row drops (`update_setting_locked`).
+pub async fn cached_route(pg: &sqlx::PgPool, host: &str, model: &str) -> Option<String> {
+    get_setting_hot(pg, CATALOG_KEY, json!({}))
+        .await
+        .get(host)?
+        .get("models")?
+        .as_array()?
+        .iter()
+        .find(|m| m.get("id").and_then(Value::as_str) == Some(model))?
+        .get("route")?
+        .as_str()
+        .map(String::from)
 }
 
 async fn write_entry(pg: &sqlx::PgPool, id: &str, entry: Option<Value>) {

@@ -27,6 +27,11 @@ use talaria_state::AppState;
 
 use super::admin_decide_hosts::{path_host, trimmed};
 
+/// A 400 with this route's own sentence.
+fn bad(msg: &str) -> Response {
+    house_error(StatusCode::BAD_REQUEST, msg)
+}
+
 pub async fn post(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -39,25 +44,27 @@ pub async fn post(
     };
     let parsed = parse(&body);
     let obj = object_or_400(&parsed)?;
-    let bad =
-        |msg: &str| -> Result<Response, Response> { Ok(house_error(StatusCode::BAD_REQUEST, msg)) };
     let model = match present_nullable_max_string_member(obj, "model", 200).map(trimmed) {
         Ok(v) => v.flatten(),
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let endpoint = match optional_uuid_member(obj, "endpoint") {
         Ok(v) => v.map(|e| e.to_ascii_lowercase()),
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let s = decide::get_state(&state.pg).await;
     if id != BUILTIN_HOST && !s.hosts.contains_key(&id) {
         return Ok(house_error(StatusCode::NOT_FOUND, "not found"));
     }
     if id == BUILTIN_HOST && (endpoint.is_none() || model.is_none()) {
-        return bad("Name the Language-models endpoint (endpoint) and its model (model) to test.");
+        return Ok(bad(
+            "Name the Language-models endpoint (endpoint) and its model (model) to test.",
+        ));
     }
     if id != BUILTIN_HOST && endpoint.is_some() {
-        return bad("Only a model on Your language models names an endpoint.");
+        return Ok(bad(
+            "Only a model on Your language models names an endpoint.",
+        ));
     }
     let pick = Pick {
         host: id.clone(),

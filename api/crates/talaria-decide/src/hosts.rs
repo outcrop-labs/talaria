@@ -32,8 +32,8 @@ use talaria_state::AppState;
 
 use crate::NoAnswer;
 use crate::config::{
-    BUILTIN_HOST, DecideProviderMeta, DecideState, Host, KeyNeed, Pick, WIRE_CHAT, host_wire,
-    meta_of, update_state, wire_path,
+    BUILTIN_HOST, CatalogRead, DecideProviderMeta, DecideState, Host, KeyNeed, Pick, WIRE_CHAT,
+    host_wire, meta_of, update_state, wire_path,
 };
 
 /// The sentence a pick on a removed host answers with.
@@ -299,6 +299,33 @@ pub fn route_of(host: &Host, meta: &DecideProviderMeta, wire: &str) -> String {
     meta.path.to_string()
 }
 
+/// The member a preset's catalog names a per-model route in, if it names one.
+pub fn catalog_route_field(meta: &DecideProviderMeta) -> Option<&'static str> {
+    match meta.catalog?.read {
+        CatalogRead::List { route_field, .. } => route_field,
+        CatalogRead::TeiInfo => None,
+    }
+}
+
+/// A catalog-stated route, against the host's base: an absolute URL as it
+/// is, a path against the base's ORIGIN (OpenRouter states
+/// `/api/alpha/decisions` while its chat base is `/api/v1`).
+pub fn resolve_route(base: &str, route: &str) -> String {
+    let route = route.trim();
+    if route.starts_with("http://") || route.starts_with("https://") {
+        return route.to_string();
+    }
+    let base = base.trim();
+    let origin = match base.find("://") {
+        Some(i) => match base[i + 3..].find('/') {
+            Some(j) => &base[..i + 3 + j],
+            None => base,
+        },
+        None => base,
+    };
+    join(origin, route)
+}
+
 /// THE DOCUMENTED `top_logprobs` CEILINGS, by the host a chat request goes
 /// to. Each one prevents a documented refusal, so it applies to every pick,
 /// legacy rows included: Hugging Face's router and Fireworks (its deployment
@@ -378,7 +405,17 @@ pub async fn target(state: &AppState, s: &DecideState, pick: &Pick) -> Result<Ta
     if meta.needs_model && model.is_none() {
         return Err(NoAnswer::NotConfigured);
     }
-    let url = join(&base, &route_of(host, meta, wire));
+    // A ROUTE THE CATALOG STATES FOR THIS MODEL wins over the preset's: a
+    // router can serve one model on one route and the next on another. Read
+    // only for a preset whose catalog states routes at all.
+    let stated = match (catalog_route_field(meta), model.as_deref()) {
+        (Some(_), Some(m)) => crate::catalog::cached_route(&state.pg, &pick.host, m).await,
+        _ => None,
+    };
+    let url = match stated {
+        Some(route) => resolve_route(&base, &route),
+        None => join(&base, &route_of(host, meta, wire)),
+    };
     let (key, provider_prefs) = host_key(state, s, &pick.host, host, meta).await?;
     if key.is_none() && meta.key == KeyNeed::Required {
         return Err(NoAnswer::Unusable(format!(
@@ -727,6 +764,39 @@ mod tests {
         let mut ts2 = ts.clone();
         ts2.path = Some("/elsewhere".into());
         assert_eq!(route_of(&ts2, typesafe, WIRE_SYSTEMONE), "/v1/systemone");
+    }
+
+    #[test]
+    fn a_route_the_catalog_states_is_resolved_against_the_hosts_origin() {
+        for (base, route, want) in [
+            (
+                "https://openrouter.ai/api/v1",
+                "/api/alpha/decisions",
+                "https://openrouter.ai/api/alpha/decisions",
+            ),
+            (
+                "https://openrouter.ai",
+                "/api/alpha/decisions",
+                "https://openrouter.ai/api/alpha/decisions",
+            ),
+            (
+                "http://127.0.0.1:8080/v1/",
+                "v1/decisions",
+                "http://127.0.0.1:8080/v1/decisions",
+            ),
+            (
+                "https://a.example",
+                "https://b.example/x",
+                "https://b.example/x",
+            ),
+        ] {
+            assert_eq!(resolve_route(base, route), want, "{base} + {route}");
+        }
+        // No preset in this build states routes in its catalog; the field is
+        // read only where one does.
+        for p in crate::config::DECIDE_PROVIDERS {
+            assert_eq!(catalog_route_field(p), None, "{}", p.id);
+        }
     }
 
     #[test]

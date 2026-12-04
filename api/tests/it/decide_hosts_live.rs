@@ -731,8 +731,71 @@ async fn each_host_key_is_inventoried_and_a_cleared_one_reads_needs_a_key() {
     )
     .await;
     let (_, view) = admin(&state, &cookie, "GET", "/api/admin/decide", None).await;
+    // The key field's own rules on the lab host: an empty key is the masked
+    // field coming back and keeps the key; removeKey clears it.
+    let lab_path = format!("/api/admin/decide/hosts/{lab}");
+    let lab_label = lab_after["label"].as_str().unwrap_or_default().to_string();
+    let kept = admin(
+        &state,
+        &cookie,
+        "PUT",
+        &lab_path,
+        Some(json!({"apiKey": ""})),
+    )
+    .await;
+    let removed = admin(
+        &state,
+        &cookie,
+        "PUT",
+        &lab_path,
+        Some(json!({"removeKey": true})),
+    )
+    .await;
+    let both = admin(
+        &state,
+        &cookie,
+        "PUT",
+        &lab_path,
+        Some(json!({"removeKey": true, "apiKey": "another-key-0123456789"})),
+    )
+    .await;
+    let twice = admin(
+        &state,
+        &cookie,
+        "POST",
+        "/api/admin/decide/hosts",
+        Some(json!({"preset": "typesafe", "label": lab_label})),
+    )
+    .await;
     restore(&pg, saved).await;
     cleanup(&pg).await;
+
+    assert_eq!(kept.0, StatusCode::OK, "{}", kept.1);
+    assert_eq!(
+        kept.1["host"]["hasKey"],
+        json!(true),
+        "an empty key keeps it"
+    );
+    assert_eq!(removed.0, StatusCode::OK, "{}", removed.1);
+    assert_eq!(removed.1["host"]["hasKey"], json!(false));
+    assert_eq!(
+        removed.1["host"]["status"]["word"],
+        json!("No key required")
+    );
+    assert_eq!(both.0, StatusCode::BAD_REQUEST, "{}", both.1);
+    assert_eq!(
+        twice.0,
+        StatusCode::BAD_REQUEST,
+        "a label is one host's: {}",
+        twice.1
+    );
+    assert!(
+        twice.1["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("already called")),
+        "{}",
+        twice.1
+    );
 
     for id in [&ts, &lab] {
         assert!(

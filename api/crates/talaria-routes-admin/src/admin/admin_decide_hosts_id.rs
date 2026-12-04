@@ -41,6 +41,11 @@ const MISSING: &str = "not found";
 const BUILT_IN: &str =
     "Your language models is built in: its endpoints and their keys are edited on Language models.";
 
+/// A 400 with this route's own sentence.
+fn bad(msg: &str) -> Response {
+    house_error(StatusCode::BAD_REQUEST, msg)
+}
+
 pub async fn put(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -53,58 +58,56 @@ pub async fn put(
     };
     let parsed = parse(&body);
     let obj = object_or_400(&parsed)?;
-    let bad =
-        |msg: &str| -> Result<Response, Response> { Ok(house_error(StatusCode::BAD_REQUEST, msg)) };
     if id == BUILTIN_HOST {
-        return bad(BUILT_IN);
+        return Ok(bad(BUILT_IN));
     }
     let label = match present_nullable_max_string_member(obj, "label", 60).map(trimmed) {
         Ok(v) => v.flatten(),
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let url = match present_nullable_max_string_member(obj, "url", 500).map(trimmed) {
         Ok(Some(Some(u))) => match http_url(&u) {
             Ok(u) => Some(u),
-            Err(msg) => return bad(&msg),
+            Err(msg) => return Ok(bad(&msg)),
         },
-        Ok(Some(None)) => return bad("A host's URL can be changed, not removed."),
+        Ok(Some(None)) => return Ok(bad("A host's URL can be changed, not removed.")),
         Ok(None) => None,
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let wire = match optional_enum_member(obj, "wire", &ALL_WIRES) {
         Ok(v) => v,
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let path = match present_nullable_max_string_member(obj, "path", 200).map(trimmed) {
         Ok(Some(p)) => match route_path(p) {
             Ok(p) => Some(p),
-            Err(msg) => return bad(&msg),
+            Err(msg) => return Ok(bad(&msg)),
         },
         Ok(None) => None,
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     // An empty key is the masked field coming back untouched: it keeps.
     let api_key = match present_nullable_max_string_member(obj, "apiKey", 500).map(trimmed) {
         Ok(v) => v.flatten(),
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let remove_key = match optional_boolean_member(obj, "removeKey") {
         Ok(v) => v.unwrap_or(false),
-        Err(msg) => return bad(&msg),
+        Err(msg) => return Ok(bad(&msg)),
     };
     let key_from: Option<Option<String>> = match obj.get("keyFrom") {
         None => None,
         Some(serde_json::Value::Null) => Some(None),
         Some(_) => match talaria_body::optional_uuid_member(obj, "keyFrom") {
             Ok(v) => Some(v.map(|k| k.to_ascii_lowercase())),
-            Err(msg) => return bad(&msg),
+            Err(msg) => return Ok(bad(&msg)),
         },
     };
     if remove_key && api_key.is_some() {
-        return bad("Send apiKey or removeKey, not both.");
+        return Ok(bad("Send apiKey or removeKey, not both."));
     }
     if api_key.is_some() && matches!(key_from, Some(Some(_))) {
-        return bad("Send apiKey or keyFrom, not both: a host has one key.");
+        return Ok(bad("Send apiKey or keyFrom, not both: a host has one key."));
     }
     let sealed = match &api_key {
         Some(plaintext) => {
@@ -190,7 +193,7 @@ pub async fn put(
         Err(UpdateError::Refused(msg)) if msg == MISSING => {
             return Ok(house_error(StatusCode::NOT_FOUND, MISSING));
         }
-        Err(UpdateError::Refused(msg)) => return bad(&msg),
+        Err(UpdateError::Refused(msg)) => return Ok(bad(&msg)),
         Err(UpdateError::Db(e)) => {
             return Ok(talaria_error::internal(
                 "[admin] decide host write failed",
