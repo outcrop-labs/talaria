@@ -18,6 +18,7 @@
   import {
     egressNotice,
     hostSheet,
+    pickEndpoint,
     pickState,
     presetOf,
     probeKey,
@@ -48,7 +49,7 @@
   const host = $derived(pick ? data.hosts.find((h) => h.id === pick.host) : undefined)
   const preset = $derived(host ? presetOf(data.presets, host.preset) : undefined)
   const sheet = $derived(host ? hostSheet(host, preset, data.presets) : null)
-  const endpoint = $derived(pick?.endpoint ? endpoints.find((e) => e.id === pick.endpoint) : undefined)
+  const endpoint = $derived(pickEndpoint(pick, endpoints))
   // A Test this page started shows at once; the kept one (polled while it
   // runs) after a reload.
   let testing = $state(false)

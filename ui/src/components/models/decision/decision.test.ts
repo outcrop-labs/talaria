@@ -23,6 +23,7 @@ import {
   modelFacts,
   needsKey,
   noConfidence,
+  pickEndpoint,
   pct,
   pickOptions,
   pickState,
@@ -173,6 +174,22 @@ describe('where a host runs', () => {
       'Ticket and message text is sent to openrouter to be judged, so it leaves your instance.',
     )
     expect(egressNotice(YOURS, P(BUILTIN_HOST), null)).toBeNull()
+  })
+})
+
+describe('the endpoint a pick on Your language models runs on', () => {
+  const eps = [
+    { id: EP, name: 'ollama', provider: 'custom', models: ['llama3:8b'] },
+    { id: 'e2', name: 'or', provider: 'openrouter', models: ['openai/gpt-4o'] },
+  ]
+  it('is the one it names, or the one a pick saved before hosts resolves to', () => {
+    expect(pickEndpoint({ host: BUILTIN_HOST, endpoint: EP, model: 'llama3:8b' }, eps)?.name).toBe('ollama')
+    expect(pickEndpoint({ host: BUILTIN_HOST, model: 'ollama:llama3:8b' }, eps)?.name).toBe('ollama')
+    expect(pickEndpoint({ host: BUILTIN_HOST, model: 'openrouter:openai/gpt-4o' }, eps)?.name).toBe('or')
+    expect(pickEndpoint({ host: BUILTIN_HOST, model: 'openai/gpt-4o' }, eps)?.name).toBe('or')
+    expect(pickEndpoint({ host: BUILTIN_HOST, model: 'gone:m' }, eps)).toBeUndefined()
+    expect(pickEndpoint({ host: 'openrouter', model: 'ollama:x' }, eps)).toBeUndefined()
+    expect(pickEndpoint(null, eps)).toBeUndefined()
   })
 })
 

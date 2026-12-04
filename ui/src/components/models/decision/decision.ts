@@ -277,6 +277,23 @@ export function egressNotice(
   return `Ticket and message text is sent to ${host.label}${where} to be judged, so it leaves your instance.`
 }
 
+/** THE ENDPOINT A PICK ON YOUR LANGUAGE MODELS RUNS ON: the one it names,
+ *  or — for a pick saved before hosts, `endpoint:model` or a bare id — the
+ *  one the api resolves it to (by id, name or provider before the colon,
+ *  else the endpoint that serves the bare id). */
+export function pickEndpoint<E extends { id: string; name: string; provider: string; models: string[] }>(
+  pick: Pick | null | undefined,
+  endpoints: readonly E[],
+): E | undefined {
+  if (!pick || pick.host !== BUILTIN_HOST) return undefined
+  if (pick.endpoint) return endpoints.find((e) => e.id === pick.endpoint)
+  const spec = pick.model ?? ''
+  const at = spec.indexOf(':')
+  if (at < 0) return endpoints.find((e) => e.models.includes(spec))
+  const hint = spec.slice(0, at)
+  return endpoints.find((e) => e.id === hint || e.name === hint || e.provider === hint)
+}
+
 // ── A host card ──────────────────────────────────────────────────────────────
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`
