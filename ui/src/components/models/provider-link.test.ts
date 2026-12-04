@@ -98,6 +98,15 @@ describe('where pricing and budgets are edited', () => {
     expect(modal).toContain("live={ep.class === 'cloud'}")
   })
 
+  it("keeps a provider's dialog open when Hosting moves its row to the other group", () => {
+    // A row is torn down when its class moves it between Self-hosted and
+    // Cloud, so a dialog the row owned closed mid-edit. The page owns it.
+    expect(source('../../routes/app/ModelsEndpointCard.svelte')).not.toContain('ModelsEndpointModal')
+    const page = source('../../routes/app/Models.svelte')
+    expect(page).toContain('onManage={(focus) => manage(e.id, focus)}')
+    expect(page).toContain('<ModelsEndpointModal ep={managing} focusKey={manageKey}')
+  })
+
   it('sets the LLM budgets on Access & limits, and no longer on Data & security', () => {
     expect(source('../../routes/app/ModelsBudgetsPanel.svelte')).toContain('llmBudgets: {')
     expect(source('../../routes/app/Models.svelte')).toContain('<ModelsBudgetsPanel />')

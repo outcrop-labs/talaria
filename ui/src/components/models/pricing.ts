@@ -479,10 +479,11 @@ export function removedLedgers(providerNames: readonly string[], overview: Unpri
   return [...named, ...(by.has('') ? [by.get('')!] : [])]
 }
 
-/** A removed provider's row hint: "2 unpriced · 1 priced by an admin". */
+/** A removed provider's row hint: what is already priced, "1 priced by an
+ *  admin · 2 priced by a close match". The unpriced count is the row's chip,
+ *  so the hint does not say it again; '' when nothing is priced. */
 export function removedLedgerLine(r: RemovedLedger): string {
   return [
-    r.unpriced > 0 ? `${r.unpriced} unpriced` : null,
     r.priced > 0 ? `${r.priced} priced by an admin` : null,
     r.fuzzy > 0 ? `${r.fuzzy} priced by a close match` : null,
   ]

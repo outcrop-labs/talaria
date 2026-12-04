@@ -40,9 +40,18 @@
     else void navigate('/models/:tab', { params: { tab: t } })
   }
   let adding = $state(false)
-  // A just-added provider: jump straight into its manage modal so models get
-  // picked from the provider's live catalog (endpoints start with none).
+  // The provider dialog a row (or a just-added provider) opened. It lives here,
+  // not in the row: Hosting moves a row to the other group, which tears the
+  // row down, and the dialog stays open on the provider it was changing. A
+  // just-added provider jumps straight in so models get picked from its live
+  // catalog (endpoints start with none). `manageKey` puts the cursor in the
+  // key field.
   let manageId = $state<string | null>(null)
+  let manageKey = $state(false)
+  const manage = (id: string, focus: 'manage' | 'key') => {
+    manageId = id
+    manageKey = focus === 'key'
+  }
   const managing = $derived(manageId ? endpoints.find((e) => e.id === manageId) : undefined)
 
   const groups = $derived([
@@ -133,7 +142,7 @@
                 <SettingsSection title={group.title}>
                   <SettingsGroup data-cards>
                     {#each group.endpoints as e (e.id)}
-                      <ModelsEndpointCard ep={e} unpriced={unpricedCount(e.name, unpricedQuery.data)} />
+                      <ModelsEndpointCard ep={e} unpriced={unpricedCount(e.name, unpricedQuery.data)} onManage={(focus) => manage(e.id, focus)} />
                     {/each}
                   </SettingsGroup>
                 </SettingsSection>
@@ -159,8 +168,8 @@
       </div>
       {/key}
 
-      {#if adding}<ModelsAddProviderModal open={adding} onClose={() => (adding = false)} onAdded={(id) => (manageId = id)} />{/if}
-      {#if managing}<ModelsEndpointModal ep={managing} onClose={() => (manageId = null)} />{/if}
+      {#if adding}<ModelsAddProviderModal open={adding} onClose={() => (adding = false)} onAdded={(id) => manage(id, 'manage')} />{/if}
+      {#if managing}<ModelsEndpointModal ep={managing} focusKey={manageKey} onClose={() => (manageId = null)} />{/if}
       {#if linked?.kind === 'provider'}
         <ModelsEndpointModal ep={linked.ep} focusModel={linkedModel} onClose={closeLink} />
       {:else if linked?.kind === 'removed'}

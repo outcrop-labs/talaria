@@ -20,7 +20,7 @@
   >
     <SettingsGroup>
       {#each removed as r (r.endpoint)}
-        <SettingsRow label={removedLabel(r.endpoint)} hint={removedLedgerLine(r)} onOpen={() => onOpen(r.endpoint)} openLabel={`Price ${removedLabel(r.endpoint)}`}>
+        <SettingsRow label={removedLabel(r.endpoint)} hint={removedLedgerLine(r) || undefined} onOpen={() => onOpen(r.endpoint)} openLabel={`Price ${removedLabel(r.endpoint)}`}>
           {#snippet meta()}{#if r.unpriced > 0}<Chip tone="warn">{r.unpriced} unpriced</Chip>{/if}{/snippet}
         </SettingsRow>
       {/each}
