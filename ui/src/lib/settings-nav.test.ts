@@ -272,6 +272,14 @@ describe('searchSettings', () => {
     }
   })
 
+  it('sends a bare router name to Language models first, where that provider is added', () => {
+    // "openrouter" is inside the tab keyword "openrouter decisions", so it
+    // also finds Decision models, but second.
+    for (const q of ['openrouter', 'OpenRouter', 'requesty', 'deepinfra']) {
+      expect(found(q), q).toEqual(['Models', 'Models › Decision models'])
+    }
+  })
+
   it('no longer sends a search for decisions to Agent policy, where the decision model was', () => {
     for (const q of ['decision', 'decisions', 'jev']) {
       expect(searchSettings(groups, TABS, q).map((m) => m.rowTo), q).not.toContain('/admin/agents')

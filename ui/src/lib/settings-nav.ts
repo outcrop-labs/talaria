@@ -218,7 +218,10 @@ const KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   // joined, and that is still the word people search for, so it is a keyword
   // here — and a row keyword lands on the page's first tab, which is that tab.
   // Pricing is on that tab too, as a tab keyword, so the match names the tab.
-  '/models': ['llm', 'providers', 'endpoints', 'keys'],
+  // The routers whose decision catalogs Decision models finds ("openrouter
+  // decisions") are named here too: a bare router name is someone adding that
+  // provider, so it lands here first and on Decision models second.
+  '/models': ['llm', 'providers', 'endpoints', 'keys', 'openrouter', 'requesty', 'deepinfra'],
   // The page is called Tools. The protocol's name is how people who know it look for it.
   '/mcp': ['mcp', 'model context protocol', 'servers', 'connectors', 'integrations'],
   '/templates': ['tickets', 'plans'],
