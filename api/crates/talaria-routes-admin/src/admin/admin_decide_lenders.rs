@@ -185,10 +185,15 @@ mod tests {
             q(&[("preset", "providers")]),
             q(&[("preset", "nope")]),
         ] {
-            let err = read_query(&bad).expect_err("not a preset a host is made from");
+            // The preset has no Debug, so the refusal is taken by pattern.
+            let Err(err) = read_query(&bad) else {
+                panic!("not a preset a host is made from");
+            };
             assert!(err.starts_with("preset must be one of"), "{err}");
         }
-        let err = read_query(&q(&[("preset", "ollama"), ("url", "ftp://h")])).unwrap_err();
+        let Err(err) = read_query(&q(&[("preset", "ollama"), ("url", "ftp://h")])) else {
+            panic!("an ftp URL is refused");
+        };
         assert!(err.contains("http"), "{err}");
     }
 }
