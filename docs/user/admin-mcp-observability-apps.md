@@ -67,18 +67,20 @@ each alert deep-links to its fix.
 | **Fleet** | Agent configuration versions |
 | **Governance** | Admin actions: settings, permissions, renders, deletions — admin-only, off by default |
 
-How long the audit keeps its record is **Admin → Security → Settings → Audit retention**
-(days; 0 = keep forever).
+How long the audit keeps its record is **Data & security → Security → Schedules and audit →
+Audit log** (days; 0 = keep forever).
 
 Cost comes from the token ledger: every chat turn and channel reply lands in it once agents
 start talking. Cache and reasoning tokens are accounted separately (cache writes bill at
 1.25× input and reads at 0.1× unless the provider publishes its own cache rates — reasoning
 rides inside output). Dollars are the provider's own charge when it reports one, then its
 published price, then a price an admin set; a model nothing prices is listed under **Cost →
-Unpriced models** with the reason ([When usage has no price](./admin-models.md#when-usage-has-no-price)),
-and the "Unpriced cloud usage" alert is the honesty check. **Admin → Security** also carries rolling-window LLM budgets (org-wide and
-per-caller token/$ ceilings, checked before every gateway call) and a minimum cron interval;
-both are unlimited/unset by default. An agent that reaches its budget ends the turn and says
+Unpriced models** with the reason, and each row opens its provider on **Models → Language
+models**, where prices are set ([When usage has no price](./admin-models.md#when-usage-has-no-price)).
+The "Unpriced cloud usage" alert is the honesty check, and it opens Language models.
+**Models → Access & limits** carries the rolling-window LLM budgets (org-wide and per-caller
+token/$ ceilings, checked before every gateway call), and **Data & security → Security** the
+minimum cron interval; both are unlimited/unset by default. An agent that reaches its budget ends the turn and says
 when the window reopens. If you raise the limit before then, the agent works again at once.
 One exception: a conversation in which the agent had switched to its fallback model stays on
 the fallback until that time, until it has been idle for about an hour, or until you restart

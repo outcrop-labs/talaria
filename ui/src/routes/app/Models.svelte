@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { searchParams } from 'sv-router'
   import SettingsGroup from '@/components/settings/SettingsGroup.svelte'
   import SettingsPage from '@/components/settings/SettingsPage.svelte'
   import SettingsSection from '@/components/settings/SettingsSection.svelte'
@@ -12,12 +13,17 @@
   import { useSession } from '@/lib/session'
   import { useEndpoints } from '@/lib/models'
   import DecisionPanel from '@/components/models/decision/DecisionPanel.svelte'
+  import { removedLedgers, unpricedCount, useUnpriced } from '@/components/models/pricing'
+  import { readProviderLink, resolveProviderLink } from '@/components/models/provider-link'
   import RetrievalModelsTab from '@/components/models/retrieval/RetrievalModelsTab.svelte'
   import ModelsAddProviderModal from './ModelsAddProviderModal.svelte'
+  import ModelsBudgetsPanel from './ModelsBudgetsPanel.svelte'
   import ModelsEndpointCard from './ModelsEndpointCard.svelte'
   import ModelsEndpointModal from './ModelsEndpointModal.svelte'
   import ModelsFitnessPanel from './ModelsFitnessPanel.svelte'
   import ModelsMemberAccessPanel from './ModelsMemberAccessPanel.svelte'
+  import ModelsRemovedPricingModal from './ModelsRemovedPricingModal.svelte'
+  import ModelsRemovedProviders from './ModelsRemovedProviders.svelte'
   import ModelsRolesPanel from './ModelsRolesPanel.svelte'
   import { MODEL_TABS, type ModelsTab } from './models'
 
@@ -43,6 +49,25 @@
     { title: 'Self-hosted', endpoints: endpoints.filter((e) => e.class === 'local') },
     { title: 'Cloud', endpoints: endpoints.filter((e) => e.class === 'cloud') },
   ])
+
+  // Pricing lives on each provider. What the last 30 days left unpriced is
+  // counted on the provider's row, and history under a provider that is gone
+  // is listed under Removed providers — the "Unpriced cloud usage" alert
+  // lands on this tab.
+  const unpricedQuery = useUnpriced(() => isAdmin && tab === 'models')
+  const removed = $derived(endpointsQuery.data ? removedLedgers(endpoints.map((e) => e.name), unpricedQuery.data) : [])
+
+  // THE ADDRESS IS THE SELECTION for a link into one provider:
+  // `?provider=<id>`, or `?endpoint=<ledger name>` from a usage row, with
+  // `&model=<id>` for the pricing row to show (components/models/
+  // provider-link.ts). Read raw: sv-router would make a numeric id a number.
+  // Closing the dialog clears the link, and Back opens it again.
+  const linked = $derived(
+    tab === 'models' ? resolveProviderLink(readProviderLink(searchParams.toURLSearchParams()), endpointsQuery.data) : null,
+  )
+  const linkedModel = $derived(readProviderLink(searchParams.toURLSearchParams()).model)
+  const closeLink = () => void navigate('/models')
+  const openRemoved = (endpoint: string) => searchParams.set('endpoint', endpoint)
 </script>
 
 {#if session.data && !isAdmin}
@@ -108,7 +133,7 @@
                 <SettingsSection title={group.title}>
                   <SettingsGroup data-cards>
                     {#each group.endpoints as e (e.id)}
-                      <ModelsEndpointCard ep={e} />
+                      <ModelsEndpointCard ep={e} unpriced={unpricedCount(e.name, unpricedQuery.data)} />
                     {/each}
                   </SettingsGroup>
                 </SettingsSection>
@@ -116,6 +141,7 @@
             {/each}
           </div>
         {/if}
+        {#if endpointsQuery.data}<ModelsRemovedProviders {removed} onOpen={openRemoved} />{/if}
       {/if}
       <!-- Its sections keep the spacing they had on Agent policy, as the
            Language models groups and Fitness do. -->
@@ -123,11 +149,22 @@
       {#if tab === 'retrieval'}<div class="space-y-8"><RetrievalModelsTab /></div>{/if}
       {#if tab === 'roles'}<ModelsRolesPanel />{/if}
       {#if tab === 'fitness'}<ModelsFitnessPanel />{/if}
-      {#if tab === 'access'}<ModelsMemberAccessPanel />{/if}
+      <!-- Who may pick which model, then how much model calls may spend. -->
+      {#if tab === 'access'}
+        <div class="space-y-8">
+          <ModelsMemberAccessPanel />
+          <ModelsBudgetsPanel />
+        </div>
+      {/if}
       </div>
       {/key}
 
       {#if adding}<ModelsAddProviderModal open={adding} onClose={() => (adding = false)} onAdded={(id) => (manageId = id)} />{/if}
       {#if managing}<ModelsEndpointModal ep={managing} onClose={() => (manageId = null)} />{/if}
+      {#if linked?.kind === 'provider'}
+        <ModelsEndpointModal ep={linked.ep} focusModel={linkedModel} onClose={closeLink} />
+      {:else if linked?.kind === 'removed'}
+        <ModelsRemovedPricingModal endpoint={linked.endpoint} focusModel={linkedModel} onClose={closeLink} />
+      {/if}
   </SettingsPage>
 {/if}

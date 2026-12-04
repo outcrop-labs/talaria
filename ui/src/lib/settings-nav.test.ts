@@ -293,6 +293,34 @@ describe('searchSettings', () => {
     expect(found('quality review')).toEqual(['Agent policy'])
   })
 
+  it('finds LLM budgets on Models › Access & limits, where they moved, and no longer on Data & security', () => {
+    expect(MODEL_TABS.find((t) => t.id === 'access')).toEqual({ id: 'access', label: 'Access & limits' })
+    const access = { to: '/models/access', label: 'Access & limits', parent: 'Models', icon: 'models', rowTo: '/models', group: 'workspace' }
+    for (const q of ['budget', 'budgets', 'Budgets', 'LLM budgets', 'limits', 'spend cap', 'access & limits']) {
+      expect(searchSettings(groups, TABS, q), q).toContainEqual(access)
+      expect(searchSettings(groups, TABS, q).map((m) => m.rowTo), q).not.toContain('/admin/storage')
+    }
+    for (const q of ['budget', 'spend cap']) expect(found(q), q).toEqual(['Models › Access & limits'])
+    // An API key's own limits are still its owner's, on API keys.
+    expect(found('limits')).toEqual(['API keys', 'Models › Access & limits'])
+  })
+
+  it('finds pricing on Models › Language models, where each provider prices its models', () => {
+    for (const q of ['pricing', 'price', 'Prices', 'unpriced', 'included in a plan']) {
+      expect(searchSettings(groups, TABS, q), q).toEqual([
+        { to: '/models', label: 'Language models', parent: 'Models', icon: 'models', rowTo: '/models', group: 'workspace' },
+      ])
+    }
+    // Cost still shows spend, and is found by it; pricing is not set there.
+    expect(found('cost')).toEqual(['Observability', 'Observability › Cost'])
+  })
+
+  it('never finds budgets or pricing for a viewer who cannot open Models', () => {
+    const member = { isAdmin: false, denied: ['/models'], appGrants: [] as string[] }
+    const theirs = settingsNav(CORE, [], member, '/agents').groups
+    for (const q of ['budget', 'spend cap', 'pricing', 'unpriced']) expect(searchSettings(theirs, TABS, q), q).toEqual([])
+  })
+
   it('never finds Retrieval models or Knowledge search for a viewer who cannot open them', () => {
     const member = { isAdmin: false, denied: ['/models'], appGrants: [] as string[] }
     const theirs = settingsNav(CORE, [], member, '/agents').groups
