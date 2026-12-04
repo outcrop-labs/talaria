@@ -481,8 +481,42 @@ async fn a_legacy_built_in_pick_and_a_borrowing_host_send_the_right_bytes_with_t
     );
     let borrowed = talaria_decide::try_decide(&state, &http, &score).await;
     let decision_posts = si.posts("/api/alpha/decisions");
+
+    // The same borrowed key on a chat host: the endpoint's defaults ride the
+    // body as on every relay call to it, and OpenRouter's require_parameters.
+    let chat_id = add_host(
+        &state,
+        &cookie,
+        json!({"preset": "custom", "label": label(), "url": si.base, "wire": "chat",
+               "keyFrom": or_ep}),
+    )
+    .await;
+    pick(
+        &state,
+        &cookie,
+        json!({"host": chat_id, "model": "judge-model"}),
+    )
+    .await;
+    si.answer(
+        200,
+        r#"{"id":"chatcmpl-2","object":"chat.completion","created":1,"model":"judge-model","choices":[{"index":0,"message":{"role":"assistant","content":"NO"},"logprobs":{"content":[{"token":"NO","logprob":-0.1,"top_logprobs":[{"token":"NO","logprob":-0.1},{"token":"YES","logprob":-2.5}]}]},"finish_reason":"stop"}]}"#,
+        0,
+    );
+    let borrowed_chat = talaria_decide::try_decide(&state, &http, &ask).await;
+    let borrowed_chat_posts = si.posts("/chat/completions");
     restore(&pg, saved).await;
     cleanup(&pg).await;
+
+    assert!(borrowed_chat.expect("the chat host answers")["q"].calibrated);
+    assert_eq!(borrowed_chat_posts.len(), 1, "{borrowed_chat_posts:?}");
+    let sent = &borrowed_chat_posts[0];
+    assert_eq!(
+        sent.auth.as_deref(),
+        Some("Bearer or-key-lent-to-the-decision-host-0123456789")
+    );
+    assert_eq!(sent.body["provider"]["data_collection"], json!("deny"));
+    assert_eq!(sent.body["provider"]["require_parameters"], json!(true));
+    assert_eq!(sent.body["temperature"], json!(0), "decide's own keys win");
 
     let legacy = legacy.expect("the legacy row answers");
     assert!(legacy["q"].calibrated, "a real distribution");

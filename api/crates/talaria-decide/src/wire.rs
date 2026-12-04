@@ -85,8 +85,9 @@ pub(crate) async fn dispatch(
     // Built, sealed and shaped for this target before anything is sent — see
     // `outbound` and `outbound_for`.
     let mut requests = outbound_for(t, ask).ok_or(NoAnswer::Unreadable)?;
-    // AN ENDPOINT-FORM PICK IS ONE OF THE GATEWAY'S OWN ENDPOINTS, and the
-    // gateway already knows which parameters it rejects: the learned store
+    // AN ENDPOINT-FORM PICK (or a chat host borrowing an endpoint's key)
+    // CALLS ONE OF THE GATEWAY'S OWN ENDPOINTS, and the gateway already
+    // knows which parameters it rejects: the learned store
     // (`gateway_unsupported_params`) is pre-stripped here exactly as the relay
     // pre-strips it, and a new rejection is remembered below. A model that
     // rejects `logprobs` then answers uncalibrated — honest — rather than 400
@@ -270,7 +271,8 @@ pub(crate) fn outbound(wire: &str, model: Option<&str>, ask: &Ask) -> Option<Vec
 /// by what the target is.
 ///
 ///   chat       the host's documented `top_logprobs` ceiling, on every pick.
-///              An endpoint-form pick also gets its endpoint's request
+///              An endpoint-form pick, and a chat host that borrows an
+///              endpoint's key, also get that endpoint's request
 ///              defaults merged UNDER the body (decide's keys win) with the
 ///              relay's own `deep_merge` — so a nested `provider` keeps the
 ///              no-train toggle (`data_collection: deny`, the live US pool)

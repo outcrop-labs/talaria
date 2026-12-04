@@ -15,9 +15,16 @@
 // THE BUILT-IN HOST IS EVERY ENDPOINT ON LANGUAGE MODELS. A pick there names
 // the endpoint by uuid and the model whole (the endpoint form), or — written
 // by v1 — `endpoint:model` or a bare id, resolved exactly as v1 resolved it
-// (the legacy form). Only the endpoint form gets the endpoint's request
-// defaults and OpenRouter's `require_parameters`; the legacy form keeps the
-// bytes it has always sent (`wire.rs` pins them).
+// (the legacy form). The endpoint form gets the endpoint's request defaults
+// and OpenRouter's `require_parameters`; the legacy form keeps the bytes it
+// has always sent (`wire.rs` pins them).
+//
+// A BORROWED KEY BRINGS ITS ENDPOINT'S RULES WITH IT. A host that borrows an
+// endpoint's key calls that endpoint's host, so it gets what every relay call
+// to that endpoint gets: on the chat wire the endpoint's request defaults
+// (the no-train toggle among them) and, on OpenRouter, `require_parameters`,
+// exactly as the endpoint form; on System One, OpenRouter's `provider`
+// preferences in the request's own `provider` field.
 
 use std::collections::BTreeSet;
 
@@ -33,7 +40,7 @@ use talaria_state::AppState;
 use crate::NoAnswer;
 use crate::config::{
     BUILTIN_HOST, CatalogRead, DecideProviderMeta, DecideState, Host, KeyNeed, Pick, WIRE_CHAT,
-    host_wire, meta_of, update_state, wire_path,
+    WIRE_SYSTEMONE, host_wire, meta_of, update_state, wire_path,
 };
 
 /// The sentence a pick on a removed host answers with.
@@ -368,7 +375,8 @@ pub struct Target {
     pub timeout_ms: u64,
     /// The documented `top_logprobs` ceiling for `url`.
     pub ceiling: usize,
-    /// Set only for an endpoint-form pick on the built-in host.
+    /// Set for an endpoint-form pick on the built-in host, and for a chat
+    /// host that borrows an endpoint's key.
     pub endpoint: Option<EndpointCall>,
     /// The OpenRouter `provider` preferences of the endpoint a host borrows
     /// its key from — its no-train toggle and the live US pool — carried into
@@ -416,7 +424,8 @@ pub async fn target(state: &AppState, s: &DecideState, pick: &Pick) -> Result<Ta
         Some(route) => resolve_route(&base, &route),
         None => join(&base, &route_of(host, meta, wire)),
     };
-    let (key, provider_prefs) = host_key(state, s, &pick.host, host, meta).await?;
+    let (key, lender) = host_key(state, s, &pick.host, host, meta).await?;
+    let (endpoint, provider_prefs) = lender_rules(wire, lender);
     if key.is_none() && meta.key == KeyNeed::Required {
         return Err(NoAnswer::Unusable(format!(
             "{} needs a key: add one to the host, or borrow one from Language models.",
@@ -433,24 +442,46 @@ pub async fn target(state: &AppState, s: &DecideState, pick: &Pick) -> Result<Ta
         key,
         model,
         timeout_ms: s.timeout(),
-        endpoint: None,
+        endpoint,
         provider_prefs,
     })
 }
 
-/// The key a host authenticates with, opened — and, when it is borrowed from
-/// an OpenRouter endpoint, that endpoint's `provider` preferences. Refuses
-/// only a borrow that cannot be honoured (the endpoint gone, moved, or with
-/// nothing to lend); a host with no key at all answers None, and whether it
-/// needs one is the caller's question.
+/// WHAT A BORROWED KEY'S ENDPOINT ADDS, by wire — pure. Chat: the endpoint's
+/// defaults and OpenRouter flag, merged by `wire::outbound_for` as for an
+/// endpoint-form pick. System One: OpenRouter's `provider` preferences. A
+/// classifier's `/predict`, or a key of the host's own, adds nothing.
+pub fn lender_rules(
+    wire: &str,
+    lender: Option<EndpointCall>,
+) -> (Option<EndpointCall>, Option<Value>) {
+    match (wire, lender) {
+        (WIRE_CHAT, Some(l)) => (Some(l), None),
+        (WIRE_SYSTEMONE, Some(l)) if l.openrouter => (
+            None,
+            l.defaults
+                .get("provider")
+                .filter(|p| p.is_object())
+                .cloned(),
+        ),
+        _ => (None, None),
+    }
+}
+
+/// The key a host authenticates with, opened — and, when it is borrowed, the
+/// lending endpoint's name, request defaults (as the relay builds them, the
+/// live US pool included) and whether it is OpenRouter. Refuses only a borrow
+/// that cannot be honoured (the endpoint gone, moved, or with nothing to
+/// lend); a host with no key at all answers None, and whether it needs one is
+/// the caller's question.
 pub(crate) async fn host_key(
     state: &AppState,
     s: &DecideState,
     id: &str,
     host: &Host,
     meta: &DecideProviderMeta,
-) -> Result<(Option<String>, Option<Value>), NoAnswer> {
-    let mut prefs = None;
+) -> Result<(Option<String>, Option<EndpointCall>), NoAnswer> {
+    let mut lender = None;
     let key = if let Some(sealed) = s.keys.get(id).filter(|k| !k.is_empty()) {
         // A seal that no longer opens is no key: the host refuses below if
         // it needs one, and the secrets page lists it as unreadable.
@@ -475,18 +506,16 @@ pub(crate) async fn host_key(
                 ep.name
             )));
         }
-        if lends_under(&ep, &OPENROUTER_BORROW) {
-            prefs = endpoint_defaults(&ep)
-                .await
-                .get("provider")
-                .filter(|p| p.is_object())
-                .cloned();
-        }
+        lender = Some(EndpointCall {
+            name: ep.name.clone(),
+            defaults: endpoint_defaults(&ep).await,
+            openrouter: lends_under(&ep, &OPENROUTER_BORROW),
+        });
         key
     } else {
         None
     };
-    Ok((key, prefs))
+    Ok((key, lender))
 }
 
 /// An endpoint's base: its own, else its provider's native one.
@@ -797,6 +826,37 @@ mod tests {
         for p in crate::config::DECIDE_PROVIDERS {
             assert_eq!(catalog_route_field(p), None, "{}", p.id);
         }
+    }
+
+    #[test]
+    fn a_borrowed_key_brings_its_endpoints_rules_to_every_wire_that_takes_them() {
+        let lender = |openrouter: bool| EndpointCall {
+            name: "or".into(),
+            defaults: json!({"provider": {"data_collection": "deny", "only": ["us-a"]}, "transforms": []}),
+            openrouter,
+        };
+        // Chat: the whole call, merged by the wire as for an endpoint-form
+        // pick — require_parameters included on OpenRouter.
+        assert_eq!(
+            lender_rules("chat", Some(lender(true))),
+            (Some(lender(true)), None)
+        );
+        assert_eq!(
+            lender_rules("chat", Some(lender(false))),
+            (Some(lender(false)), None)
+        );
+        // System One: OpenRouter's provider preferences, and nobody else's.
+        assert_eq!(
+            lender_rules("systemone", Some(lender(true))),
+            (
+                None,
+                Some(json!({"data_collection": "deny", "only": ["us-a"]}))
+            )
+        );
+        assert_eq!(lender_rules("systemone", Some(lender(false))), (None, None));
+        // A classifier, or no lender at all: nothing.
+        assert_eq!(lender_rules("predict", Some(lender(true))), (None, None));
+        assert_eq!(lender_rules("chat", None), (None, None));
     }
 
     #[test]
