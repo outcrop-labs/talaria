@@ -11,6 +11,7 @@ pub mod admin_decide_hosts;
 pub mod admin_decide_hosts_id;
 pub mod admin_decide_hosts_id_models;
 pub mod admin_decide_hosts_id_test;
+pub mod admin_decide_lenders;
 pub mod admin_domains;
 pub mod admin_email;
 pub mod admin_encryption;

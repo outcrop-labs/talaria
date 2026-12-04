@@ -32,7 +32,8 @@ used in the last 30 days and have no price says how many, as **N unpriced**.
 `none stored, using $ENV`; paste a new key to rotate. Then:
 
 - **Available models** — trim the list to what you actually carry; add from the provider's
-  live catalog.
+  live catalog. When the catalog cannot be read, the dialog quotes the provider's own words; a
+  web page answered in place of an API error is named as one, with its title.
 - **Reasoning effort** — declare the levels each model accepts; they're sent verbatim.
 - **Pricing** — cloud providers. One row per model, saying what its calls are priced by now:
   *Included*, *Published* (the rate and its source), *Manual*, *Close match*, or why it has no
@@ -106,26 +107,99 @@ once, and an agent already over its ceiling is refused on its next call. Check t
 
 ## Decision models
 
-**Decision models** holds the decision model: the model that answers Talaria's own typed
-questions — yes or no, pick one, how much — with a probability, instead of writing prose that
-code has to read back. It is off until you choose one, and Talaria recommends none.
+**Decision models** (`/models/decision`) holds the decision model: the model that answers
+Talaria's own typed questions (yes or no, pick one, how much) with a probability, instead of
+writing prose that code has to read back. It is off until you pick one, and Talaria recommends
+none. The header's **Add host** adds a place to pick one from.
 
-- **Decision model** — the provider (a hosted decision API, a classifier on your own hardware, a
-  model you already added on Language models, or an endpoint of your own), its key, its model and
-  its timeout. Changes apply at once; the key has its own **Save key**. **Test** asks it one
-  question and says how fast it answered and whether the answer carried a real confidence. The
-  facts under it say which question shapes it answers, whether it takes several per request, and
-  where its confidence comes from. When it runs outside your hardware, the page says that ticket
-  and message text leaves your instance.
-- **Where it decides** — every place Talaria can ask it, each with its own switch, threshold and
-  what its own traffic measured. A decision that is off keeps its existing code while the model is
-  asked the same question with nobody listening, so you can turn one on when its agreement says
-  so. **Details** opens a decision with its recent cases, and
-  `/models/decision?site=<id>` links straight to one: a channel's settings link to
-  **Unprompted agent replies** this way, and Guardrails' judged checks to **Semantic
-  guardrails**. Two decisions are switched where they act instead: Semantic guardrails by those
-  checks' own switches on **Agent policy → Oversight → Guardrails**, and retrieval reranking by
-  setting the reranker's **Provider** to *The configured decision model* on **Retrieval models**.
+### The decision model
+
+| Row | Notes |
+| :--- | :--- |
+| **Decision model** | One searchable list over every host. **Off** comes first ("Every site runs its own path"); each row names its host and wire on its second line. Your language models that answered with no probability sit behind a last row, **Show N models with no confidence**: they can still be picked, and no site ever acts on their answers. A pick no catalog lists any more stays selected and says *No longer listed*. Picking applies at once |
+| **What it answers** | Yes or no, pick one, how much, as far as the host's wire carries them. Each says what its last **Test** measured: answered, *no confidence* (answered without a probability), *refused* (by the host), *declined* (by the model), *no answer* (it timed out or could not be reached, which says nothing yet about what it can answer), or *untested*, which is not a no |
+| **Time budget** | Past this, a site runs its own path instead of waiting. Empty means the default, 4,000 ms. A call that runs past it says "No answer within 4000 ms (the timeout)." A host that never takes the connection says it could not be reached, whatever the budget |
+
+The status beside the picker is one of *Off*, *Not tested*, *Testing…*, *Answering*, *No
+confidence*, *Refused*, *Declined*, *No answer*, *Unreadable*, *Interrupted*, *Host removed* or
+*Not usable*, the last two with the reason underneath. *Refused* means the host said no; a Test
+that timed out or could not reach the host reads *No answer*. When the pick runs anywhere but your own hardware,
+the section says that ticket and message text is sent to that host to be judged. A host you run
+counts as your hardware only at an address on your own network: the same classifier, or LM
+Studio, at a public URL is filed under Cloud and gets the notice.
+
+**Test** (the section's button, and each model's own) asks the fixed questions, one per kind of
+question the host's wire answers: does a message about a duplicate charge ask for money back,
+which team should take it, how upset is its writer. A host that answers several questions in
+one request gets them together; a classifier gets them one at a time. The server runs the Test
+and keeps the result, so reloading the page mid-Test shows *Testing…* and then the result, and a
+Test cut off by a restart reads *Interrupted*. A refusal is the host's own words, word for word:
+"TypeSafe refused (403): Must supply an API key! Check your request and try again." **Raw reply**
+shows what came back. What a Test shows is only what the server kept: changing a host's URL,
+wire, path or key forgets its Tests, and its models read *Not tested* again. A pick saved before
+hosts (an `endpoint:model` on Your language models) is tested as it was saved.
+
+### Hosts
+
+Hosts are grouped like providers: **Self-hosted**, **Cloud** (by the preset, or by the URL you
+gave for one that takes a URL), and **From Language models**, which holds **Your language
+models**: every model chosen on a provider on Language models, asked through chat and scored
+from its logprobs, each with its provider's own key.
+
+Each host's row shows how many decision models its catalog lists (or *Catalog not read yet*),
+its address when it is one of yours, *in use* when the decision model runs on it, and its key:
+*Key stored*, *Key from Language models*, *Needs a key*, *No key required* or *Each provider's
+key*. Its menu has **Manage**, **Add key** (when it needs one), **Refresh catalog**, and, for a
+borrowed key, **Open on Language models**. `/models/decision?host=<id>` opens one host, and the
+Secrets inventory links each decision host key there.
+
+### Add a host
+
+| Field | Notes |
+| :--- | :--- |
+| **Host** | The preset, in a fixed order with none preselected or recommended: Baseten, DeepInfra, Fireworks AI, OpenRouter, Perplexity, Requesty, TypeSafe, then LM Studio, Ollama, a self-hosted classifier (TEI), vLLM, then **Custom endpoint** |
+| **Name** | What it is called everywhere; it also becomes the host's id |
+| **Base URL** | Only for a host you run (LM Studio and Ollama are prefilled with their usual local address) |
+| **Wire** / **Path** | Custom endpoint only: which request format it speaks (System One, Chat or Classifier), and its route when it is not that wire's usual one |
+| **API key** | Stored encrypted and never shown again. When a provider on Language models already calls this host (OpenRouter by its provider, others by a base URL at the same address), the switch **Use the key saved for *provider* on Language models** is on instead, and you choose which when several can |
+
+Adding a host never turns decisions on. Its dialog opens straight away, with its catalog read.
+
+### Manage a host
+
+The dialog lists what the host is (the wire it speaks, where requests go, where it runs, how its
+catalog is read, what it answers, the page the facts come from), then:
+
+- **Name**, **Base URL**, **Wire**, **Path** — saved when you leave the field. Moving the URL to
+  another address drops a key saved for the old one.
+- **API key** — **Save key** / **Replace key** and **Remove key**, or, for a borrowed key, which
+  provider it comes from and **Stop borrowing**. A key carried over from before each host kept
+  its own says so: replace it if it is not this host's.
+- **Models** — what the host's catalog lists as decision models, each with what the catalog
+  states about it (its region, whether data is kept, its release date) and **Use** and **Test**.
+  A catalog whose reader was written from the host's documentation rather than a reply it sent
+  is marked *Docs-sourced*. A catalog that marks no model as a decision model is listed whole,
+  and says so. A failed read shows the host's own words ("The catalog is unavailable: …"), and a
+  host that publishes no catalog shows its documented list. **Use another id** uses or tests any
+  id: hosts serve more than their catalogs list. A classifier (TEI) names the one model it serves
+  and its labels, and whether those are labels Talaria reads.
+- **Remove host** — with its key. The host the decision model runs on asks first: decisions
+  turn off, and every site runs its own path.
+
+Removing a provider on Language models that the decision model runs on, or whose key a decision
+host borrows, says so in its confirm.
+
+### Where it decides
+
+Every place Talaria can ask the decision model, each with its own switch, threshold and what its
+own traffic measured. A decision that is off keeps its existing code while the model is asked
+the same question with nobody listening, so you can turn one on when its agreement says so.
+**Details** opens a decision with its recent cases, and `/models/decision?site=<id>` links
+straight to one: a channel's settings link to **Unprompted agent replies** this way, and
+Guardrails' judged checks to **Semantic guardrails**. Two decisions are switched where they act
+instead: Semantic guardrails by those checks' own switches on **Agent policy → Oversight →
+Guardrails**, and retrieval reranking by setting the reranker's **Provider** to *The configured
+decision model* on **Retrieval models**.
 
 The decision model used to lead **Agent policy → Oversight** (`/admin/agents`), which says where
 it went for one release.

@@ -90,6 +90,9 @@
     if (r.error) err = r.error
     await refresh()
     void qc.invalidateQueries({ queryKey: ['fleet-defs'] })
+    // A forced removal can turn decisions off or leave a decision host that
+    // borrowed this key needing one of its own. (Only a mounted read refetches.)
+    void qc.invalidateQueries({ queryKey: ['decide'] })
     return r
   }
 

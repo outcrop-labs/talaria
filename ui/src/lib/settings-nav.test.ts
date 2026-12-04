@@ -247,10 +247,36 @@ describe('searchSettings', () => {
   })
 
   it('finds Decision models at its own tab, under the words its owner looks for', () => {
-    for (const q of ['decision', 'Decision models', 'decisions', 'jev', 'JEV', 'typesafe', 'system one', 'classifier', 'tei']) {
+    for (const q of [
+      'decision',
+      'Decision models',
+      'decisions',
+      'jev',
+      'JEV',
+      'typesafe',
+      'system one',
+      'systemone',
+      'classifier',
+      'tei',
+      'decision host',
+      'Decision hosts',
+      'decision model',
+      'openrouter decisions',
+      'OpenRouter decisions',
+      'requesty decisions',
+      'deepinfra decisions',
+    ]) {
       expect(searchSettings(groups, TABS, q), q).toEqual([
         { to: '/models/decision', label: 'Decision models', parent: 'Models', icon: 'models', rowTo: '/models', group: 'workspace' },
       ])
+    }
+  })
+
+  it('sends a bare router name to Language models first, where that provider is added', () => {
+    // "openrouter" is inside the tab keyword "openrouter decisions", so it
+    // also finds Decision models, but second.
+    for (const q of ['openrouter', 'OpenRouter', 'requesty', 'deepinfra']) {
+      expect(found(q), q).toEqual(['Models', 'Models › Decision models'])
     }
   })
 

@@ -6,6 +6,7 @@
   import Input from '@/components/ui/Input.svelte'
   import StatusDot from '@/components/ui/StatusDot.svelte'
   import { submitOnEnter } from '@/components/ui/control'
+  import { takeFocus } from '@/lib/take-focus'
 
   // A key the server seals: paste one to save or replace it, a quiet link to
   // remove it, and never the key itself. All that comes back is whether one
@@ -29,6 +30,8 @@
     onSave: (key: string) => Promise<unknown>
     /** Clear the stored key. Any confirm is the caller's to ask. */
     onRemove: () => Promise<unknown>
+    /** Put the cursor in the field when it mounts — even from a menu item,
+     *  which still holds focus while the dialog opens (`lib/take-focus`). */
     autofocus?: boolean
     label?: string
     info?: string
@@ -72,7 +75,7 @@
       onkeydown={submitOnEnter(() => void save())}
       placeholder={hasKey ? 'Paste a new key to replace it' : 'Paste the provider key'}
       autocomplete="off"
-      {autofocus}
+      {@attach takeFocus(autofocus)}
     />
     <Button size="md" disabled={!key.trim() || busy} onclick={() => void save()}>
       {hasKey ? 'Replace key' : 'Save key'}

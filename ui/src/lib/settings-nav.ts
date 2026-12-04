@@ -218,7 +218,10 @@ const KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   // joined, and that is still the word people search for, so it is a keyword
   // here — and a row keyword lands on the page's first tab, which is that tab.
   // Pricing is on that tab too, as a tab keyword, so the match names the tab.
-  '/models': ['llm', 'providers', 'endpoints', 'keys'],
+  // The routers whose decision catalogs Decision models finds ("openrouter
+  // decisions") are named here too: a bare router name is someone adding that
+  // provider, so it lands here first and on Decision models second.
+  '/models': ['llm', 'providers', 'endpoints', 'keys', 'openrouter', 'requesty', 'deepinfra'],
   // The page is called Tools. The protocol's name is how people who know it look for it.
   '/mcp': ['mcp', 'model context protocol', 'servers', 'connectors', 'integrations'],
   '/templates': ['tickets', 'plans'],
@@ -248,8 +251,26 @@ const TAB_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   // LLM budgets moved here from Data & security; the label says "limits".
   '/models/access': ['budget', 'budgets', 'llm budgets', 'spend cap', 'spending limit', 'ceilings'],
   // On the tab and not the Models row, so "jev" lands on Decision models
-  // rather than on the page's first tab, where nothing says Jev.
-  '/models/decision': ['decision', 'decisions', 'jev', 'typesafe', 'system one', 'classifier', 'tei'],
+  // rather than on the page's first tab, where nothing says Jev. The hosts a
+  // decision model is picked from are found by what they are, and a router's
+  // decision catalog by "<router> decisions".
+  '/models/decision': [
+    'decision',
+    'decisions',
+    'decision model',
+    'decision host',
+    'decision hosts',
+    'decision catalog',
+    'jev',
+    'typesafe',
+    'system one',
+    'systemone',
+    'classifier',
+    'tei',
+    'openrouter decisions',
+    'requesty decisions',
+    'deepinfra decisions',
+  ],
   // The reranker and the embedding model moved here from Knowledge search.
   '/models/retrieval': ['rerank', 'reranker', 'embeddings', 'embedding model'],
   // The judge model is picked with every other model job, on Roles; Oversight

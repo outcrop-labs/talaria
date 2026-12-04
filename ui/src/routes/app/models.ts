@@ -11,8 +11,9 @@ export const MODEL_TABS = [
   // until the other classes joined, and search still finds it by that word
   // (lib/settings-nav.ts).
   { id: 'models', label: 'Language models' },
-  // The model that answers Talaria's own typed questions, and the census of
-  // where it is asked (/api/admin/decide). `?site=<id>` opens one site.
+  // The model that answers Talaria's own typed questions, the hosts it is
+  // picked from, and the census of where it is asked (/api/admin/decide).
+  // `?host=<id>` opens one host, `?site=<id>` one site.
   { id: 'decision', label: 'Decision models' },
   // The models knowledge search runs on: the embedding model (shown, as the
   // embeddings container serves it) and the reranker (set here). The index
