@@ -7,7 +7,7 @@
 > The **Returns** column is the first success-shaped `json!({…})` literal and is heuristic —
 > `…` means the shape is not a literal in source.
 
-42 routes.
+43 routes.
 
 | Route | Method | Auth |
 | :--- | :--- | :--- |
@@ -36,6 +36,7 @@
 | [`/api/admin/decide/hosts/{id}`](#apiadmindecidehostsid) | DELETE | `admin` |
 | [`/api/admin/decide/hosts/{id}/models`](#apiadmindecidehostsidmodels) | GET | `admin` |
 | [`/api/admin/decide/hosts/{id}/test`](#apiadmindecidehostsidtest) | POST | `admin` |
+| [`/api/admin/decide/lenders`](#apiadmindecidelenders) | GET | `admin` |
 | [`/api/admin/domains`](#apiadmindomains) | GET | `admin` |
 | [`/api/admin/domains`](#apiadmindomains) | POST | `admin` |
 | [`/api/admin/domains`](#apiadmindomains) | DELETE | `admin` |
@@ -322,22 +323,22 @@ Source: [`api/crates/talaria-routes-admin/src/admin/admin_coding_accounts.rs`](.
 Source: [`api/crates/talaria-routes-admin/src/admin/admin_decide.rs`](../../api/crates/talaria-routes-admin/src/admin/admin_decide.rs)
 
 > /api/admin/decide. The decision-model port's one config row (admin).
-> GET → the presets hosts are made from, the hosts (every key redacted to
-> `hasKey`, a borrowed one to its endpoint's id and name), the pick (`use`,
-> null = Off) and its status, the time budget, the cached catalogs and Test
+> GET → the presets hosts are made from (in the registry's pinned order, none
+> recommended), the hosts (every key redacted to `hasKey`, a borrowed one to
+> its endpoint's id and name), the pick (`use`, null = Off) and its status
 > …
 
 | Method | Auth | Body | Returns | Status | Flags |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| GET | `admin` | — | `{presets, wires, hosts, use, useStatus, timeoutMs, defaultTimeoutMs, configured, catalogs, probes, providers, config, shadow, sites, speechRooms}` | 200 | — |
-| POST | `admin` | [body](#post-apiadmindecide-body) | `{ok, kind, reason}` | 200, 400 | audit |
-| PUT | `admin` | [body](#put-apiadmindecide-body) | `{use, timeoutMs, configured, config}` | 200, 400 | audit |
+| GET | `admin` | — | `{presets, wires, hosts, use, useStatus, timeoutMs, defaultTimeoutMs, catalogs, probes, shadow, sites, speechRooms}` | 200 | — |
+| POST | `admin` | [body](#post-apiadmindecide-body) | `{ok, site, rows}` | 200, 400 | — |
+| PUT | `admin` | [body](#put-apiadmindecide-body) | `{use, timeoutMs, useStatus}` | 200, 400 | audit |
 
 ### POST `/api/admin/decide` body
 
 | field | schema | notes |
 | :--- | :--- | :--- |
-| `action` | `enum(test|models|rows)?` |  |
+| `action` | `enum(rows)` | One action. A host is tested at /api/admin/decide/hosts/{id}/test and its models read at …/models. |
 | `site` | `string(1, 80)` |  |
 | `limit` | `number?(1, 200)` |  |
 
@@ -346,11 +347,6 @@ Source: [`api/crates/talaria-routes-admin/src/admin/admin_decide.rs`](../../api/
 | field | schema | notes |
 | :--- | :--- | :--- |
 | `timeoutMs` | `number?(250, 60000)` |  |
-| `provider` | `enum(off|jev|tei|gateway|custom)?` |  |
-| `url` | `string? nullable(500)` |  |
-| `model` | `string? nullable(200)` |  |
-| `wire` | `enum(…)` |  |
-| `apiKey` | `string? nullable(500)` |  |
 
 ## `/api/admin/decide/hosts`
 
@@ -439,6 +435,20 @@ Source: [`api/crates/talaria-routes-admin/src/admin/admin_decide_hosts_id_test.r
 | :--- | :--- | :--- |
 | `model` | `string? nullable(200)` |  |
 | `endpoint` | `uuid?` |  |
+
+## `/api/admin/decide/lenders`
+
+Source: [`api/crates/talaria-routes-admin/src/admin/admin_decide_lenders.rs`](../../api/crates/talaria-routes-admin/src/admin/admin_decide_lenders.rs)
+
+> /api/admin/decide/lenders. GET ?preset=<id>&url=<url> → {lenders: [{id,
+> name}]}: the endpoints on Language models that may lend their key to a
+> decision host made from that preset — by the preset's borrow rule (its
+> provider slug, or an endpoint whose base URL is at the host's own origin:
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| GET | `admin` | — | `{lenders}` | 200, 400 | — |
 
 ## `/api/admin/domains`
 

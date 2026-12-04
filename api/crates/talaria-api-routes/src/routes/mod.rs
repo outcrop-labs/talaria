@@ -1291,10 +1291,10 @@ pub fn router(state: AppState) -> Router {
                 .put(talaria_routes_admin::admin::admin_model_roles::put)
                 .fallback(|| async { method_not_allowed("GET, PUT") }),
         )
-        // The decision-model port's one config row: the provider catalog with
-        // its capability sheet, the sealed key, and the Test button that puts
-        // one real question through whatever is configured. `off` by default,
-        // so an instance that never visits this panel is unaffected.
+        // The decision-model port's one config row: the presets hosts are
+        // made from, the hosts, the pick and the census of where it decides.
+        // Off by default, so an instance that never visits Models › Decision
+        // models is unaffected.
         .route(
             "/api/admin/decide",
             get(talaria_routes_admin::admin::admin_decide::get)
@@ -1325,6 +1325,13 @@ pub fn router(state: AppState) -> Router {
             "/api/admin/decide/hosts/{id}/test",
             post(talaria_routes_admin::admin::admin_decide_hosts_id_test::post)
                 .fallback(|| async { method_not_allowed("POST") }),
+        )
+        // Which endpoints on Language models may lend a decision host their
+        // key, by the preset's borrow rule — ids and names, never a key.
+        .route(
+            "/api/admin/decide/lenders",
+            get(talaria_routes_admin::admin::admin_decide_lenders::get)
+                .fallback(|| async { method_not_allowed("GET") }),
         )
         // The retrieval console — the route that kicks the rag-backfill and
         // rag-reindex runs and reads their projections.

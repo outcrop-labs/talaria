@@ -1,8 +1,496 @@
-// What each census row and site detail on Models › Decision models says. These
-// helpers lived under routes/, where vitest runs nothing, so they were never
-// pinned; every branch is here now.
+// What Models › Decision models says about its hosts, its picker, a Test and
+// each census row — every helper and every branch, pinned against the shapes
+// GET /api/admin/decide and the host routes answer.
 import { describe, expect, it } from 'vitest'
-import { pct, siteFacts, siteStatus, type Site, type SiteShadow } from './decision'
+import {
+  BUILTIN_HOST,
+  OFF,
+  SHOW_NO_CONFIDENCE,
+  addablePresets,
+  catalogWords,
+  decodePick,
+  egressNotice,
+  encodePick,
+  hostClass,
+  hostFacts,
+  hostGroups,
+  hostHint,
+  hostHref,
+  hostSheet,
+  lenderUrl,
+  measuredNoConfidence,
+  mergeCapabilities,
+  modelFacts,
+  needsKey,
+  noConfidence,
+  pct,
+  pickOptions,
+  pickState,
+  probeKey,
+  readHostLink,
+  refusalSentence,
+  resolveHostLink,
+  rowPick,
+  runsIn,
+  samePick,
+  siteFacts,
+  siteStatus,
+  teiLine,
+  testRows,
+  tileLine,
+  wirePath,
+  type CatalogModel,
+  type DecideHost,
+  type Preset,
+  type Probe,
+  type Site,
+  type SiteShadow,
+} from './decision'
+
+// ── Fixtures: the api's shapes ───────────────────────────────────────────────
+
+const preset = (over: Partial<Preset> & Pick<Preset, 'id'>): Preset => ({
+  label: over.id,
+  sub: '',
+  country: 'US',
+  hosting: 'cloud',
+  base: `https://${over.id}.example`,
+  defaultUrl: null,
+  key: 'required',
+  borrows: true,
+  needsUrl: false,
+  needsWire: false,
+  needsModel: true,
+  wire: 'systemone',
+  path: '/v1/systemone',
+  catalog: { url: '/v1/models', auth: 'public', kind: 'list', observed: true },
+  fallbackModels: [],
+  fallbackSource: null,
+  logo: null,
+  docs: '',
+  builtin: false,
+  primitives: ['noul', 'choice', 'score'],
+  fansOut: true,
+  calibration: 'native',
+  ...over,
+})
+
+// In the api's pinned order: Off, Cloud A–Z, Self-hosted A–Z, Custom, built in.
+const PRESETS: Preset[] = [
+  preset({ id: 'off', label: 'Off', hosting: 'inferred', base: null, key: 'none', borrows: false, primitives: [], fansOut: false, calibration: 'none', catalog: null }),
+  preset({ id: 'openrouter', label: 'OpenRouter', logo: 'openrouter', catalog: { url: '/api/v1/models', auth: 'public', kind: 'list', observed: true } }),
+  preset({ id: 'requesty', label: 'Requesty', country: 'per model (its geolocation)' }),
+  preset({ id: 'typesafe', label: 'TypeSafe', borrows: false, catalog: { url: '/v1/models', auth: 'withKey', kind: 'list', observed: true }, fallbackModels: ['jev-latest', 'jev-preview'] }),
+  preset({ id: 'lmstudio', label: 'LM Studio', hosting: 'selfHosted', country: 'your hardware', base: null, needsUrl: true, key: 'optional', defaultUrl: 'http://localhost:1234', catalog: { url: '/api/v1/models', auth: 'public', kind: 'list', observed: false } }),
+  preset({ id: 'ollama', label: 'Ollama', hosting: 'inferred', country: "your hardware, or Ollama's cloud", base: null, needsUrl: true, key: 'optional', logo: 'ollama' }),
+  preset({ id: 'tei', label: 'Self-hosted classifier (TEI)', hosting: 'inferred', country: 'your hardware', base: null, needsUrl: true, key: 'optional', needsModel: false, wire: 'predict', path: '/predict', catalog: { url: '/info', auth: 'public', kind: 'info', observed: true }, primitives: ['noul', 'choice'], fansOut: false, calibration: 'classifier' }),
+  preset({ id: 'custom', label: 'Custom endpoint', hosting: 'inferred', country: 'wherever you point it', base: null, needsUrl: true, key: 'optional', needsWire: true, needsModel: false, path: '/v1/systemone', catalog: null }),
+  preset({ id: BUILTIN_HOST, label: 'Your language models', hosting: 'inferred', base: null, key: 'none', borrows: false, builtin: true, wire: 'chat', path: '/chat/completions', catalog: null, calibration: 'logprobs' }),
+]
+const P = (id: string) => PRESETS.find((p) => p.id === id)!
+
+const host = (over: Partial<DecideHost> & Pick<DecideHost, 'id' | 'preset'>): DecideHost => ({
+  label: over.id,
+  hasKey: false,
+  keyFrom: null,
+  legacyKey: false,
+  status: { state: 'ok', word: 'Key stored', note: null },
+  route: null,
+  inUse: false,
+  builtin: false,
+  ...over,
+})
+const OR = host({ id: 'openrouter', preset: 'openrouter', label: 'OpenRouter', status: { state: 'ok', word: 'Key from Language models', note: null } })
+const TS = host({ id: 'typesafe', preset: 'typesafe', label: 'TypeSafe', status: { state: 'warn', word: 'Needs a key', note: null } })
+const LAB = host({ id: 'lab-ollama', preset: 'ollama', label: 'Lab Ollama', url: 'http://10.0.0.5:11434', status: { state: 'idle', word: 'No key required', note: null } })
+const OLLAMA_CLOUD = host({ id: 'ollama-cloud', preset: 'ollama', label: 'Ollama Cloud', url: 'https://ollama.com' })
+const TEI = host({ id: 'tei', preset: 'tei', label: 'Classifier', url: 'http://tei:80' })
+const CUSTOM = host({ id: 'custom', preset: 'custom', label: 'Lab endpoint', url: 'http://10.0.0.9:9000', wire: 'predict' })
+const YOURS = host({ id: BUILTIN_HOST, preset: BUILTIN_HOST, label: 'Your language models', builtin: true, status: { state: 'idle', word: "Each provider's key", note: null } })
+const EP = '0b4f3c1e-0000-4000-8000-000000000001'
+
+const done = (outcomes: Probe['outcomes'], over: Partial<Probe> = {}): Probe => ({ state: 'done', ok: true, outcomes, ...over })
+const yes = { answered: true as const, calibrated: true, answer: 0.96, certainty: 0.92, latencyMs: 80, model: 'jev-1.14' }
+const flat = { answered: true as const, calibrated: false, answer: 'billing', latencyMs: 90 }
+const refused = { answered: false as const, kind: 'refused', status: 400, message: 'logprobs is not supported' }
+
+// ── The registry ─────────────────────────────────────────────────────────────
+
+describe('the presets a host is added from', () => {
+  it("keeps the api's order and drops Off and the built-in host — nothing is reordered or recommended", () => {
+    expect(addablePresets(PRESETS).map((p) => p.id)).toEqual(['openrouter', 'requesty', 'typesafe', 'lmstudio', 'ollama', 'tei', 'custom'])
+  })
+
+  it("reads a custom wire's usual path off the presets that speak it", () => {
+    expect(wirePath(PRESETS, 'systemone')).toBe('/v1/systemone')
+    expect(wirePath(PRESETS, 'predict')).toBe('/predict')
+    expect(wirePath(PRESETS, 'chat')).toBe('/chat/completions')
+    expect(wirePath(PRESETS, 'grpc')).toBe('')
+  })
+
+  it('asks for lenders only once a typed URL is an address', () => {
+    expect(lenderUrl('http://10.0.0.5:11434')).toBe('http://10.0.0.5:11434')
+    expect(lenderUrl('  https://h.example/v1 ')).toBe('https://h.example/v1')
+    for (const raw of ['', 'http://', 'http:/', 'localhost:11434', 'ftp://h']) expect(lenderUrl(raw), raw).toBeNull()
+  })
+})
+
+describe('where a host runs', () => {
+  it("files each host by its preset's word, or by its URL where the operator typed one", () => {
+    expect(hostClass(OR, P('openrouter'))).toBe('cloud')
+    expect(hostClass(host({ id: 'lm', preset: 'lmstudio', url: 'https://lm.example' }), P('lmstudio'))).toBe('local')
+    expect(hostClass(LAB, P('ollama'))).toBe('local')
+    expect(hostClass(OLLAMA_CLOUD, P('ollama'))).toBe('cloud')
+    expect(hostClass(YOURS, P(BUILTIN_HOST))).toBe('builtin')
+  })
+
+  it('groups the cards Self-hosted, Cloud, From Language models', () => {
+    const groups = hostGroups([OR, TS, LAB, OLLAMA_CLOUD, YOURS], PRESETS)
+    expect(groups.map((g) => [g.title, g.hosts.map((h) => h.id)])).toEqual([
+      ['Self-hosted', ['lab-ollama']],
+      ['Cloud', ['openrouter', 'typesafe', 'ollama-cloud']],
+      ['From Language models', [BUILTIN_HOST]],
+    ])
+  })
+
+  it('says where the judgment is made, and an operator URL on your network is your hardware', () => {
+    expect(runsIn(OR, P('openrouter'))).toBe('US')
+    expect(runsIn(LAB, P('ollama'))).toBe('your hardware')
+    expect(runsIn(OLLAMA_CLOUD, P('ollama'))).toBe("your hardware, or Ollama's cloud")
+  })
+
+  it('warns that text leaves the instance only when the pick runs off your hardware', () => {
+    expect(egressNotice(OR, P('openrouter'))).toBe('Ticket and message text is sent to OpenRouter (US) to be judged, so it leaves your instance.')
+    // A jurisdiction that is not one place is not put in brackets.
+    expect(egressNotice(host({ id: 'r', preset: 'requesty', label: 'Requesty' }), P('requesty'))).toBe(
+      'Ticket and message text is sent to Requesty to be judged, so it leaves your instance.',
+    )
+    expect(egressNotice(LAB, P('ollama'))).toBeNull()
+    expect(egressNotice(undefined, undefined)).toBeNull()
+    // Your language models: the endpoint's own class decides.
+    expect(egressNotice(YOURS, P(BUILTIN_HOST), { name: 'ollama', class: 'local' })).toBeNull()
+    expect(egressNotice(YOURS, P(BUILTIN_HOST), { name: 'openrouter', class: 'cloud' })).toBe(
+      'Ticket and message text is sent to openrouter to be judged, so it leaves your instance.',
+    )
+    expect(egressNotice(YOURS, P(BUILTIN_HOST), null)).toBeNull()
+  })
+})
+
+describe('a host card', () => {
+  it('counts the decision models its catalog lists, or says it was not read', () => {
+    const live = { models: [{ id: 'a', facts: {} }, { id: 'b', facts: {} }], source: 'live' as const }
+    expect(hostHint(OR, P('openrouter'), live)).toBe('2 decision models')
+    expect(hostHint(OR, P('openrouter'), { models: [{ id: 'a', facts: {} }], source: 'live' })).toBe('1 decision model')
+    expect(hostHint(OR, P('openrouter'), { models: [], source: 'live' })).toBe('0 decision models')
+    expect(hostHint(OR, P('openrouter'), undefined)).toBe('Catalog not read yet')
+    expect(hostHint(OR, P('openrouter'), { models: [], source: 'documented', note: 'Add a key to read this host’s catalog.' })).toBe(
+      'Catalog unavailable',
+    )
+    // Before a key, TypeSafe's documented ids: counted as what they are.
+    expect(hostHint(TS, P('typesafe'), { models: [{ id: 'jev-latest', facts: {} }, { id: 'jev-preview', facts: {} }], source: 'documented', note: 'Add a key to read this host’s catalog.' })).toBe(
+      '2 documented models',
+    )
+  })
+
+  it('names where a host of your own is, and the one the decision model runs on', () => {
+    expect(hostHint({ ...LAB, inUse: true }, P('ollama'), { models: [{ id: 'clef:27b', facts: {} }], source: 'live' })).toBe(
+      '1 decision model · http://10.0.0.5:11434 · in use',
+    )
+    expect(hostHint(YOURS, P(BUILTIN_HOST), { models: [{ id: 'm', facts: {} }], source: 'endpoints' })).toBe('Chat models scored from logprobs · 1')
+  })
+
+  it('offers Add key only where a key is missing and one can be stored', () => {
+    expect(needsKey(TS, P('typesafe'))).toBe(true)
+    expect(needsKey(OR, P('openrouter'))).toBe(false)
+    expect(needsKey(YOURS, P(BUILTIN_HOST))).toBe(false)
+    expect(needsKey(host({ id: 'x', preset: BUILTIN_HOST, status: { state: 'warn', word: 'Needs a key', note: null } }), P(BUILTIN_HOST))).toBe(false)
+  })
+})
+
+describe("a host's sheet and facts", () => {
+  it("is its wire's, and a custom endpoint's is the sheet of the wire it declares", () => {
+    expect(hostSheet(OR, P('openrouter'), PRESETS)).toEqual({ primitives: ['noul', 'choice', 'score'], fansOut: true, calibration: 'native' })
+    expect(hostSheet(CUSTOM, P('custom'), PRESETS)).toEqual({ primitives: ['noul', 'choice'], fansOut: false, calibration: 'classifier' })
+    expect(hostSheet({ ...CUSTOM, wire: 'chat' }, P('custom'), PRESETS)?.calibration).toBe('logprobs')
+    expect(hostSheet({ ...CUSTOM, wire: null }, P('custom'), PRESETS)).toBeNull()
+    expect(hostSheet(OR, undefined, PRESETS)).toBeNull()
+  })
+
+  it('lists what the preset declares, where requests go, and the page it comes from', () => {
+    const facts = hostFacts({ ...OR, route: 'https://openrouter.ai/api/v1/systemone' }, { ...P('openrouter'), docs: 'https://openrouter.ai/docs' }, hostSheet(OR, P('openrouter'), PRESETS))
+    expect(facts.map((f) => [f.label, f.value])).toEqual([
+      ['Speaks', 'System One'],
+      ['Sends to', 'https://openrouter.ai/api/v1/systemone'],
+      ['Runs in', 'US'],
+      ['Catalog', 'Public catalog'],
+      ['Answers', 'Yes or no, pick one, how much'],
+      ['Per request', 'Several questions'],
+      ['Confidence from', 'The model reports calibrated probabilities itself'],
+      ['Source', 'https://openrouter.ai/docs'],
+    ])
+    expect(hostFacts({ ...CUSTOM, wire: null }, P('custom'), null)[0]).toEqual({ label: 'Speaks', value: 'Choose which wire this endpoint speaks' })
+  })
+
+  it('says how each preset finds its decision models, and marks a docs-sourced reader', () => {
+    expect(catalogWords(P('openrouter'))).toBe('Public catalog')
+    expect(catalogWords(P('typesafe'))).toBe('Catalog read with a key')
+    expect(catalogWords(P('lmstudio'))).toBe('Public catalog, docs-sourced')
+    expect(catalogWords(P('tei'))).toBe('The served model (/info)')
+    expect(catalogWords({ ...P('typesafe'), catalog: null })).toBe('A documented list; this host publishes no decision catalog')
+    expect(catalogWords(P('custom'))).toBe('Read from the endpoint')
+    expect(catalogWords(P(BUILTIN_HOST))).toBe('The models chosen on each Language-models endpoint')
+  })
+})
+
+describe("a catalog row's facts", () => {
+  it('says only what the host states, yes and never no', () => {
+    const row = (facts: Record<string, unknown>, released?: string): CatalogModel => ({ id: 'm', facts, released })
+    expect(modelFacts(row({}))).toEqual([])
+    expect(modelFacts(row({ zdr: true }))).toEqual(['Zero data retention'])
+    expect(modelFacts(row({ zdr: false }))).toEqual([])
+    expect(modelFacts(row({ geolocation: 'EU' }))).toEqual(['Runs in EU'])
+    expect(modelFacts(row({ geolocation: ['US', 'EU'] }))).toEqual(['Runs in US, EU'])
+    expect(modelFacts(row({ data_retention: 'none' }))).toEqual(['Data retention: none'])
+    expect(modelFacts(row({ logprobs: 'listed' }))).toEqual(['Provider lists logprobs'])
+    expect(modelFacts(row({ noLogprobs: true }))).toEqual(['The endpoint refused logprobs'])
+    expect(modelFacts(row({ labels: ['NEGATIVE', 'POSITIVE'] }))).toEqual(['Labels NEGATIVE, POSITIVE'])
+    expect(modelFacts(row({}, '2026-09-15'))).toEqual(['Released 2026-09-15'])
+  })
+
+  it("reads TEI's one model, its labels, and whether the classifier wire reads them", () => {
+    expect(teiLine({ id: 'model-x', facts: { modelType: 'classifier', labels: ['no', 'yes'], readsLabels: true } })).toEqual({
+      serves: 'model-x',
+      labels: ['no', 'yes'],
+      reads: true,
+    })
+    expect(teiLine({ id: 'm', facts: { labels: ['LABEL_0'], readsLabels: false } })?.reads).toBe(false)
+    expect(teiLine({ id: 'm', facts: {} })).toBeNull()
+  })
+})
+
+// ── The picker ───────────────────────────────────────────────────────────────
+
+describe('a pick as a value', () => {
+  it('round-trips, keeps a model id with a colon whole, and Off is its own value', () => {
+    for (const p of [
+      { host: 'openrouter', model: 'typesafe/jev-1.14' },
+      { host: BUILTIN_HOST, endpoint: EP, model: 'llama3:8b' },
+      { host: 'tei' },
+    ]) {
+      expect(decodePick(encodePick(p))).toEqual(p)
+    }
+    expect(encodePick(null)).toBe(OFF)
+    expect(decodePick(OFF)).toBeNull()
+    expect(samePick({ host: 'a', model: 'm', endpoint: null }, { host: 'a', model: 'm' })).toBe(true)
+    expect(samePick({ host: 'a', model: 'm' }, { host: 'a', model: 'n' })).toBe(false)
+  })
+
+  it("keys a Test the way the api's probe_key does: host|endpoint|model", () => {
+    expect(probeKey({ host: 'openrouter', model: 'typesafe/jev-1.14' })).toBe('openrouter||typesafe/jev-1.14')
+    expect(probeKey({ host: BUILTIN_HOST, endpoint: EP, model: 'llama3:8b' })).toBe(`providers|${EP}|llama3:8b`)
+    expect(probeKey({ host: 'tei' })).toBe('tei||')
+  })
+
+  it('picks a row as the host and its model, its endpoint, or the classifier host alone', () => {
+    expect(rowPick(OR, P('openrouter'), { id: 'typesafe/jev-1.14', facts: {} })).toEqual({ host: 'openrouter', model: 'typesafe/jev-1.14' })
+    expect(rowPick(YOURS, P(BUILTIN_HOST), { id: 'llama3:8b', endpoint: EP, facts: {} })).toEqual({ host: BUILTIN_HOST, endpoint: EP, model: 'llama3:8b' })
+    expect(rowPick(TEI, P('tei'), { id: 'model-x', facts: {} })).toEqual({ host: 'tei' })
+    // A custom endpoint speaking predict is a classifier too.
+    expect(rowPick(CUSTOM, P('custom'), { id: 'x', facts: {} })).toEqual({ host: 'custom' })
+  })
+})
+
+describe('the picker', () => {
+  const base = {
+    presets: PRESETS,
+    hosts: [OR, TS, TEI, YOURS],
+    catalogs: {
+      openrouter: { models: [{ id: 'typesafe/jev-1.14', name: 'TypeSafe: Jev 1.14', facts: {} }], source: 'live' as const },
+      tei: { models: [{ id: 'model-x', facts: { readsLabels: true } }], source: 'live' as const },
+      [BUILTIN_HOST]: {
+        source: 'endpoints' as const,
+        models: [
+          { id: 'gpt-4o', endpoint: EP, endpointName: 'openrouter', facts: { logprobs: 'listed' } },
+          { id: 'llama3:8b', endpoint: EP, endpointName: 'groq', facts: { noLogprobs: true } },
+        ],
+      },
+    },
+    probes: {} as Record<string, Probe>,
+    current: null,
+    showNoConfidence: false,
+  }
+
+  it('leads with Off, names the host in every row, and offers documented ids before a catalog is read', () => {
+    const { options } = pickOptions(base)
+    expect(options[0]).toEqual({ value: OFF, label: 'Off', sub: 'Every site runs its own path', mark: null })
+    const or = options.find((o) => o.value === encodePick({ host: 'openrouter', model: 'typesafe/jev-1.14' }))!
+    expect(or.label).toBe('TypeSafe: Jev 1.14')
+    expect(or.sub).toBe('typesafe/jev-1.14 · OpenRouter · System One')
+    expect(or.mark).toEqual({ provider: 'openrouter', name: 'OpenRouter' })
+    // TypeSafe's catalog needs a key: its documented ids stand in.
+    expect(options.filter((o) => o.sub.includes('TypeSafe')).map((o) => o.label)).toEqual(['jev-latest', 'jev-preview'])
+    // A classifier is one option: the host, and the model it serves.
+    expect(options.find((o) => o.value === encodePick({ host: 'tei' }))?.sub).toBe('model-x · Classifier · Classifier')
+    // Your language models scored from logprobs, named by endpoint.
+    expect(options.find((o) => o.label === 'gpt-4o')?.sub).toBe('openrouter · Chat')
+  })
+
+  it('puts the language models with no confidence behind one trailing row, and shows them when asked', () => {
+    const hidden = pickOptions(base)
+    expect(hidden.hiddenNoConfidence).toBe(1)
+    expect(hidden.options.some((o) => o.label === 'llama3:8b')).toBe(false)
+    expect(hidden.options.at(-1)).toMatchObject({ value: SHOW_NO_CONFIDENCE, label: 'Show 1 model with no confidence' })
+    const shown = pickOptions({ ...base, showNoConfidence: true })
+    expect(shown.hiddenNoConfidence).toBe(0)
+    expect(shown.options.at(-1)).toMatchObject({ label: 'llama3:8b', sub: 'groq · Chat · No confidence' })
+    expect(shown.options.some((o) => o.value === SHOW_NO_CONFIDENCE)).toBe(false)
+  })
+
+  it('fills the no-confidence group by measurement: a Test that answered with no probability', () => {
+    const gpt = { host: BUILTIN_HOST, endpoint: EP, model: 'gpt-4o' }
+    const measured = pickOptions({ ...base, probes: { [probeKey(gpt)]: done({ noul: flat, choice: flat, score: flat }) } })
+    expect(measured.hiddenNoConfidence).toBe(2)
+    expect(measured.options.some((o) => o.label === 'gpt-4o')).toBe(false)
+  })
+
+  it('never hides the current pick behind the trailing row', () => {
+    const pick = { host: BUILTIN_HOST, endpoint: EP, model: 'llama3:8b' }
+    const { options, hiddenNoConfidence } = pickOptions({ ...base, current: pick })
+    expect(hiddenNoConfidence).toBe(0)
+    expect(options.some((o) => o.value === encodePick(pick))).toBe(true)
+  })
+
+  it('keeps a pick no catalog lists any more, first after Off, and says so', () => {
+    const stale = { host: 'openrouter', model: 'typesafe/jev-1.13' }
+    const { options } = pickOptions({ ...base, current: stale })
+    expect(options[1]).toMatchObject({ value: encodePick(stale), label: 'typesafe/jev-1.13', sub: 'OpenRouter · No longer listed' })
+    const gone = pickOptions({ ...base, current: { host: 'removed', model: 'm' } }).options[1]
+    expect(gone).toMatchObject({ label: 'm', sub: 'Host removed · No longer listed', mark: null })
+    // A v1 pick on Your language models (`endpoint:model`) still resolves.
+    const v1 = pickOptions({ ...base, current: { host: BUILTIN_HOST, model: 'ollama:llama3:8b' } }).options[1]
+    expect(v1).toMatchObject({ label: 'ollama:llama3:8b', sub: 'Your language models · Saved before hosts' })
+  })
+
+  it('marks nothing as recommended and preselects nothing', () => {
+    const { options } = pickOptions(base)
+    expect(JSON.stringify(options).toLowerCase()).not.toContain('recommend')
+    expect(options[0]!.value).toBe(OFF)
+  })
+})
+
+describe('a model with no confidence', () => {
+  it('is one whose endpoint refused logprobs, or whose last Test answered with none', () => {
+    expect(noConfidence({ id: 'm', facts: { noLogprobs: true } }, undefined)).toBe(true)
+    expect(noConfidence({ id: 'm', facts: { logprobs: 'listed' } }, undefined)).toBe(false)
+    expect(measuredNoConfidence(done({ noul: flat }))).toBe(true)
+    expect(measuredNoConfidence(done({ noul: yes, choice: flat }))).toBe(false)
+    // Untested, running, or refused outright is not a measurement of none.
+    expect(measuredNoConfidence(undefined)).toBe(false)
+    expect(measuredNoConfidence({ state: 'running' })).toBe(false)
+    expect(measuredNoConfidence(done({ noul: refused }, { ok: false }))).toBe(false)
+  })
+})
+
+// ── The pick's state ─────────────────────────────────────────────────────────
+
+describe("the pick's state", () => {
+  const ready = { state: 'ready' as const }
+  it('is a dot and a word for every state the api and a Test can be in', () => {
+    expect(pickState({ state: 'off' }, undefined)).toEqual({ status: 'idle', word: 'Off' })
+    expect(pickState(undefined, undefined)).toEqual({ status: 'idle', word: 'Off' })
+    expect(pickState({ state: 'host-removed', reason: 'gone' }, undefined)).toEqual({ status: 'warn', word: 'Host removed', note: 'gone' })
+    expect(pickState({ state: 'unusable', reason: 'TypeSafe needs a key.' }, undefined)).toEqual({
+      status: 'warn',
+      word: 'Not usable',
+      note: 'TypeSafe needs a key.',
+    })
+    expect(pickState(ready, undefined)).toEqual({ status: 'idle', word: 'Not tested' })
+    expect(pickState(ready, { state: 'running' })).toEqual({ status: 'idle', word: 'Testing…' })
+    expect(pickState(ready, { state: 'interrupted' })).toEqual({ status: 'warn', word: 'Interrupted' })
+    expect(pickState(ready, done({ noul: yes }))).toEqual({ status: 'ok', word: 'Answering' })
+    expect(pickState(ready, done({ noul: flat }))).toEqual({ status: 'warn', word: 'No confidence' })
+    const no = done({ noul: refused }, { ok: false, refusal: { kind: 'refused', status: 403, message: 'Must supply an API key!' } })
+    expect(pickState(ready, no)).toEqual({ status: 'danger', word: 'Refused', note: 'Must supply an API key!' })
+    const declined = done({}, { ok: false, refusal: { kind: 'declined', message: 'no' } })
+    expect(pickState(ready, declined).word).toBe('Declined')
+  })
+
+  it("is the overview tile's line, from the light read", () => {
+    expect(tileLine(undefined)).toBeNull()
+    expect(tileLine({ use: null, useStatus: { state: 'off' }, hostLabel: null, endpointName: null })).toBe('Decisions: Off')
+    expect(
+      tileLine({ use: { host: 'openrouter', model: 'typesafe/jev-1.14' }, useStatus: { state: 'ready' }, hostLabel: 'OpenRouter', endpointName: null }),
+    ).toBe('Decisions: typesafe/jev-1.14 via OpenRouter')
+    expect(
+      tileLine({ use: { host: BUILTIN_HOST, endpoint: EP, model: 'llama3:8b' }, useStatus: { state: 'ready' }, hostLabel: 'Your language models', endpointName: 'ollama' }),
+    ).toBe('Decisions: llama3:8b via ollama')
+    expect(tileLine({ use: { host: 'tei' }, useStatus: { state: 'ready' }, hostLabel: 'Classifier', endpointName: null })).toBe('Decisions: Classifier')
+    expect(tileLine({ use: { host: 'gone', model: 'm' }, useStatus: { state: 'host-removed' }, hostLabel: null, endpointName: null })).toBe(
+      'Decisions: host removed',
+    )
+    expect(
+      tileLine({ use: { host: 'typesafe', model: 'jev-latest' }, useStatus: { state: 'unusable', reason: 'x' }, hostLabel: 'TypeSafe', endpointName: null }),
+    ).toBe('Decisions: jev-latest via TypeSafe, not usable')
+  })
+})
+
+// ── A Test ───────────────────────────────────────────────────────────────────
+
+describe('a Test', () => {
+  it("quotes a refusal in the host's own words, word for word", () => {
+    // TypeSafe's captured 403 (talaria-decide's typesafe-models-403 fixture).
+    expect(
+      refusalSentence('TypeSafe', { kind: 'refused', status: 403, message: 'Must supply an API key! Check your request and try again.' }),
+    ).toBe('TypeSafe refused (403): Must supply an API key! Check your request and try again.')
+    expect(refusalSentence('Lab', { kind: 'declined', message: 'I cannot judge that.' })).toBe('The model declined: I cannot judge that.')
+    expect(refusalSentence('Lab', { kind: 'unreachable', message: 'No answer within 4000 ms (the timeout).' })).toBe(
+      'No answer within 4000 ms (the timeout).',
+    )
+  })
+
+  it('lists its primitives in the order they are asked, and only the ones that were', () => {
+    expect(testRows(done({ score: yes, noul: yes })).map((r) => [r.primitive, r.label])).toEqual([
+      ['noul', 'Yes or no'],
+      ['score', 'How much'],
+    ])
+    expect(testRows(undefined)).toEqual([])
+  })
+})
+
+describe('the capability sheet', () => {
+  const sheet = { primitives: ['noul', 'choice'], fansOut: false, calibration: 'classifier' }
+  it("is three layers: unserved by the wire, untested, and what the newest Test measured — never a catalog's no", () => {
+    expect(mergeCapabilities(sheet, undefined).map((c) => c.state)).toEqual(['untested', 'untested', 'unserved'])
+    expect(mergeCapabilities(sheet, done({ noul: yes, choice: flat })).map((c) => c.state)).toEqual(['yes', 'uncalibrated', 'unserved'])
+    const no = mergeCapabilities(sheet, done({ noul: refused }))
+    expect(no[0]).toEqual({ primitive: 'noul', label: 'Yes or no', state: 'no', detail: 'logprobs is not supported' })
+    // A Test still running measures nothing yet.
+    expect(mergeCapabilities(sheet, { state: 'running' }).map((c) => c.state)).toEqual(['untested', 'untested', 'unserved'])
+    expect(mergeCapabilities(null, undefined).every((c) => c.state === 'unserved')).toBe(true)
+  })
+})
+
+// ── The address ──────────────────────────────────────────────────────────────
+
+describe('a link to one host', () => {
+  const hosts = [OR, LAB, { ...OR, id: '7' }]
+  const at = (href: string) => resolveHostLink(readHostLink(new URL(href, 'http://t').searchParams), hosts)
+
+  it('opens the host it names, nothing for an id the registry does not list, and nothing before it answers', () => {
+    expect(hostHref('lab-ollama')).toBe('/models/decision?host=lab-ollama')
+    expect(at(hostHref('lab-ollama'))).toEqual(LAB)
+    expect(at(hostHref('nope'))).toBeNull()
+    expect(at('/models/decision')).toBeNull()
+    expect(resolveHostLink('lab-ollama', undefined)).toBeNull()
+  })
+
+  it('keeps an id exactly as written, where sv-router would have read a number', () => {
+    expect(readHostLink(new URL('/models/decision?host=7', 'http://t').searchParams)).toBe('7')
+    expect(at('/models/decision?host=7')?.id).toBe('7')
+  })
+})
+
+// ── Where it decides ─────────────────────────────────────────────────────────
 
 const site = (over: Partial<Site> = {}): Site => ({
   id: 'ticket-relevance',

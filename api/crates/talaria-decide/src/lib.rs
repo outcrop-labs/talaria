@@ -70,9 +70,8 @@ mod wire;
 pub use sites::{DECIDE_SITES, SiteDef, SiteGate, acted, gate_of, sites_public};
 
 pub use config::{
-    ALL_WIRES, BUILTIN_HOST, DECIDE_PROVIDERS, DecidePatch, DecideProviderMeta,
-    DecideProviderPublic, DecideState, Host, MAX_HOSTS, Pick, Sheet, get_state, port_off,
-    presets_public, providers_public, sheet, update_state,
+    ALL_WIRES, BUILTIN_HOST, DECIDE_PROVIDERS, DecideProviderMeta, DecideState, Host, MAX_HOSTS,
+    Pick, Sheet, get_state, port_off, presets_public, sheet, update_state,
 };
 pub use hosts::{EndpointUse, endpoint_in_use, release_endpoint};
 
@@ -428,6 +427,10 @@ impl NoAnswer {
         match self {
             NoAnswer::NotConfigured => "No decision model is configured yet.".into(),
             NoAnswer::Unusable(why) => why.clone(),
+            // A request past its budget says so in the budget's terms ("No
+            // answer within 4000 ms (the timeout)."): it was not unreachable,
+            // it was slow, and the fix is the time budget or the host.
+            NoAnswer::Unreachable(why) if talaria_retrieval_http::is_timed_out(why) => why.clone(),
             NoAnswer::Unreachable(why) => {
                 format!("The endpoint could not be reached: {why}")
             }

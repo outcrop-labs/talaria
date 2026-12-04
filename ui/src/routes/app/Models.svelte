@@ -12,7 +12,7 @@
   import { fly } from '@/lib/motion'
   import { useSession } from '@/lib/session'
   import { useEndpoints } from '@/lib/models'
-  import DecisionPanel from '@/components/models/decision/DecisionPanel.svelte'
+  import DecisionTab from '@/components/models/decision/DecisionTab.svelte'
   import { removedLedgers, unpricedCount, useUnpriced } from '@/components/models/pricing'
   import { readProviderLink, resolveProviderLink } from '@/components/models/provider-link'
   import RetrievalModelsTab from '@/components/models/retrieval/RetrievalModelsTab.svelte'
@@ -35,7 +35,11 @@
   // THE URL IS THE TAB — /models and /models/<tab>. lib/route-tabs.ts holds
   // the shared fallback rule.
   const tab = $derived(tabFromPath(route.pathname, '/models', MODEL_TABS.map((t) => t.id), 'models'))
+  // Decision models' Add host. The tab owns the host dialogs; the header's
+  // primary only opens the add flow.
+  let addingHost = $state(false)
   const setTab = (t: ModelsTab) => {
+    addingHost = false
     if (t === 'models') void navigate('/models')
     else void navigate('/models/:tab', { params: { tab: t } })
   }
@@ -95,10 +99,11 @@
             <Button size="sm" onclick={() => (adding = true)}>
               Add provider
             </Button>
+          {:else if tab === 'decision'}
+            <Button size="sm" onclick={() => (addingHost = true)}>
+              Add host
+            </Button>
           {/if}
-          <!-- Decision models' primary is Add host, and it lands here with
-               the host registry. Until a host can be added there is no
-               button: a header action that opens nothing is worse than none. -->
         {/snippet}
 
       <!-- Tab-pane grammar: rise in on switch, no exit. On MOUNT the pane is a
@@ -152,9 +157,13 @@
         {/if}
         {#if endpointsQuery.data}<ModelsRemovedProviders {removed} onOpen={openRemoved} />{/if}
       {/if}
-      <!-- Its sections keep the spacing they had on Agent policy, as the
-           Language models groups and Fitness do. -->
-      {#if tab === 'decision'}<div class="space-y-8"><DecisionPanel /></div>{/if}
+      <!-- The pick, the hosts it is picked from, and where it decides —
+           spaced like the Language models groups. -->
+      {#if tab === 'decision'}
+        <div class="space-y-8">
+          <DecisionTab adding={addingHost} onAdd={() => (addingHost = true)} onAddClose={() => (addingHost = false)} />
+        </div>
+      {/if}
       {#if tab === 'retrieval'}<div class="space-y-8"><RetrievalModelsTab /></div>{/if}
       {#if tab === 'roles'}<ModelsRolesPanel />{/if}
       {#if tab === 'fitness'}<ModelsFitnessPanel />{/if}

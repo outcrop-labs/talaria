@@ -248,8 +248,26 @@ const TAB_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   // LLM budgets moved here from Data & security; the label says "limits".
   '/models/access': ['budget', 'budgets', 'llm budgets', 'spend cap', 'spending limit', 'ceilings'],
   // On the tab and not the Models row, so "jev" lands on Decision models
-  // rather than on the page's first tab, where nothing says Jev.
-  '/models/decision': ['decision', 'decisions', 'jev', 'typesafe', 'system one', 'classifier', 'tei'],
+  // rather than on the page's first tab, where nothing says Jev. The hosts a
+  // decision model is picked from are found by what they are, and a router's
+  // decision catalog by "<router> decisions".
+  '/models/decision': [
+    'decision',
+    'decisions',
+    'decision model',
+    'decision host',
+    'decision hosts',
+    'decision catalog',
+    'jev',
+    'typesafe',
+    'system one',
+    'systemone',
+    'classifier',
+    'tei',
+    'openrouter decisions',
+    'requesty decisions',
+    'deepinfra decisions',
+  ],
   // The reranker and the embedding model moved here from Knowledge search.
   '/models/retrieval': ['rerank', 'reranker', 'embeddings', 'embedding model'],
   // The judge model is picked with every other model job, on Roles; Oversight

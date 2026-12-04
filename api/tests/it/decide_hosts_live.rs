@@ -5,8 +5,10 @@
 // quoting a refusal word for word, a host edit that forgets its kept Test and
 // drops its key at another origin, a provider removal that names the decision
 // model and leaves a borrowing host needing a key, a cleared host key that
-// reads "Needs a key", a forced host removal that records nothing, and a Test
-// that outlives its client.
+// reads "Needs a key", a forced host removal that records nothing, a Test
+// that outlives its client, and the reads the hosts page makes: the pick in
+// words, the endpoints that may lend a host its key, and the v1 bodies
+// refused now that the panel that sent them is gone.
 //
 // THE STAND-IN IS ONE LOOPBACK LISTENER per test, answering every POST with
 // whatever the test set and recording what it was sent. A loopback port can
@@ -377,11 +379,11 @@ async fn a_v1_row_upgrades_only_on_save_and_its_ciphertext_moves_byte_for_byte()
         got["use"],
         json!({"host": "typesafe", "model": "jev-latest"})
     );
-    // The v1 panel's view of the same row is what it always was.
-    assert_eq!(
-        got["config"],
-        json!({"provider": "jev", "model": "jev-latest", "timeoutMs": 4000, "hasKey": true})
-    );
+    // The upgraded row's pick reads as ready, and no v1 view rides along.
+    assert_eq!(got["useStatus"], json!({"state": "ready"}));
+    for v1 in ["providers", "config", "configured"] {
+        assert!(got.get(v1).is_none(), "{v1} is gone from the GET");
+    }
     assert!(
         !got.to_string().contains(&sealed),
         "no view carries the seal"
@@ -836,7 +838,6 @@ async fn removing_a_provider_names_the_decision_model_and_force_lets_it_go() {
         after2["useStatus"],
         json!({"state": "unusable", "reason": talaria_decide::hosts::BORROW_GONE})
     );
-    assert_eq!(after2["configured"], json!(false));
     assert_eq!(host2_after["status"]["word"], json!("Needs a key"));
 }
 
@@ -983,7 +984,6 @@ async fn each_host_key_is_inventoried_and_a_cleared_one_reads_needs_a_key() {
     // And a pick on it is on, and unusable — not Off.
     assert_eq!(pick_ts.0, StatusCode::OK, "{}", pick_ts.1);
     assert_eq!(view["useStatus"]["state"], json!("unusable"));
-    assert_eq!(view["configured"], json!(false));
 }
 
 #[tokio::test]
@@ -1286,5 +1286,149 @@ async fn every_router_preset_is_added_through_the_route_borrowing_the_key_at_its
             "this host publishes no model catalog at that path; type model ids from its docs."
         ),
         "{note}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a live dev database and redis (source ui/.env)"]
+async fn the_pick_view_and_the_lenders_answer_and_a_v1_body_is_refused() {
+    let _serial = SERIAL.lock().await;
+    let state = live_app_state().await;
+    let pg = state.pg.clone();
+    let saved = snapshot(&pg).await;
+    cleanup(&pg).await;
+    talaria_settings::set_setting(
+        &pg,
+        "decide_config",
+        &json!({"v": 2, "hosts": {}, "use": null}),
+    )
+    .await
+    .unwrap();
+    let cookie = minted_admin(&state).await;
+    let key = "lent-key-for-the-pick-view-0123456789";
+    let (ep, ep_name) = endpoint(
+        &state,
+        "openrouter",
+        "https://openrouter.ai/api/v1",
+        &[],
+        key,
+        json!({}),
+    )
+    .await;
+
+    let get = |path: &'static str| {
+        let (state, cookie) = (state.clone(), cookie.clone());
+        async move { admin(&state, &cookie, "GET", path, None).await }
+    };
+    let off = get("/api/admin/decide?view=pick").await;
+    let lent = get("/api/admin/decide/lenders?preset=openrouter").await;
+    let lent_typesafe = get("/api/admin/decide/lenders?preset=typesafe").await;
+    let lent_off = get("/api/admin/decide/lenders?preset=off").await;
+    let lent_bad_url = get("/api/admin/decide/lenders?preset=ollama&url=ftp%3A%2F%2Fh").await;
+    let host_label = label();
+    let host = add_host(
+        &state,
+        &cookie,
+        json!({"preset": "openrouter", "label": host_label, "keyFrom": ep}),
+    )
+    .await;
+    pick(
+        &state,
+        &cookie,
+        json!({"host": host, "model": "typesafe/jev-1.14"}),
+    )
+    .await;
+    let on = get("/api/admin/decide?view=pick").await;
+    let full = get("/api/admin/decide").await;
+    let empty_put = admin(&state, &cookie, "PUT", "/api/admin/decide", Some(json!({}))).await;
+    let v1_put = admin(
+        &state,
+        &cookie,
+        "PUT",
+        "/api/admin/decide",
+        Some(json!({"provider": "jev", "model": "jev-latest"})),
+    )
+    .await;
+    let v1_test = admin(
+        &state,
+        &cookie,
+        "POST",
+        "/api/admin/decide",
+        Some(json!({"action": "test"})),
+    )
+    .await;
+    let v1_models = admin(
+        &state,
+        &cookie,
+        "POST",
+        "/api/admin/decide",
+        Some(json!({"action": "models"})),
+    )
+    .await;
+    let row_after = talaria_settings::try_get_setting(&pg, "decide_config")
+        .await
+        .unwrap();
+    restore(&pg, saved).await;
+    cleanup(&pg).await;
+
+    // The pick in words: Off, then the host by its label — four members and
+    // no census.
+    assert_eq!(off.0, StatusCode::OK, "{}", off.1);
+    assert_eq!(
+        off.1,
+        json!({"use": null, "useStatus": {"state": "off"}, "hostLabel": null, "endpointName": null})
+    );
+    assert_eq!(on.0, StatusCode::OK, "{}", on.1);
+    assert_eq!(
+        on.1,
+        json!({
+            "use": {"host": host, "model": "typesafe/jev-1.14"},
+            "useStatus": {"state": "ready"},
+            "hostLabel": host_label,
+            "endpointName": null,
+        })
+    );
+    // The lenders: this OpenRouter endpoint by id and name, and nothing
+    // else about it.
+    assert_eq!(lent.0, StatusCode::OK, "{}", lent.1);
+    let rows = lent.1["lenders"].as_array().expect("a list");
+    assert!(
+        rows.contains(&json!({"id": ep, "name": ep_name})),
+        "{}",
+        lent.1
+    );
+    for row in rows {
+        assert_eq!(row.as_object().map(|o| o.len()), Some(2), "{row}");
+    }
+    assert!(!lent.1.to_string().contains(key));
+    assert_eq!(
+        lent_typesafe.1,
+        json!({"lenders": []}),
+        "TypeSafe borrows from nobody"
+    );
+    assert_eq!(lent_off.0, StatusCode::BAD_REQUEST, "{}", lent_off.1);
+    assert_eq!(
+        lent_bad_url.0,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        lent_bad_url.1
+    );
+    // The full read carries no v1 view.
+    for v1 in ["providers", "config", "configured"] {
+        assert!(full.1.get(v1).is_none(), "{v1}");
+    }
+    // The v1 bodies are refused with a sentence, and none of them wrote.
+    for (what, (status, body)) in [
+        ("an empty PUT", &empty_put),
+        ("a v1 PUT", &v1_put),
+        ("a v1 Test", &v1_test),
+        ("a v1 catalog read", &v1_models),
+    ] {
+        assert_eq!(*status, StatusCode::BAD_REQUEST, "{what}: {body}");
+    }
+    assert_eq!(
+        row_after.as_ref().map(|r| r["use"].clone()),
+        Some(json!({"host": host, "model": "typesafe/jev-1.14"})),
+        "the pick the v1 PUT named is not written"
     );
 }

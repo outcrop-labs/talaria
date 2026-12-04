@@ -247,7 +247,25 @@ describe('searchSettings', () => {
   })
 
   it('finds Decision models at its own tab, under the words its owner looks for', () => {
-    for (const q of ['decision', 'Decision models', 'decisions', 'jev', 'JEV', 'typesafe', 'system one', 'classifier', 'tei']) {
+    for (const q of [
+      'decision',
+      'Decision models',
+      'decisions',
+      'jev',
+      'JEV',
+      'typesafe',
+      'system one',
+      'systemone',
+      'classifier',
+      'tei',
+      'decision host',
+      'Decision hosts',
+      'decision model',
+      'openrouter decisions',
+      'OpenRouter decisions',
+      'requesty decisions',
+      'deepinfra decisions',
+    ]) {
       expect(searchSettings(groups, TABS, q), q).toEqual([
         { to: '/models/decision', label: 'Decision models', parent: 'Models', icon: 'models', rowTo: '/models', group: 'workspace' },
       ])

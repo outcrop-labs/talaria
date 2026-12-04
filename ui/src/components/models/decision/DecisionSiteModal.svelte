@@ -19,7 +19,7 @@
   let {
     site: s,
     shadow: m,
-    configured,
+    picked,
     speechRooms,
     floorSaved,
     onFloor,
@@ -27,7 +27,9 @@
   }: {
     site: Site
     shadow: SiteShadow | undefined
-    configured: boolean
+    /** A decision model is picked (it may still be failing: its sites
+     *  record their silences). */
+    picked: boolean
     speechRooms: DecideData['speechRooms']
     /** The threshold saves when its field is left, and a save just landed. */
     floorSaved: boolean
@@ -223,7 +225,7 @@
              says where its numbers are instead. -->
         <p class={cn(text, 'mt-2')}>Measured as {s.measuredAt}.</p>
       {:else}
-        <p class={cn(text, 'mt-2')}>No comparisons recorded yet{configured ? '' : ', because no decision model is set up'}.</p>
+        <p class={cn(text, 'mt-2')}>No comparisons recorded yet{picked ? '' : ', because no decision model is picked'}.</p>
       {/if}
     </div>
     {/if}

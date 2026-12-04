@@ -1646,6 +1646,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_host_past_the_time_budget_says_so_in_the_budgets_terms() {
+        // A server that takes the connection and never answers — the live
+        // case read "The endpoint could not be reached: error sending request
+        // for url (…)", as if the address were wrong. Through the real edge,
+        // so reqwest's own `is_timeout` is what is read. The listener is
+        // never accepted from: the kernel completes the handshake, and the
+        // request waits on a reply that does not come.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let url = format!("http://{}/v1/models", silent.local_addr().unwrap());
+        let http = talaria_retrieval_http::real_http();
+        let err = get_json(&http, &url, None, 150)
+            .await
+            .expect_err("nothing answers");
+        assert_eq!(err.kind(), "unreachable");
+        assert_eq!(err.sentence(), "No answer within 150 ms (the timeout).");
+        // Any other transport failure keeps the sentence it had.
+        assert_eq!(
+            NoAnswer::Unreachable("error trying to connect: dns error".into()).sentence(),
+            "The endpoint could not be reached: error trying to connect: dns error"
+        );
+        drop(silent);
+    }
+
+    #[tokio::test]
     async fn a_refusal_that_echoes_the_bearer_never_carries_the_key() {
         // An endpoint that echoes the bearer it was sent, as a hand-rolled
         // proxy can. The refusal is logged and carried to the admin panel, so

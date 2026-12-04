@@ -879,7 +879,31 @@ async fn fetch_models(
 /// BEFORE it is clipped — a key across the cut would otherwise be shortened
 /// below its pattern's minimum length (a GitHub token cut at 35 of its 36
 /// characters matches nothing) and go out nearly whole.
+///
+/// AN HTML PAGE IS QUOTED BY ITS HEADLINE, NOT ITS MARKUP. A web server's
+/// error page (a 404 from a plain web server, seen live on the decision
+/// port; Apache's and nginx's stock pages, captured) clipped to 300
+/// characters is a doctype, a `<head>` and nothing anyone can read. The
+/// page's `<title>` — else its first `<h1>`, else its visible text — is what
+/// it says, tag-stripped and whitespace-collapsed (`html_heading`). Only a
+/// page with none of those (a head cut off before its title) falls back to
+/// the bytes. Redaction runs before the clip here too.
 pub fn quote_error(text: &str) -> String {
+    quote_error_typed(text, None)
+}
+
+/// `quote_error` with the server's `Content-Type`, where the caller has it:
+/// `text/html` marks a page whatever it opens with. Without one, the markup
+/// decides (`is_html_page`).
+pub fn quote_error_typed(text: &str, content_type: Option<&str>) -> String {
+    let page = text.trim();
+    if !page.is_empty() && is_html_page(content_type, page) {
+        let said = html_heading(page)
+            .or_else(|| html_text(page))
+            .unwrap_or_else(|| page.to_string());
+        let whole = crate::guard::redact_secrets(&said, None).0;
+        return talaria_body::truncate_utf16(&whole, 300).to_string();
+    }
     let clipped = || {
         let whole = crate::guard::redact_secrets(text.trim(), None).0;
         talaria_body::truncate_utf16(&whole, 300).to_string()
@@ -938,15 +962,136 @@ pub fn quote_refusal(text: &str, sent_key: Option<&str>) -> String {
     strike(&quote_error(&strike(text)))
 }
 
+/// THE HEADLINE OF AN HTML PAGE — what a person sees in the tab or at the
+/// top of the page: its `<title>`, else its first `<h1>`, with any tags
+/// inside stripped, the common entities decoded and whitespace collapsed.
+/// None when the page has neither, or both say nothing.
+pub fn html_heading(page: &str) -> Option<String> {
+    element_text(page, "title").or_else(|| element_text(page, "h1"))
+}
+
+/// The text inside a page's first `<name …>…</name>`, cleaned. The tag name
+/// is matched without regard to ASCII case, and only as a whole name:
+/// `<titlebar>` is not `<title>`. An element that is never closed (a page
+/// cut off inside it) says nothing.
+fn element_text(page: &str, name: &str) -> Option<String> {
+    // ASCII lowercasing keeps every byte offset, so an index found in
+    // `lower` slices `page` on the same character boundary.
+    let lower = page.to_ascii_lowercase();
+    let open = format!("<{name}");
+    let close = format!("</{name}");
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(&open) {
+        let after = from + i + open.len();
+        if !matches!(
+            lower.as_bytes().get(after),
+            Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')
+        ) {
+            from = after;
+            continue;
+        }
+        let start = after + lower[after..].find('>')? + 1;
+        let end = start + lower[start..].find(&close)?;
+        let text = clean_html(&page[start..end]);
+        return (!text.is_empty()).then_some(text);
+    }
+    None
+}
+
+/// What a page shows when it has no headline: its text, with its scripts and
+/// styles dropped and every tag stripped. None when nothing is left.
+fn html_text(page: &str) -> Option<String> {
+    let mut rest = page.to_string();
+    for name in ["script", "style"] {
+        loop {
+            let lower = rest.to_ascii_lowercase();
+            let Some(at) = lower.find(&format!("<{name}")) else {
+                break;
+            };
+            let end = lower[at..]
+                .find(&format!("</{name}>"))
+                .map(|e| at + e + name.len() + 3)
+                .unwrap_or(rest.len());
+            rest.replace_range(at..end, " ");
+        }
+    }
+    let text = clean_html(&rest);
+    (!text.is_empty()).then_some(text)
+}
+
+/// Markup to words: tags out (each leaves a space, so `404<br>Not Found`
+/// stays two words), entities decoded, runs of whitespace one space.
+fn clean_html(markup: &str) -> String {
+    let mut text = String::with_capacity(markup.len());
+    let mut in_tag = false;
+    for c in markup.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                text.push(' ');
+            }
+            _ if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    decode_entities(&text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The entities an error page's headline uses: the five XML ones, `&nbsp;`,
+/// and numeric references. Anything else is left as written.
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let entity = tail
+            .find(';')
+            .filter(|end| *end <= 10)
+            .map(|end| &tail[1..end]);
+        let decoded = entity.and_then(|e| match e {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => e
+                .strip_prefix("#x")
+                .or_else(|| e.strip_prefix("#X"))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| e.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        });
+        match (decoded, entity) {
+            (Some(c), Some(e)) => {
+                out.push(c);
+                rest = &tail[e.len() + 2..];
+            }
+            _ => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The note a failed catalog read carries: the status, then the provider's
 /// own words (`quote_refusal`), never a sentence of ours in their place. Only
 /// a 404 keeps a next step after the quote, because "Not Found" alone does not
 /// say what to do: most often the provider publishes no catalog at all.
 ///
-/// Two bodies are not quoted. An empty one has nothing to say. An HTML page is
-/// a website's error page (observed: Together's Next.js 404, Hugging Face's
-/// 401, Apache's and nginx's stock 404s), and three hundred characters of its
-/// markup would bury the status.
+/// An empty body has nothing to quote. An HTML page is a website's error page
+/// (observed: Together's Next.js 404, Hugging Face's 401, Apache's and
+/// nginx's stock 404s): the note names it as one and quotes its headline
+/// (`html_heading`) — never its markup, which would bury the status — and a
+/// page whose headline was cut off is named alone.
 fn catalog_refusal(
     status: u16,
     content_type: Option<&str>,
@@ -955,15 +1100,20 @@ fn catalog_refusal(
 ) -> String {
     let trimmed = body.trim_start();
     let html = !trimmed.is_empty() && is_html_page(content_type, trimmed);
-    let quote = if html || trimmed.is_empty() {
+    let quote = if trimmed.is_empty() {
         String::new()
+    } else if html {
+        html_heading(trimmed)
+            .map(|h| quote_refusal(&h, sent_key))
+            .unwrap_or_default()
     } else {
         quote_refusal(body, sent_key)
     };
     let mut note = format!("provider answered {status}");
     if html {
         note.push_str(" with an HTML page");
-    } else if !quote.is_empty() {
+    }
+    if !quote.is_empty() {
         note.push_str(": ");
         note.push_str(&quote);
     }
@@ -1376,7 +1526,8 @@ mod tests {
         // answer. Bytes we cannot parse are still the most informative thing
         // available.
         assert_eq!(quote_error("  502 Bad Gateway\n"), "502 Bad Gateway");
-        assert_eq!(quote_error("<html>nginx</html>"), "<html>nginx</html>");
+        // A page with no headline is quoted by the words it shows.
+        assert_eq!(quote_error("<html>nginx</html>"), "nginx");
         // An envelope present but empty is not a message.
         assert_eq!(quote_error(r#"{"detail":"   "}"#), r#"{"detail":"   "}"#);
         assert_eq!(quote_error(r#"{"detail":[]}"#), r#"{"detail":[]}"#);
@@ -1737,11 +1888,19 @@ mod tests {
                         "{request}"
                     );
                 }
-                None => assert_eq!(
-                    note,
-                    format!("provider answered {status} with an HTML page{next}"),
-                    "{request}"
-                ),
+                None => {
+                    // A web page: named, and quoted by its headline where
+                    // the capture kept one — never by its markup.
+                    let headline = html_heading(body)
+                        .map(|h| format!(": {h}"))
+                        .unwrap_or_default();
+                    assert_eq!(
+                        note,
+                        format!("provider answered {status} with an HTML page{headline}{next}"),
+                        "{request}"
+                    );
+                    assert!(!quote_error(body).contains("<head"), "{request}");
+                }
             }
             // A server that names no Content-Type gets the same reading: no
             // API answer above opens like markup, and every page does.
@@ -1773,7 +1932,7 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_404_keeps_its_next_step_and_a_web_page_is_named_not_quoted() {
+    fn a_catalog_404_keeps_its_next_step_and_a_web_page_is_named_by_its_headline() {
         let json = Some("application/json");
         assert_eq!(
             catalog_refusal(404, json, r#"{"detail":"Not Found"}"#, None),
@@ -1787,6 +1946,12 @@ mod tests {
         let apache = "<!DOCTYPE HTML PUBLIC \"-//IETF//DTD HTML 2.0//EN\">\n<html><head>\n<title>404 Not Found</title>";
         assert_eq!(
             catalog_refusal(404, None, apache, None),
+            format!("provider answered 404 with an HTML page: 404 Not Found{NO_CATALOG}")
+        );
+        // A head cut off before its title closes says nothing more than that
+        // it is a page.
+        assert_eq!(
+            catalog_refusal(404, None, "<!DOCTYPE html><html><head><title>404 Not", None),
             format!("provider answered 404 with an HTML page{NO_CATALOG}")
         );
         for page in [
@@ -1819,6 +1984,113 @@ mod tests {
         assert_eq!(
             catalog_refusal(502, None, "  \n", None),
             "provider answered 502"
+        );
+    }
+
+    #[test]
+    fn an_html_error_page_is_quoted_by_its_title_never_by_its_markup() {
+        // Captured 2026-12-04 (UTC), the stock 404 pages of Apache
+        // (archive.apache.org) and nginx (www.kernel.org): the rows of SEEN.
+        let apache = "<!DOCTYPE HTML PUBLIC \"-//IETF//DTD HTML 2.0//EN\">\n<html><head>\n<title>404 Not Found</title>\n</head><body>\n<h1>Not Found</h1>\n<p>The requested URL was not found on this server.</p>\n</body></html>\n";
+        let nginx = "<html>\n<head><title>404 Not Found</title></head>\n<body>\n<center><h1>404 Not Found</h1></center>\n<hr><center>nginx</center>\n</body>\n</html>\n";
+        for page in [apache, nginx] {
+            assert_eq!(quote_error(page), "404 Not Found", "{page}");
+            assert_eq!(quote_refusal(page, None), "404 Not Found", "{page}");
+            assert_eq!(html_heading(page).as_deref(), Some("404 Not Found"));
+        }
+        // The server's Content-Type marks a page whatever it opens with.
+        assert_eq!(
+            quote_error_typed(
+                "<!-- edge --><title>Forbidden</title>",
+                Some("text/html; charset=utf-8")
+            ),
+            "Forbidden"
+        );
+        // An API's answer is read as one, whatever its body holds.
+        assert_eq!(
+            quote_error_typed(
+                r#"{"error":{"message":"<title>x</title>"}}"#,
+                Some("application/json")
+            ),
+            "<title>x</title>"
+        );
+    }
+
+    #[test]
+    fn a_headline_is_the_title_else_the_first_h1_cleaned_of_tags_and_entities() {
+        // No title: the first h1, its inline tags stripped.
+        assert_eq!(
+            html_heading("<html><body><h1 class=\"x\">Service <em>Unavailable</em></h1><h1>two</h1></body></html>")
+                .as_deref(),
+            Some("Service Unavailable")
+        );
+        // Case, attributes, entities and whitespace.
+        assert_eq!(
+            html_heading("<HTML><HEAD><TITLE lang=\"en\">\n  Bad &amp; Gateway&nbsp;&#8212; &#x41;&lt;b&gt;\n</TITLE>")
+                .as_deref(),
+            Some("Bad & Gateway — A<b>")
+        );
+        // A line break inside keeps two words apart.
+        assert_eq!(
+            html_heading("<h1>404<br>Not Found</h1>").as_deref(),
+            Some("404 Not Found")
+        );
+        // Only the whole tag name: <titlebar> is not a title. An empty title
+        // gives way to the h1, and a page with neither has no headline.
+        assert_eq!(
+            html_heading("<titlebar>no</titlebar><title> </title><h1>yes</h1>").as_deref(),
+            Some("yes")
+        );
+        assert_eq!(
+            html_heading("<html><body><p>Forbidden</p></body></html>"),
+            None
+        );
+        assert_eq!(html_heading("<title>never closed"), None);
+        // An entity this does not know, or a bare ampersand, is left as written.
+        assert_eq!(
+            html_heading("<title>R&D &copy; &x</title>").as_deref(),
+            Some("R&D &copy; &x")
+        );
+    }
+
+    #[test]
+    fn a_page_with_no_headline_is_quoted_by_its_text_and_one_with_none_by_its_bytes() {
+        assert_eq!(
+            quote_error(
+                "<!doctype html><html><head><style>p{color:red}</style><script>var k=1</script></head><body><p>Bad   Gateway</p></body></html>"
+            ),
+            "Bad Gateway"
+        );
+        // A head cut off before anything visible: the bytes, clipped, as before.
+        let head = "<!DOCTYPE html>\n<html class=\"\" lang=\"en\">\n<head>";
+        assert_eq!(quote_error(head), head);
+    }
+
+    #[test]
+    fn a_key_in_a_pages_title_is_redacted_before_the_title_is_clipped() {
+        let token = format!("ghp_{}", "A1".repeat(18));
+        let page = format!("<html><title>{} {token}</title></html>", "e".repeat(280));
+        let said = quote_error(&page);
+        assert!(!said.contains("ghp_") && !said.contains("A1A1A1"), "{said}");
+        assert!(said.contains("[redacted"), "{said}");
+        assert!(said.encode_utf16().count() <= 300, "clipped");
+        // And a key the request sent is struck from a page's title too.
+        let key = "hostkey-not-a-real-one-0123456789";
+        assert_eq!(
+            quote_refusal(
+                &format!("<html><title>rejected {key}</title></html>"),
+                Some(key)
+            ),
+            "rejected [redacted key]"
+        );
+        assert_eq!(
+            catalog_refusal(
+                401,
+                Some("text/html"),
+                &format!("<title>rejected {key}</title>"),
+                Some(key)
+            ),
+            "provider answered 401 with an HTML page: rejected [redacted key]"
         );
     }
 
