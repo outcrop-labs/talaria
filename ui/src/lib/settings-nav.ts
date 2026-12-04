@@ -217,7 +217,8 @@ const KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   // each offers. It was labelled "Providers" until the other model classes
   // joined, and that is still the word people search for, so it is a keyword
   // here — and a row keyword lands on the page's first tab, which is that tab.
-  '/models': ['llm', 'providers', 'endpoints', 'keys', 'pricing'],
+  // Pricing is on that tab too, as a tab keyword, so the match names the tab.
+  '/models': ['llm', 'providers', 'endpoints', 'keys'],
   // The page is called Tools. The protocol's name is how people who know it look for it.
   '/mcp': ['mcp', 'model context protocol', 'servers', 'connectors', 'integrations'],
   '/templates': ['tickets', 'plans'],
@@ -229,7 +230,8 @@ const KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   // Knowledge search's own words are on its tab (TAB_KEYWORDS), not here, so
   // "retrieval" lands on that tab rather than on Oversight.
   '/admin/agents': ['admin', 'instance', 'rules', 'judge', 'quality review', 'guardrails', 'coding subscriptions', 'check-ins', 'repositories', 'github', 'pull requests', 'searxng'],
-  '/admin/storage': ['admin', 'instance', 'files', 'uploads', 's3', 'bucket', 'replica', 'credentials', 'encryption', 'updates', 'limits'],
+  // LLM budgets moved to Models › Access & limits, and "limits" with them.
+  '/admin/storage': ['admin', 'instance', 'files', 'uploads', 's3', 'bucket', 'replica', 'credentials', 'encryption', 'updates'],
 }
 
 /** Words a page tab is found by besides its label, keyed by the tab's
@@ -239,6 +241,12 @@ const TAB_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   // Where GitHub is connected: an admin looking for it types "github", not "git hosts".
   '/admin/git': ['github', 'forgejo', 'gitea', 'private key', 'connect'],
   '/admin/github': ['github', 'permissions', 'token', 'workflows', 'repositories', 'developer', 'installation'],
+  // Each provider's dialog prices its models: a manual rate, included in a
+  // plan, a retried lookup. The Cost tab lists what is unpriced and links
+  // there, so these words find the place where the fix is.
+  '/models': ['pricing', 'prices', 'unpriced', 'included in a plan'],
+  // LLM budgets moved here from Data & security; the label says "limits".
+  '/models/access': ['budget', 'budgets', 'llm budgets', 'spend cap', 'spending limit', 'ceilings'],
   // On the tab and not the Models row, so "jev" lands on Decision models
   // rather than on the page's first tab, where nothing says Jev.
   '/models/decision': ['decision', 'decisions', 'jev', 'typesafe', 'system one', 'classifier', 'tei'],

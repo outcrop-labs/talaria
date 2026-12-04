@@ -2,6 +2,7 @@
   import { KeyRound } from '@lucide/svelte'
   import SettingsRow from '@/components/settings/SettingsRow.svelte'
   import SettingsRowMenu from '@/components/settings/SettingsRowMenu.svelte'
+  import Chip from '@/components/ui/Chip.svelte'
   import StatusDot from '@/components/ui/StatusDot.svelte'
   import type { MenuIcon } from '@/components/ui/context-menu.svelte'
   import { cogMenuIcon } from '@/components/ui/settings-cog'
@@ -9,7 +10,15 @@
   import type { LlmEndpoint } from '@/lib/fleet-defs'
   import ModelsEndpointModal from './ModelsEndpointModal.svelte'
 
-  let { ep }: { ep: LlmEndpoint } = $props()
+  let {
+    ep,
+    unpriced = 0,
+  }: {
+    ep: LlmEndpoint
+    /** Models with usage in the last 30 days that nothing prices: their fix
+     *  is in this provider's dialog, so the row says how many. */
+    unpriced?: number
+  } = $props()
 
   // 'key' opens the dialog with the cursor in the key field.
   let managing = $state<false | 'manage' | 'key'>(false)
@@ -34,6 +43,7 @@
 <div>
   <SettingsRow label={ep.name} onOpen={() => (managing = 'manage')} openLabel={`Manage ${ep.name}`}>
     {#snippet icon()}<ProviderMark provider={ep.provider} name={ep.name} class="border-0 bg-transparent" />{/snippet}
+    {#snippet meta()}{#if unpriced > 0}<Chip tone="warn" title="Used in the last 30 days with no price, so spend is understated">{unpriced} unpriced</Chip>{/if}{/snippet}
     {#snippet hint()}
       {ep.models.length} model{ep.models.length === 1 ? '' : 's'}
       {#if showsUrl}· <span class="font-mono text-xs">{ep.baseUrl}</span>{/if}

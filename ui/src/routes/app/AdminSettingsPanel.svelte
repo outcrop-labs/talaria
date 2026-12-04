@@ -13,6 +13,7 @@
   import { inlineEditKeys } from '@/components/ui/control'
   import { useSavedFlash } from '@/components/ui/save-button.svelte'
   import { sameToolsets, toggleToolset, toolsetRows } from '@/components/fleet/toolsets'
+  import { budgetSummary } from '@/components/models/budgets'
   import { putJson } from '@/lib/fetch-json'
   import { toastError } from '@/lib/toast.svelte'
   import { useAdminSettings } from './admin'
@@ -35,64 +36,6 @@
     }
     days = ''
     autosave.flash('audit')
-    await qc.invalidateQueries({ queryKey: ['admin-settings'] })
-  }
-
-  // ── LLM budgets ────────────────────────────────────────────────────────────
-  // Blank = unlimited for every cap, and unlimited is the default an upgraded
-  // deployment keeps. Edits are string state over the loaded numbers (null =
-  // "not touched yet"), the AdminOrgPanel pattern.
-  let win = $state<string | null>(null)
-  let orgTokens = $state<string | null>(null)
-  let orgUsd = $state<string | null>(null)
-  let perTokens = $state<string | null>(null)
-  let perUsd = $state<string | null>(null)
-  const b = $derived(data?.llmBudgets)
-  const capVal = (v: string | null, loaded: number | null | undefined) =>
-    v ?? (typeof loaded === 'number' && loaded > 0 ? String(loaded) : '')
-  const winVal = $derived(win ?? String(b?.windowHours ?? 24))
-  const orgTokensVal = $derived(capVal(orgTokens, b?.org?.tokens))
-  const orgUsdVal = $derived(capVal(orgUsd, b?.org?.usd))
-  const perTokensVal = $derived(capVal(perTokens, b?.perAgent?.tokens))
-  const perUsdVal = $derived(capVal(perUsd, b?.perAgent?.usd))
-  const caps = (tokens: string, usd: string) => ({
-    tokens: tokens.trim() === '' ? null : Number(tokens),
-    usd: usd.trim() === '' ? null : Number(usd),
-  })
-  const numeric = (...vals: Array<string | null>) => vals.every((v) => v === null || v.trim() === '' || Number.isFinite(Number(v)))
-  const budgetsValid = $derived(numeric(orgTokens, orgUsd, perTokens, perUsd) && Number.isFinite(Number(winVal)) && Number(winVal) >= 1)
-  const budgetsDirty = $derived(
-    !!b &&
-      (orgTokensVal !== capVal(null, b.org?.tokens) ||
-        orgUsdVal !== capVal(null, b.org?.usd) ||
-        perTokensVal !== capVal(null, b.perAgent?.tokens) ||
-        perUsdVal !== capVal(null, b.perAgent?.usd) ||
-        Number(winVal) !== b.windowHours),
-  )
-  // The three rows go out in one write. The row that was left says it saved.
-  type BudgetRow = 'window' | 'org' | 'each'
-  const commitBudgets = async (row: BudgetRow) => {
-    if (!budgetsValid || !budgetsDirty) return
-    await saveBudgets(row)
-  }
-  const saveBudgets = async (row: BudgetRow) => {
-    try {
-      await putJson<{ ok: true }>('/api/admin/settings', {
-        // The panel edits the two shared scopes; per-caller overrides live in
-        // the API and must ride along untouched or this save would erase them.
-        llmBudgets: {
-          windowHours: Number(winVal),
-          org: caps(orgTokensVal, orgUsdVal),
-          perAgent: caps(perTokensVal, perUsdVal),
-          agents: b?.agents ?? {},
-        },
-      })
-    } catch (e) {
-      toastError('Save failed', e)
-      return
-    }
-    win = orgTokens = orgUsd = perTokens = perUsd = null
-    autosave.flash(row)
     await qc.invalidateQueries({ queryKey: ['admin-settings'] })
   }
 
@@ -164,10 +107,12 @@
   <span class="{width} shrink-0 font-sans text-[13px] leading-5 text-muted">{word}</span>
 {/snippet}
 
+<!-- What is left of the old Limits section once LLM budgets moved to Models ›
+     Access & limits: two instance-wide settings with nothing else in common,
+     so the title names both. -->
 <SettingsSection
-  title="Limits"
-  description="Ceilings that apply to every agent, API key and built-in feature."
-  info="A call is refused once the spend recorded in the window reaches a limit, and it resumes as older spend ages out. A dollar limit ignores models with no price set, which the Models page lists. A token limit counts everything."
+  title="Schedules and audit"
+  description="How often an agent's schedule may fire, and how long the audit log keeps its record."
 >
   <SettingsGroup>
     <!-- An empty retention box reads as "0 = keep forever". Saving from there
@@ -175,91 +120,11 @@
          never reach the form — QueryState's error branch owns that. -->
     <QueryState query={query} errorTitle="Could not load your settings" errorVariant="compact">
       {#snippet skeleton()}
-        {#each ['Spending window', 'Whole organization', 'Each agent or key'] as label (label)}
+        {#each ['Fastest schedule', 'Audit log'] as label (label)}
           <SettingsRow {label}><Skeleton class="h-9 w-[164px]" /></SettingsRow>
         {/each}
       {/snippet}
       {#snippet children(data)}
-        <SettingsRow label="Spending window" hint="How many hours of spend each limit counts." saved={autosave.saved('window')}>
-          <span class="flex items-center gap-2">
-            <Input
-              size="sm"
-              type="number"
-              min="1"
-              aria-label="Spending window in hours"
-              value={winVal}
-              oninput={(e) => (win = e.currentTarget.value)}
-              onblur={() => void commitBudgets('window')}
-              onkeydown={inlineEditKeys(() => (win = null))}
-              class="w-[100px]"
-            />
-            {@render unit('hours')}
-          </span>
-        </SettingsRow>
-        <SettingsRow label="Whole organization" hint="In tokens, in dollars, or both, and empty means no limit." saved={autosave.saved('org')}>
-          <span class="flex items-center gap-2">
-            <Input
-              size="sm"
-              type="number"
-              min="0"
-              aria-label="Organization token limit"
-              placeholder="No limit"
-              value={orgTokensVal}
-              oninput={(e) => (orgTokens = e.currentTarget.value)}
-              onblur={() => void commitBudgets('org')}
-              onkeydown={inlineEditKeys(() => (orgTokens = null))}
-              class="w-[136px]"
-            />
-            {@render unit('tokens', 'w-12')}
-          </span>
-          <span class="flex items-center gap-2">
-            <Input
-              size="sm"
-              type="number"
-              min="0"
-              aria-label="Organization dollar limit"
-              placeholder="No limit"
-              value={orgUsdVal}
-              oninput={(e) => (orgUsd = e.currentTarget.value)}
-              onblur={() => void commitBudgets('org')}
-              onkeydown={inlineEditKeys(() => (orgUsd = null))}
-              class="w-[100px]"
-            />
-            {@render unit('dollars')}
-          </span>
-        </SettingsRow>
-        <SettingsRow label="Each agent or key" hint="The same limits, counted for one agent or API key at a time." saved={autosave.saved('each')}>
-          <span class="flex items-center gap-2">
-            <Input
-              size="sm"
-              type="number"
-              min="0"
-              aria-label="Token limit for each agent or key"
-              placeholder="No limit"
-              value={perTokensVal}
-              oninput={(e) => (perTokens = e.currentTarget.value)}
-              onblur={() => void commitBudgets('each')}
-              onkeydown={inlineEditKeys(() => (perTokens = null))}
-              class="w-[136px]"
-            />
-            {@render unit('tokens', 'w-12')}
-          </span>
-          <span class="flex items-center gap-2">
-            <Input
-              size="sm"
-              type="number"
-              min="0"
-              aria-label="Dollar limit for each agent or key"
-              placeholder="No limit"
-              value={perUsdVal}
-              oninput={(e) => (perUsd = e.currentTarget.value)}
-              onblur={() => void commitBudgets('each')}
-              onkeydown={inlineEditKeys(() => (perUsd = null))}
-              class="w-[100px]"
-            />
-            {@render unit('dollars')}
-          </span>
-        </SettingsRow>
         <SettingsRow
           label="Fastest schedule"
           hint="The shortest gap allowed between an agent's scheduled runs. 0 means no limit."
@@ -299,6 +164,19 @@
     </QueryState>
   </SettingsGroup>
 </SettingsSection>
+
+<!-- FOR ONE RELEASE ONLY: LLM budgets were set here, as the Limits section,
+     through v0.15.1, and an operator who looks for them here is told where
+     they went and what they are set to. It ships in the first release after
+     v0.15.1; remove it in the release after that one. -->
+{#if data}
+  <SettingsGroup>
+    <NoticeRow status="idle">
+      LLM budgets are now on <a href="/models/access" class="text-accent hover:underline">Models › Access & limits</a>.
+      {budgetSummary(data.llmBudgets)}
+    </NoticeRow>
+  </SettingsGroup>
+{/if}
 
 {#if floorRows.length}
   <SettingsSection

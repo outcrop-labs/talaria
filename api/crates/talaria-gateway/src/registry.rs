@@ -212,8 +212,8 @@ pub async fn list_endpoints_wire(pg: &PgPool) -> Result<Vec<serde_json::Value>, 
     .fetch_all(pg)
     .await?;
     // An admin's pricing decisions, keyed by the ledger's endpoint TEXT —
-    // shown on the endpoint they name, read-only here (the cost page's
-    // unpriced panel is where they are set).
+    // listed on the endpoint they name, whose dialog on Models › Language
+    // models sets them (PUT/DELETE /api/cost/prices; this read only lists).
     type OverrideRow = (
         String,
         String,

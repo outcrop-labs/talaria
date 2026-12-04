@@ -173,8 +173,8 @@ export interface LlmEndpoint {
     fetchedAt: string
   }>
   /** An admin's pricing for this endpoint's models no source prices: a
-   *  manual rate, or "included in a plan" ($0, labelled). Set on the Cost
-   *  tab's unpriced panel; shown read-only here. */
+   *  manual rate, or "included in a plan" ($0, labelled). Set in the
+   *  provider's dialog on Models › Language models, through /api/cost/prices. */
   adminPrices?: Array<{
     model: string
     mode: 'manual' | 'included'

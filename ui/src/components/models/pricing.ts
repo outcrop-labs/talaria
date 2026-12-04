@@ -1,15 +1,21 @@
-// Unpriced cloud usage, as the Cost tab's admin panel reads and fixes it
-// (GET /api/cost/unpriced, PUT/DELETE /api/cost/prices,
-// POST /api/cost/unpriced/lookup — all admin). The decisions — the price
-// precedence and each model's reason — are the api's; this module only
-// names them, shapes the request bodies, and says what a save did.
+// Model pricing: how each provider's models are priced, and an admin's three
+// fixes for one nothing prices (GET /api/cost/unpriced, PUT/DELETE
+// /api/cost/prices, POST /api/cost/unpriced/lookup — all admin). The fixes
+// are made on the provider, in its dialog on Models › Language models.
+// Observability › Cost lists what is still unpriced, and each row links to
+// the provider. The decisions — the price precedence and each model's reason —
+// are the api's; this module only names them, shapes the request bodies, and
+// says what a save did.
 import { createQuery } from '@tanstack/svelte-query'
 import type { ChipTone } from '@/components/ui/chip'
 import { delJson, getJson, postJson, putJson } from '@/lib/fetch-json'
+import type { LlmEndpoint } from '@/lib/fleet-defs'
 import { formatTokens, formatUsd } from '@/lib/format'
 import { resolve, type MaybeGetter } from '@/lib/reactive-arg'
 
-/** The Cost tab anchor the "Unpriced cloud usage" alert links to. */
+/** The anchor of the Cost tab's list of unpriced models. The "Unpriced cloud
+ *  usage" alert linked here until pricing moved to Models, and those links
+ *  stay in alert history and old docs, so the list keeps the anchor. */
 export const UNPRICED_ANCHOR = 'unpriced'
 
 export const REASON_CODES = [
@@ -134,9 +140,10 @@ export function useUnpriced(enabled: MaybeGetter<boolean>) {
   }))
 }
 
-/** Every query a pricing change moves: this list, the ledger totals, and the
- *  alert that counts unpriced tokens. */
-export const PRICING_QUERY_KEYS = [['cost-unpriced'], ['cost'], ['alerts']] as const
+/** Every query a pricing change moves: this list, the ledger totals, the
+ *  alert that counts unpriced tokens, and the registry, which lists each
+ *  provider's own pricing. */
+export const PRICING_QUERY_KEYS = [['cost-unpriced'], ['cost'], ['alerts'], ['fleet-endpoints']] as const
 
 /** What the panel calls the endpoint a row was booked under. */
 export const endpointLabel = (endpoint: string): string => (endpoint === '' ? '(no endpoint)' : endpoint)
@@ -195,6 +202,13 @@ export interface PriceForm {
 }
 
 export const emptyPriceForm = (): PriceForm => ({ input: '', output: '', cacheWrite: '', cacheRead: '', note: '' })
+
+/** The form over a setting that exists, so changing a manual rate starts from
+ *  the rate. An included setting brings only its note: it has no rates. */
+export function priceFormOf(s: Pick<PriceSetting, 'mode' | 'in' | 'out' | 'cacheWrite' | 'cacheRead' | 'note'> | null): PriceForm {
+  const rate = (n: number | null) => (s?.mode === 'manual' && n !== null ? String(n) : '')
+  return { input: rate(s?.in ?? null), output: rate(s?.out ?? null), cacheWrite: rate(s?.cacheWrite ?? null), cacheRead: rate(s?.cacheRead ?? null), note: s?.note ?? '' }
+}
 
 export interface PriceTarget {
   endpoint: string
@@ -278,3 +292,166 @@ export const clearPrice = (target: PriceTarget) =>
 
 export const retryLookup = (target: PriceTarget) =>
   postJson<{ priced: boolean; reason: UnpricedReason | null; repriced: Repriced }>('/api/cost/unpriced/lookup', target)
+
+// ── One provider's models, priced ──────────────────────────────────────────
+// The provider dialog's Pricing list: one row per model, saying what its
+// calls are priced by right now, beside the fixes. It reads three sources
+// that each know part of it: the registry (the models the provider lists,
+// their published rates, the admin's settings), and the unpriced overview
+// (what the last 30 days left unpriced, and what each setting prices).
+
+/** A provider's published rate, as the registry lists it. Read-only. */
+export type PublishedPrice = NonNullable<LlmEndpoint['providerPrices']>[number]
+/** An admin's setting for one of the provider's models, as the registry
+ *  lists it on the provider. */
+export type AdminPrice = NonNullable<LlmEndpoint['adminPrices']>[number]
+
+/** What a model's calls are priced by, in the order the api decides it — the
+ *  provider's own charge first, which is per call and so never a state here.
+ *  `unpriced` leads `published`: the ledger is the fact, and a published rate
+ *  that covers no call (a variant the calls do not name) is not a price. */
+export type PricingState = 'included' | 'unpriced' | 'published' | 'manual' | 'fuzzy' | 'none'
+
+/** An admin's setting on a provider row, with what it prices once the
+ *  overview has answered. */
+export type PricingSetting = AdminPrice & Partial<Pick<PriceSetting, 'setBy' | 'updatedAt' | 'rowsPriced' | 'tokensPriced' | 'shadowed'>>
+
+export interface ModelPricingRow {
+  model: string
+  /** On the provider's model list. A row that is not is usage or a setting
+   *  under the provider's name for a model it no longer lists. */
+  listed: boolean
+  state: PricingState
+  /** The model's published rate: the model-level one, else its first
+   *  variant's (an OpenRouter endpoint's). */
+  published: PublishedPrice | null
+  /** Every published rate the model has, variants included. */
+  publishedCount: number
+  /** The admin's setting, with what it prices when the overview has loaded. */
+  setting: PricingSetting | null
+  fuzzy: FuzzyPriced | null
+  unpriced: UnpricedModel | null
+}
+
+/** One provider's pricing rows: its listed models in its own order, then
+ *  anything else booked or priced under its name, by id. `endpoint` is the
+ *  ledger's text, which is the provider's name. Rows booked with no model id
+ *  are left out: nothing can price them. */
+export function pricingRows(input: {
+  endpoint: string
+  models: readonly string[]
+  published?: readonly PublishedPrice[]
+  adminPrices?: readonly AdminPrice[]
+  overview?: UnpricedOverview
+}): ModelPricingRow[] {
+  const { endpoint, overview } = input
+  const ours = <T extends { endpoint: string }>(xs: readonly T[] | undefined): T[] => (xs ?? []).filter((x) => x.endpoint === endpoint)
+  const unpriced = ours(overview?.unpriced).filter(canFix)
+  const fuzzy = ours(overview?.fuzzy)
+  // The overview's setting says what it prices; the registry's is there
+  // first, and is the one left when the overview has not answered.
+  const settings = new Map<string, PricingSetting>()
+  for (const p of input.adminPrices ?? []) settings.set(p.model, { ...p })
+  for (const p of ours(overview?.prices)) {
+    settings.set(p.model, {
+      model: p.model,
+      mode: p.mode,
+      in: p.in,
+      out: p.out,
+      cacheWrite: p.cacheWrite,
+      cacheRead: p.cacheRead,
+      note: p.note,
+      setBy: p.setBy,
+      updatedAt: p.updatedAt,
+      rowsPriced: p.rowsPriced,
+      tokensPriced: p.tokensPriced,
+      shadowed: p.shadowed,
+    })
+  }
+  const listed = [...new Set(input.models)]
+  const others = [...new Set([...settings.keys(), ...unpriced.map((u) => u.model), ...fuzzy.map((f) => f.model)])]
+    .filter((m) => !listed.includes(m))
+    .sort((a, b) => a.localeCompare(b))
+  return [...listed, ...others].map((model): ModelPricingRow => {
+    const rates = (input.published ?? []).filter((p) => p.model === model)
+    const published = rates.find((p) => p.variant === '') ?? rates[0] ?? null
+    const setting = settings.get(model) ?? null
+    const f = fuzzy.find((x) => x.model === model) ?? null
+    const u = unpriced.find((x) => x.model === model) ?? null
+    const state: PricingState =
+      setting?.mode === 'included'
+        ? 'included'
+        : u
+          ? 'unpriced'
+          : published
+            ? 'published'
+            : setting?.mode === 'manual'
+              ? 'manual'
+              : f
+                ? 'fuzzy'
+                : 'none'
+    return { model, listed: listed.includes(model), state, published, publishedCount: rates.length, setting, fuzzy: f, unpriced: u }
+  })
+}
+
+/** How many of a provider's models have unpriced usage a fix can reach — the
+ *  count its row on Language models carries. */
+export const unpricedCount = (endpoint: string, overview: UnpricedOverview | undefined): number =>
+  new Set((overview?.unpriced ?? []).filter((u) => u.endpoint === endpoint && canFix(u)).map((u) => u.model)).size
+
+/** "$2 in · $8 out per 1M" for a published rate; a missing side reads "—". */
+export function publishedLabel(p: Pick<PublishedPrice, 'in' | 'out'>): string {
+  const side = (n: number | null) => (n === null ? '—' : rate(n))
+  return `${side(p.in)} in · ${side(p.out)} out per 1M`
+}
+
+// ── Usage under a provider that is gone ────────────────────────────────────
+// A ledger row keeps the endpoint text it was booked under, so the 30-day
+// window can hold usage, and settings, under a name no provider has any more
+// (it was removed or renamed), or under none. That history can still be
+// priced (PUT /api/cost/prices takes any endpoint text, "" included), and it
+// is listed under Removed providers on Language models, so pricing has one
+// home even for a provider that has none.
+
+export interface RemovedLedger {
+  /** The ledger's endpoint text; '' for usage booked with no endpoint. */
+  endpoint: string
+  /** Models with unpriced usage a fix can reach. */
+  unpriced: number
+  /** Settings an admin made. */
+  priced: number
+  /** Models priced by a close match. */
+  fuzzy: number
+}
+
+/** Every endpoint text the overview names that no configured provider
+ *  carries, with what is under it; named ones first, by name, and usage with
+ *  no endpoint last. */
+export function removedLedgers(providerNames: readonly string[], overview: UnpricedOverview | undefined): RemovedLedger[] {
+  const live = new Set(providerNames)
+  const by = new Map<string, RemovedLedger>()
+  const at = (endpoint: string) => {
+    let r = by.get(endpoint)
+    if (!r) by.set(endpoint, (r = { endpoint, unpriced: 0, priced: 0, fuzzy: 0 }))
+    return r
+  }
+  for (const u of overview?.unpriced ?? []) if (!live.has(u.endpoint) && canFix(u)) at(u.endpoint).unpriced++
+  for (const p of overview?.prices ?? []) if (!live.has(p.endpoint)) at(p.endpoint).priced++
+  for (const f of overview?.fuzzy ?? []) if (!live.has(f.endpoint)) at(f.endpoint).fuzzy++
+  const named = [...by.values()].filter((r) => r.endpoint !== '').sort((a, b) => a.endpoint.localeCompare(b.endpoint))
+  return [...named, ...(by.has('') ? [by.get('')!] : [])]
+}
+
+/** A removed provider's row hint: "2 unpriced · 1 priced by an admin". */
+export function removedLedgerLine(r: RemovedLedger): string {
+  return [
+    r.unpriced > 0 ? `${r.unpriced} unpriced` : null,
+    r.priced > 0 ? `${r.priced} priced by an admin` : null,
+    r.fuzzy > 0 ? `${r.fuzzy} priced by a close match` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+/** What the Removed providers list calls an endpoint text. */
+export const removedLabel = (endpoint: string): string => (endpoint === '' ? 'No provider recorded' : endpoint)

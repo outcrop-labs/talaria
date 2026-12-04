@@ -3,8 +3,8 @@ import type { AffectedAgent } from '@/lib/models'
 
 // Every model this instance runs. The model classes come first, then the views
 // across them. Language models are the providers and the models each offers:
-// agents' tiers pick from these catalogs, and the class (local/cloud) drives
-// the cost split.
+// agents' tiers pick from these catalogs, the class (local/cloud) drives the
+// cost split, and each cloud provider's dialog is where its models are priced.
 export const MODEL_TABS = [
   // The page is Models, so its first tab says which kind it lists. The id is
   // the URL's and stays: /models has always been this tab. It was "Providers"
@@ -26,7 +26,10 @@ export const MODEL_TABS = [
   // the evidence behind those assignments: an admin reads "which model runs
   // this" and then "and is it any good at it".
   { id: 'fitness', label: 'Fitness' },
-  { id: 'access', label: 'Access' },
+  // Who may pick which model, and how much model calls may spend: the member
+  // allowlist and the LLM budgets, which moved here from Data & security.
+  // The id is the URL's and stays, so /models/access still opens it.
+  { id: 'access', label: 'Access & limits' },
 ] as const
 export type ModelsTab = (typeof MODEL_TABS)[number]['id']
 

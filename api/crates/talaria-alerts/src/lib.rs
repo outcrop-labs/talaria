@@ -1098,8 +1098,13 @@ pub fn refused_credentials_alert(rows: &[RefusedCredential]) -> Option<Alert> {
     })
 }
 
-/// Where the unpriced alert sends an admin: the Cost tab's unpriced panel.
-pub const UNPRICED_HREF: &str = "/observability/cost#unpriced";
+/// Where the unpriced alert sends an admin: Models › Language models, where
+/// each provider's dialog prices its models and its row counts the ones
+/// nothing prices (usage under a provider that is gone is listed there too,
+/// under Removed providers). The alert linked the Cost tab's unpriced list
+/// until pricing moved; that anchor still lands on the list, whose rows link
+/// here, so links in alert history keep working.
+pub const UNPRICED_HREF: &str = "/models";
 
 /// The "Unpriced cloud usage" warning for the window's unpriced cloud tokens,
 /// or None when there are none — the whole decision, so a test can hold the
@@ -1109,7 +1114,7 @@ pub fn unpriced_alert(unpriced_cloud_tokens: i64) -> Option<Alert> {
         severity: AlertSeverity::Warning,
         title: "Unpriced cloud usage".into(),
         detail: format!(
-            "{} cloud tokens (30d) have no price, so spend is understated. Set a price, mark the model included in a plan, or retry the price lookup.",
+            "{} cloud tokens (30d) have no price, so spend is understated. On the model's provider in Models → Language models, set a price, mark the model included in a plan, or retry the price lookup.",
             fmt(unpriced_cloud_tokens)
         ),
         href: UNPRICED_HREF,
@@ -1163,15 +1168,17 @@ mod tests {
     use talaria_git_hosts::{Level, PermissionSet};
 
     #[test]
-    fn the_unpriced_alert_names_the_tokens_and_links_the_panel_that_fixes_them() {
+    fn the_unpriced_alert_names_the_tokens_and_links_the_providers_that_price_them() {
         assert!(unpriced_alert(0).is_none(), "nothing unpriced, no alert");
         let alert = unpriced_alert(1_234_567).expect("unpriced tokens raise it");
         assert_eq!(alert.severity, AlertSeverity::Warning);
         assert_eq!(alert.title, "Unpriced cloud usage");
-        assert_eq!(alert.href, "/observability/cost#unpriced");
+        // Pricing is set on each provider, on Models › Language models, and
+        // the detail names the place the link opens.
+        assert_eq!(alert.href, "/models");
         assert!(alert.detail.starts_with(&fmt(1_234_567)));
-        // It no longer sends anyone to /models, where no price can be set.
-        assert!(!alert.detail.contains("/models"));
+        assert!(alert.detail.contains("Models → Language models"));
+        assert!(!alert.detail.contains("Cost"));
     }
 
     fn collection(name: &str, dim_mismatch: bool) -> talaria_retrieval::migrate::CollectionStatus {

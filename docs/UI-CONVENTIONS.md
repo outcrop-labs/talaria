@@ -99,11 +99,17 @@ instead of styling its own panels:
   name: copy names the page and the tab, and search still finds the three
   pages under "admin".
 - Every model and every model setting lives on Models (`/models`): Language
-  models, Decision models, Retrieval models, Roles, Fitness and Access. A
-  setting that moves there leaves one pointer where it was — a line that names
-  the value and links to its tab (Quality review's judge model), or, for one
-  release, a `NoticeRow` saying where it went (the decision model on
-  Oversight, the reranker on Knowledge search).
+  models, Decision models, Retrieval models, Roles, Fitness and Access &
+  limits. Pricing is set per model in each provider's dialog on Language
+  models, and the LLM budgets are on Access & limits. A setting that moves
+  there leaves one pointer where it was — a line that names the value and
+  links to its tab (Quality review's judge model), a list whose rows link to
+  where each is set (the Cost tab's unpriced models, which open their
+  provider), or, for one release, a `NoticeRow` saying where it went (the
+  decision model on Oversight, the reranker on Knowledge search, the budgets
+  on Security). A link into one provider is `/models?provider=<id>`, or
+  `?endpoint=<name>` from a usage row, with `&model=<id>`
+  (`components/models/provider-link.ts`).
 - The page at `/mcp` is called Tools wherever a person reads its name: the
   label comes from `NAV` and `MANAGE_VIEWS` in `lib/nav.ts`. Its blurb names
   the protocol once, and search still finds it under "mcp".
