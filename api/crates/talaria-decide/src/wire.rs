@@ -908,6 +908,8 @@ pub(crate) fn decisions_request(model: Option<&str>, ask: &Ask) -> Value {
         })
         .collect();
     let mut req = serde_json::Map::new();
+    // Always Some here: `model` is required on this wire, and a pick naming
+    // none is refused before a body is built (`pick_needs_model`).
     if let Some(m) = model {
         req.insert("model".into(), json!(m));
     }
@@ -2781,8 +2783,10 @@ mod tests {
         );
         let sent = outbound(WIRE_DECISIONS, Some("gpt-6-luna"), &ask).expect("one body");
         assert_eq!(sent[0].body, documented);
-        // No model, no member — never an empty one.
-        assert!(decisions_request(None, &ask).get("model").is_none());
+        // Every request on this wire names its model: a pick without one is
+        // refused before it is built ("No model is named." — pinned in
+        // hosts.rs), custom endpoints included.
+        assert!(crate::config::sheet(WIRE_DECISIONS).model_required);
     }
 
     #[test]

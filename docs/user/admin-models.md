@@ -179,7 +179,10 @@ OpenAI Decisions answers are read exactly as OpenAI and Vercel document them: ne
 request without a key, so no reply of theirs has been observed. Vercel's public catalog has: it
 lists the models Vercel marks as decision models (`type` is `evaluation`), each with the regions
 it runs in and what its providers keep or train on. OpenAI publishes no decision catalog, so its
-documented model, `gpt-6-luna`, is offered, and any other id can be typed.
+documented model, `gpt-6-luna`, is offered, and any other id can be typed. Every request in this
+format names its model, so a custom endpoint speaking it is never picked on its own: when its
+catalog lists nothing, type the id under **Use another id**. A pick that names no model reads
+*Not usable* — "No model is named." — and nothing is sent.
 
 ### Manage a host
 
@@ -192,7 +195,9 @@ catalog is read, what it answers, the page the facts come from), then:
   provider it comes from and **Stop borrowing**. A key carried over from before each host kept
   its own says so: replace it if it is not this host's.
 - **Models** — what the host's catalog lists as decision models, each with what the catalog
-  states about it (its region, whether data is kept or trained on, its release date) and **Use** and **Test**.
+  states about it (its region, *Zero data retention* or *No prompt training* where the catalog
+  says so — "on some providers" when it says some — and its release date) and **Use** and
+  **Test**. A catalog's no is not shown.
   A catalog whose reader was written from the host's documentation rather than a reply it sent
   is marked *Docs-sourced*. A catalog that marks no model as a decision model is listed whole,
   and says so. A failed read shows the host's own words ("The catalog is unavailable: …"), and a

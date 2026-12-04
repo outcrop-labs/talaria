@@ -103,6 +103,14 @@ pub struct Sheet {
     ///   `logprobs`   derived from a text model's token logprobs, and absent
     ///                entirely on an endpoint that does not serve them
     pub calibration: &'static str,
+    /// DOES EVERY REQUEST ON THIS WIRE HAVE TO NAME A MODEL, whoever hosts
+    /// it? OpenAI Decisions does: its create reference lists `model` with no
+    /// "optional" beside it, and Vercel answers a body without one 400
+    /// `model: Invalid input: expected string, received undefined` (observed;
+    /// talaria-gateway's table of captured refusals). The other wires leave
+    /// it to the preset: a custom endpoint speaking one of them may serve the
+    /// one model it was started with, so it may be picked with no model.
+    pub model_required: bool,
 }
 
 impl Sheet {
@@ -111,6 +119,7 @@ impl Sheet {
         primitives: &[],
         fans_out: false,
         calibration: "none",
+        model_required: false,
     };
 }
 
@@ -124,13 +133,21 @@ impl Sheet {
 ///
 /// `decisions` is System One's sheet in another shape: a predicate is a Noul,
 /// and one request carries up to 400 questions (OpenAI's create reference),
-/// each answered with the model's own probabilities.
+/// each answered with the model's own probabilities — and, unlike System
+/// One, never without a model named.
 pub fn sheet(wire: &str) -> Sheet {
     match wire {
-        WIRE_SYSTEMONE | WIRE_DECISIONS => Sheet {
+        WIRE_SYSTEMONE => Sheet {
             primitives: &["noul", "choice", "score"],
             fans_out: true,
             calibration: "native",
+            model_required: false,
+        },
+        WIRE_DECISIONS => Sheet {
+            primitives: &["noul", "choice", "score"],
+            fans_out: true,
+            calibration: "native",
+            model_required: true,
         },
         WIRE_PREDICT => Sheet {
             // `score` is out because a classification head over ordered
@@ -138,11 +155,13 @@ pub fn sheet(wire: &str) -> Sheet {
             primitives: &["noul", "choice"],
             fans_out: false,
             calibration: "classifier",
+            model_required: false,
         },
         WIRE_CHAT => Sheet {
             primitives: &["noul", "choice", "score"],
             fans_out: true,
             calibration: "logprobs",
+            model_required: false,
         },
         _ => Sheet::NONE,
     }
@@ -293,7 +312,8 @@ pub struct DecideProviderMeta {
     pub needs_wire: bool,
     /// Must the pick name a model? The wires that carry a model id do; a
     /// classifier serves whatever it was started with, and a custom endpoint
-    /// decides for itself.
+    /// decides for itself — unless the wire it declares requires one
+    /// (`pick_needs_model`, the rule every check reads).
     pub needs_model: bool,
     /// The decide route appended to the base; empty = the wire's own.
     pub path: &'static str,
@@ -962,6 +982,7 @@ pub fn presets_public() -> Vec<Value> {
                 "primitives": sheet.primitives,
                 "fansOut": sheet.fans_out,
                 "calibration": sheet.calibration,
+                "modelRequired": sheet.model_required,
             })
         })
         .collect()
@@ -1101,6 +1122,14 @@ pub fn host_wire(host: &Host, meta: &DecideProviderMeta) -> Option<&'static str>
     }
     let declared = host.wire.as_deref()?;
     ALL_WIRES.into_iter().find(|w| *w == declared)
+}
+
+/// MUST A PICK ON THIS HOST NAME A MODEL? Its preset says so, or the wire it
+/// speaks does: a custom endpoint declaring OpenAI Decisions takes no pick
+/// without one, since every request on that wire must carry `model`. A pick
+/// that fails this reads "No model is named." and is never sent.
+pub fn pick_needs_model(host: &Host, meta: &DecideProviderMeta) -> bool {
+    meta.needs_model || host_wire(host, meta).is_some_and(|w| sheet(w).model_required)
 }
 
 /// IS THE PORT SWITCHED OFF — no pick at all? That and nothing else.
@@ -1816,6 +1845,14 @@ mod tests {
                 "{}",
                 want.id
             );
+            // And whether its wire takes no request without a model — read by
+            // the tab for a custom endpoint declaring that wire.
+            assert_eq!(
+                shown["modelRequired"],
+                json!(want.wire == WIRE_DECISIONS),
+                "{}",
+                want.id
+            );
             assert_eq!(shown["borrows"], json!(true), "{}", want.id);
             assert_eq!(
                 shown["catalog"]["observed"],
@@ -1928,8 +1965,24 @@ mod tests {
         assert_eq!(sheet(WIRE_SYSTEMONE).calibration, "native");
         assert_eq!(sheet(WIRE_CHAT).calibration, "logprobs");
         // OpenAI Decisions: every primitive, every question in one request,
-        // the model's own probabilities — System One's sheet in another shape.
-        assert_eq!(sheet(WIRE_DECISIONS), sheet(WIRE_SYSTEMONE));
+        // the model's own probabilities — System One's sheet in another
+        // shape, except that every request on it names a model.
+        assert_eq!(
+            sheet(WIRE_DECISIONS),
+            Sheet {
+                model_required: true,
+                ..sheet(WIRE_SYSTEMONE)
+            }
+        );
+        // The one wire whose docs make `model` required on every request.
+        let required: Vec<&str> = ALL_WIRES
+            .into_iter()
+            .filter(|w| sheet(w).model_required)
+            .collect();
+        assert_eq!(required, vec![WIRE_DECISIONS]);
+        let page =
+            crate::sources::tests::fixture_text("tests/fixtures/docs/openai-decisions-create.txt");
+        assert!(page.contains("- `model: string`\n\n  The model to use."));
         assert_eq!(sheet("grpc"), Sheet::NONE);
         // Each wire's usual route, and the one a custom host of it posts to.
         for (w, path) in [

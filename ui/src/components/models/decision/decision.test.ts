@@ -15,6 +15,7 @@ import {
   hostFacts,
   hostGroups,
   hostHint,
+  hostNeedsModel,
   hostSheet,
   lenderUrl,
   measuredNoConfidence,
@@ -75,17 +76,18 @@ const preset = (over: Partial<Preset> & Pick<Preset, 'id'>): Preset => ({
   primitives: ['noul', 'choice', 'score'],
   fansOut: true,
   calibration: 'native',
+  modelRequired: false,
   ...over,
 })
 
 // In the api's pinned order: Off, Cloud A–Z, Self-hosted A–Z, Custom, built in.
 const PRESETS: Preset[] = [
   preset({ id: 'off', label: 'Off', hosting: 'inferred', base: null, key: 'none', borrows: false, primitives: [], fansOut: false, calibration: 'none', catalog: null }),
-  preset({ id: 'openai', label: 'OpenAI', logo: 'openai', wire: 'decisions', path: '/v1/decisions', catalog: null, fallbackModels: ['gpt-6-luna'], fallbackSource: 'https://developers.openai.com/api/reference/resources/decisions/methods/create' }),
+  preset({ id: 'openai', label: 'OpenAI', logo: 'openai', wire: 'decisions', path: '/v1/decisions', catalog: null, fallbackModels: ['gpt-6-luna'], fallbackSource: 'https://developers.openai.com/api/reference/resources/decisions/methods/create', modelRequired: true }),
   preset({ id: 'openrouter', label: 'OpenRouter', logo: 'openrouter', catalog: { url: '/api/v1/models', auth: 'public', kind: 'list', observed: true } }),
   preset({ id: 'requesty', label: 'Requesty', country: 'per model (its geolocation)' }),
   preset({ id: 'typesafe', label: 'TypeSafe', borrows: false, catalog: { url: '/v1/models', auth: 'withKey', kind: 'list', observed: true }, fallbackModels: ['jev-latest', 'jev-preview'] }),
-  preset({ id: 'vercel', label: 'Vercel AI Gateway', country: 'per model (its regions)', wire: 'decisions', path: '/v1/decisions' }),
+  preset({ id: 'vercel', label: 'Vercel AI Gateway', country: 'per model (its regions)', wire: 'decisions', path: '/v1/decisions', modelRequired: true }),
   preset({ id: 'lmstudio', label: 'LM Studio', hosting: 'selfHosted', country: 'your hardware', base: null, needsUrl: true, key: 'optional', defaultUrl: 'http://localhost:1234', catalog: { url: '/api/v1/models', auth: 'public', kind: 'list', observed: false } }),
   preset({ id: 'ollama', label: 'Ollama', hosting: 'inferred', country: "your hardware, or Ollama's cloud", base: null, needsUrl: true, key: 'optional', logo: 'ollama' }),
   preset({ id: 'tei', label: 'Self-hosted classifier (TEI)', hosting: 'inferred', country: 'your hardware', base: null, needsUrl: true, key: 'optional', needsModel: false, wire: 'predict', path: '/predict', catalog: { url: '/info', auth: 'public', kind: 'info', observed: true }, primitives: ['noul', 'choice'], fansOut: false, calibration: 'classifier' }),
@@ -287,6 +289,17 @@ describe("a host's sheet and facts", () => {
     expect(hostSheet(OR, undefined, PRESETS)).toBeNull()
   })
 
+  it('needs a model where the preset does, or where the wire takes no request without one', () => {
+    expect(hostNeedsModel(OR, P('openrouter'), PRESETS)).toBe(true)
+    expect(hostNeedsModel(TEI, P('tei'), PRESETS)).toBe(false)
+    // A custom endpoint: only OpenAI Decisions names a model on every request.
+    expect(hostNeedsModel({ ...CUSTOM, wire: 'decisions' }, P('custom'), PRESETS)).toBe(true)
+    for (const wire of ['systemone', 'chat', 'predict', null]) {
+      expect(hostNeedsModel({ ...CUSTOM, wire }, P('custom'), PRESETS), String(wire)).toBe(false)
+    }
+    expect(hostNeedsModel(CUSTOM, undefined, PRESETS)).toBe(false)
+  })
+
   it('lists what the preset declares, where requests go, and the page it comes from', () => {
     const facts = hostFacts({ ...OR, route: 'https://openrouter.ai/api/v1/systemone' }, { ...P('openrouter'), docs: 'https://openrouter.ai/docs' }, hostSheet(OR, P('openrouter'), PRESETS))
     expect(facts.map((f) => [f.label, f.value])).toEqual([
@@ -334,14 +347,15 @@ describe("a catalog row's facts", () => {
     expect(modelFacts(row({ noLogprobs: true }))).toEqual(['The endpoint refused logprobs'])
     expect(modelFacts(row({ labels: ['NEGATIVE', 'POSITIVE'] }))).toEqual(['Labels NEGATIVE, POSITIVE'])
     expect(modelFacts(row({}, '2026-09-15'))).toEqual(['Released 2026-09-15'])
-    // Vercel's words for a model's retention, training and regions, as its
-    // catalog states them — a null region says nothing.
-    expect(modelFacts(row({ regions: ['us'], zdr: 'all', no_training: 'all' }))).toEqual([
-      'Zero data retention: all',
-      'No prompt training: all',
-      'Runs in us',
-    ])
-    expect(modelFacts(row({ regions: null, zdr: 'none', no_training: 'none' }))).toEqual(['Zero data retention: none', 'No prompt training: none'])
+    // Vercel's retention and training words ("all", "some", "none" of a
+    // model's providers) as facts, yes only — "none" says nothing, as
+    // DeepInfra's `zdr: false` does, and is never shown to be misread as a
+    // promise. A null region says nothing either.
+    expect(modelFacts(row({ regions: ['us'], zdr: 'all', no_training: 'all' }))).toEqual(['Zero data retention', 'No prompt training', 'Runs in us'])
+    expect(modelFacts(row({ zdr: 'some', no_training: 'all' }))).toEqual(['Zero data retention on some providers', 'No prompt training'])
+    expect(modelFacts(row({ zdr: 'none', no_training: 'some' }))).toEqual(['No prompt training on some providers'])
+    expect(modelFacts(row({ regions: null, zdr: 'none', no_training: 'none' }))).toEqual([])
+    expect(modelFacts(row({ zdr: 'unknown', no_training: 'partial' }))).toEqual([])
     expect(modelFacts(row({ regions: ['eu', 'us'] }))).toEqual(['Runs in eu, us'])
   })
 
@@ -457,6 +471,30 @@ describe('the picker', () => {
     // A v1 pick on Your language models (`endpoint:model`) still resolves.
     const v1 = pickOptions({ ...base, current: { host: BUILTIN_HOST, model: 'ollama:llama3:8b' } }).options[1]
     expect(v1).toMatchObject({ label: 'ollama:llama3:8b', sub: 'Your language models · Saved before hosts' })
+  })
+
+  it('offers a custom host alone when it lists nothing, except on a wire that takes no request without a model', () => {
+    const alone = (wire: string | null) => {
+      const h = { ...CUSTOM, wire }
+      const { options } = pickOptions({ ...base, hosts: [h], catalogs: { custom: { models: [], source: 'live' as const } } })
+      return options.find((o) => o.value === encodePick({ host: 'custom' }))
+    }
+    // A classifier is the host whatever it lists; System One and chat may
+    // serve the one model they were started with.
+    expect(alone('predict')?.sub).toBe('Lab endpoint · Classifier')
+    expect(alone('systemone')?.sub).toBe('Lab endpoint · System One')
+    expect(alone('chat')?.sub).toBe('Lab endpoint · Chat')
+    expect(alone(null)?.sub).toBe('Lab endpoint')
+    // OpenAI Decisions: never the host alone — its id is typed instead.
+    expect(alone('decisions')).toBeUndefined()
+    // Listed, it offers the listed models as on any wire.
+    const listed = pickOptions({
+      ...base,
+      hosts: [{ ...CUSTOM, wire: 'decisions' }],
+      catalogs: { custom: { models: [{ id: 'lab/decider-1', facts: {} }], source: 'live' as const } },
+    })
+    expect(listed.options.map((o) => o.value)).toContain(encodePick({ host: 'custom', model: 'lab/decider-1' }))
+    expect(listed.options.some((o) => o.value === encodePick({ host: 'custom' }))).toBe(false)
   })
 
   it('marks nothing as recommended and preselects nothing', () => {

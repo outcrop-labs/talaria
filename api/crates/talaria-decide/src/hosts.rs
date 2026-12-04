@@ -42,7 +42,7 @@ use talaria_state::AppState;
 use crate::NoAnswer;
 use crate::config::{
     BUILTIN_HOST, CatalogRead, DecideProviderMeta, DecideState, Host, KeyNeed, Pick, WIRE_CHAT,
-    WIRE_SYSTEMONE, host_wire, meta_of, update_state, wire_path,
+    WIRE_SYSTEMONE, host_wire, meta_of, pick_needs_model, update_state, wire_path,
 };
 
 /// The sentence a pick on a removed host answers with.
@@ -286,7 +286,9 @@ pub fn pick_status(s: &DecideState, eps: &Endpoints) -> Value {
         Some("Choose which wire this endpoint speaks.".to_string())
     } else if meta.base.is_none() && host.url.as_deref().is_none_or(|u| u.trim().is_empty()) {
         Some("This host has no URL.".to_string())
-    } else if meta.needs_model && pick.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
+    } else if pick_needs_model(host, meta)
+        && pick.model.as_deref().is_none_or(|m| m.trim().is_empty())
+    {
         Some("No model is named.".to_string())
     } else {
         let st = key_status(s, &pick.host, host, eps);
@@ -468,7 +470,7 @@ pub async fn target(state: &AppState, s: &DecideState, pick: &Pick) -> Result<Ta
             .ok_or(NoAnswer::NotConfigured)?,
     };
     let model = pick.model.clone().filter(|m| !m.trim().is_empty());
-    if meta.needs_model && model.is_none() {
+    if pick_needs_model(host, meta) && model.is_none() {
         return Err(NoAnswer::NotConfigured);
     }
     // A ROUTE THE CATALOG STATES FOR THIS MODEL wins over the preset's: a
@@ -1601,6 +1603,64 @@ mod tests {
                 "{endpoint:?} {model:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_custom_endpoint_on_the_decisions_wire_is_never_picked_without_a_model() {
+        // OpenAI Decisions takes no request without `model`, whoever hosts
+        // it; the other wires a custom endpoint can declare may serve the
+        // one model they were started with, so the host alone is a pick.
+        let eps = eps_of(vec![], &[]);
+        for (wire, needs) in [
+            (WIRE_DECISIONS, true),
+            (WIRE_SYSTEMONE, false),
+            (WIRE_CHAT, false),
+            (WIRE_PREDICT, false),
+        ] {
+            let mut h = host("custom", Some("http://127.0.0.1:9/"));
+            h.wire = Some(wire.into());
+            let meta = meta_of("custom").unwrap();
+            assert_eq!(pick_needs_model(&h, meta), needs, "{wire}");
+            let mut s = DecideState::default();
+            s.hosts.insert("c".into(), h);
+            s.pick = Some(Pick {
+                host: "c".into(),
+                ..Default::default()
+            });
+            let st = pick_status(&s, &eps);
+            if needs {
+                assert_eq!(
+                    st,
+                    json!({"state": "unusable", "reason": "No model is named."}),
+                    "{wire}"
+                );
+            } else {
+                assert_eq!(st, json!({"state": "ready"}), "{wire}");
+            }
+            // A blank model is no model.
+            s.pick = Some(Pick {
+                host: "c".into(),
+                endpoint: None,
+                model: Some("  ".into()),
+            });
+            assert_eq!(pick_status(&s, &eps)["state"] == "ready", !needs, "{wire}");
+            // Named, it is ready on every wire.
+            s.pick = Some(Pick {
+                host: "c".into(),
+                endpoint: None,
+                model: Some("m".into()),
+            });
+            assert_eq!(pick_status(&s, &eps), json!({"state": "ready"}), "{wire}");
+        }
+        // A preset that needs a model still needs one, whatever its wire.
+        let typesafe = host("typesafe", None);
+        assert!(pick_needs_model(&typesafe, meta_of("typesafe").unwrap()));
+        // A custom endpoint that has not declared a wire is refused for that,
+        // before any model is asked for.
+        assert!(!pick_needs_model(
+            &host("custom", None),
+            meta_of("custom").unwrap()
+        ));
     }
 
     #[test]

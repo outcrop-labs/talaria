@@ -43,6 +43,9 @@ export interface Preset {
   primitives: string[]
   fansOut: boolean
   calibration: string
+  /** Every request on this preset's wire must name a model, whoever hosts
+   *  it (OpenAI Decisions) — read for a custom endpoint declaring the wire. */
+  modelRequired: boolean
 }
 
 /** A host as the api lists it: never a key, only whether there is one. */
@@ -202,15 +205,30 @@ export interface Sheet {
   calibration: string
 }
 
+/** The preset whose word on a wire a host takes: its own, or — for a host
+ *  that declares its wire (a custom endpoint) — one that speaks that wire. */
+function wirePreset(host: DecideHost, preset: Preset | undefined, presets: Preset[]): Preset | null {
+  if (!preset) return null
+  const wire = hostWire(host, preset)
+  if (!wire) return null
+  return (preset.needsWire ? presets.find((p) => !p.needsWire && p.id !== 'off' && p.wire === wire) : preset) ?? null
+}
+
 /** THE SHEET BELONGS TO THE WIRE. A host that declares its wire (a custom
  *  endpoint) answers what that wire answers, read off a preset that speaks
  *  it — never a table of our own beside the api's. */
 export function hostSheet(host: DecideHost, preset: Preset | undefined, presets: Preset[]): Sheet | null {
-  if (!preset) return null
-  const wire = hostWire(host, preset)
-  if (!wire) return null
-  const from = preset.needsWire ? presets.find((p) => !p.needsWire && p.id !== 'off' && p.wire === wire) : preset
+  const from = wirePreset(host, preset, presets)
   return from ? { primitives: from.primitives, fansOut: from.fansOut, calibration: from.calibration } : null
+}
+
+/** MUST A PICK ON THIS HOST NAME A MODEL? Its preset says so, or the wire it
+ *  speaks does: a custom endpoint declaring OpenAI Decisions is never picked
+ *  alone, since every request on that wire names its model. The api's
+ *  `pick_needs_model`, read off the api's presets the way the sheet is. */
+export function hostNeedsModel(host: DecideHost, preset: Preset | undefined, presets: Preset[]): boolean {
+  if (!preset) return false
+  return preset.needsModel || wirePreset(host, preset, presets)?.modelRequired === true
 }
 
 /** The route a custom host's wire posts to when it names none: the one the
@@ -379,15 +397,24 @@ const sentence = (parts: string[]) => parts.map((p, i) => (i === 0 ? p : p.toLow
 
 // ── A catalog row ────────────────────────────────────────────────────────────
 
+/** Vercel's catalog states zero retention and no prompt training per model
+ *  as "all", "some" or "none" — of the providers it routes that model to. A
+ *  fact is yes only: "none", or any other word, says nothing (as DeepInfra's
+ *  `zdr: false` says nothing), and "none" is never shown beside a negative
+ *  name to be misread as a promise. */
+const promised = (word: unknown, fact: string): string | null =>
+  word === 'all' ? fact : word === 'some' ? `${fact} on some providers` : null
+
 /** What a host states about one model, in words — yes only, never no. */
 export function modelFacts(row: CatalogModel): string[] {
   const f = row.facts ?? {}
   const out: string[] = []
+  const push = (fact: string | null) => {
+    if (fact) out.push(fact)
+  }
   if (f.zdr === true) out.push('Zero data retention')
-  // Vercel's catalog states these as words ("all", "some", "none"), which are
-  // quoted as it states them and never read for more.
-  else if (typeof f.zdr === 'string') out.push(`Zero data retention: ${f.zdr}`)
-  if (typeof f.no_training === 'string') out.push(`No prompt training: ${f.no_training}`)
+  else push(promised(f.zdr, 'Zero data retention'))
+  push(promised(f.no_training, 'No prompt training'))
   if (typeof f.geolocation === 'string') out.push(`Runs in ${f.geolocation}`)
   else if (Array.isArray(f.geolocation) && f.geolocation.length > 0) out.push(`Runs in ${f.geolocation.join(', ')}`)
   if (Array.isArray(f.regions) && f.regions.length > 0) out.push(`Runs in ${f.regions.join(', ')}`)
@@ -537,9 +564,10 @@ export function pickOptions(args: {
         mark,
       })
     }
-    // A classifier serves the one model it was started with: the host is the
-    // pick, and no model is named.
-    if (listed.length === 0 && preset && !preset.needsModel) {
+    // A custom endpoint that lists nothing may serve the one model it was
+    // started with: the host alone is a pick — unless its wire takes no
+    // request without a model (OpenAI Decisions), where it is not offered.
+    if (listed.length === 0 && preset && !hostNeedsModel(h, preset, presets)) {
       opts.push({ value: encodePick({ host: h.id }), label: h.label, sub: [h.label, kind].filter(Boolean).join(' · '), mark })
     }
   }

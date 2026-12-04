@@ -4,8 +4,8 @@
 // a loopback stand-in with the right key and the right bytes, Test answering
 // every primitive and quoting a refusal word for word, a host speaking
 // OpenAI's Decisions shape sent that shape's bytes and read in question order
-// with its usage on every judgment, a host edit that
-// forgets its kept Test and drops its key at another origin, a provider
+// with its usage on every judgment (and never asked without a model), a host
+// edit that forgets its kept Test and drops its key at another origin, a provider
 // removal that names the decision model and leaves a borrowing host needing a
 // key, a cleared host key that reads "Needs a key", a forced host removal
 // that records nothing, a Test that outlives its client, and the reads the
@@ -748,6 +748,12 @@ async fn an_openai_decisions_host_is_tested_and_asked_in_the_shape_it_documents(
             .await
         }
     };
+    // NO MODEL NAMED: every request on this wire carries one, so the host
+    // alone is neither Tested nor a usable pick — nothing is sent.
+    let (_, no_model) = test(json!({})).await;
+    let sent_without_model = si.posts("/v1/decisions").len();
+    pick(&state, &cookie, json!({"host": id})).await;
+    let (_, picked_alone) = admin(&state, &cookie, "GET", "/api/admin/decide", None).await;
     si.answer(200, DECISIONS_ANSWERS, 0);
     let (status, answered) = test(json!({"model": "m"})).await;
     let test_posts = si.posts("/v1/decisions");
@@ -789,6 +795,19 @@ async fn an_openai_decisions_host_is_tested_and_asked_in_the_shape_it_documents(
     // The host speaks the wire it declared, at that wire's route.
     assert_eq!(view["wire"], json!("decisions"), "{view}");
     assert_eq!(view["route"], json!(format!("{}/v1/decisions", si.base)));
+
+    // The host alone: not sent, not ready, and said so.
+    assert_eq!(sent_without_model, 0, "a body with no model was sent");
+    assert_eq!(no_model["ok"], json!(false), "{no_model}");
+    assert_eq!(
+        no_model["refusal"]["kind"],
+        json!("not-configured"),
+        "{no_model}"
+    );
+    assert_eq!(
+        picked_alone["useStatus"],
+        json!({"state": "unusable", "reason": "No model is named."})
+    );
 
     // THE BYTES SENT: one request for all three questions, the host's own
     // key, the model, the state as one user message's JSON part, and the
