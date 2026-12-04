@@ -18,7 +18,17 @@
 // WHAT IS NEVER BOOKED: the state that was judged, a question, a key, or any
 // ticket or message text. The row is built from the target and the reply's
 // usage block and self-description only (`row`), and the reply's own words
-// are kept only where they read as an id.
+// are kept only where they read as an id and repeat nothing the request said
+// (`Said`): a host that echoes the text it judged into its model, provider or
+// id field gets nothing booked for that field.
+//
+// WHICH MODEL. An added decision host's row names the model its reply named
+// (an alias such as `jev-latest` is a question; the reply is the answer). A
+// pick on Your language models is that endpoint's chat call, and the relay
+// books a chat call under the id it SENT — which is what an admin's price, an
+// "included in a plan" and an exact published price are all keyed by — so
+// that row names the id sent too, never the dated id an OpenAI-style reply
+// gives back (`gpt-4o` answered as `gpt-4o-2024-08-06`).
 //
 // WHEN NOTHING IS BOOKED: a request that never got a reply (unreachable, past
 // its time budget, a non-2xx — no host has been seen putting usage on one)
@@ -41,6 +51,7 @@ use talaria_gateway::usage::{
 use crate::config::{BUILTIN_HOST, DecideState, meta_of};
 use crate::hosts::Target;
 use crate::sites::def_of;
+use crate::{Ask, Question};
 
 /// The site an admin's Test is booked under.
 pub const TEST: &str = "test";
@@ -52,18 +63,118 @@ pub const UNATTRIBUTED: &str = "unattributed";
 /// The longest reply-supplied id the ledger keeps.
 const ID_MAX: usize = 200;
 
+/// The longest serving-provider name the ledger keeps — the one reply field
+/// that may hold spaces ("Google AI Studio"), so the one held shortest.
+const VARIANT_MAX: usize = 64;
+
+/// The shortest text `Said` compares: anything shorter ("no", "bug") is in
+/// too many ids to mean the request was echoed, and names nothing anyone
+/// could read back.
+const SAID_MIN: usize = 4;
+
+/// WHAT THE REQUEST SAID — every string of the ask it carried, as it was sent
+/// (sealed: `wire::sealed`): the state's string leaves and each question's
+/// words (its instructions, its yes and no, its options' descriptions, its
+/// levels). Option and question ids are code, never the judged text, and are
+/// left out. No field of a row may repeat any of it.
+#[derive(Debug, Clone, Default)]
+pub struct Said(Vec<String>);
+
+impl Said {
+    /// The words of `sent` — the ask exactly as the request carried it.
+    pub fn of(sent: &Ask) -> Said {
+        let mut out = Vec::new();
+        leaves(&sent.state, &mut out);
+        for q in sent.questions.values() {
+            match q {
+                Question::Noul {
+                    instructions,
+                    yes_no,
+                } => {
+                    out.push(instructions.clone());
+                    if let Some((y, n)) = yes_no {
+                        out.extend([y.clone(), n.clone()]);
+                    }
+                }
+                Question::Choice {
+                    instructions,
+                    options,
+                } => {
+                    out.push(instructions.clone());
+                    out.extend(options.iter().map(|o| o.description.clone()));
+                }
+                Question::Score {
+                    instructions,
+                    levels,
+                } => {
+                    out.push(instructions.clone());
+                    out.extend(levels.iter().cloned());
+                }
+            }
+        }
+        out.retain(|s| s.trim().chars().count() >= SAID_MIN);
+        Said(out)
+    }
+
+    /// DOES `field` REPEAT THE REQUEST? It does when it holds one of the
+    /// request's strings whole (a host echoing a short state value, or a
+    /// whole message, into its `provider`), or when it is itself a piece of
+    /// one (an echo cut short). Both are matched on word boundaries, so a
+    /// model id that a ticket merely mentions in passing is matched only
+    /// where it stands as a word of its own — and then the field is not
+    /// booked (the model asked for is booked instead).
+    fn echoes(&self, field: &str) -> bool {
+        let long_enough = field.chars().count() >= SAID_MIN;
+        self.0.iter().any(|said| {
+            let said = said.trim();
+            holds(field, said) || (long_enough && holds(said, field))
+        })
+    }
+}
+
+/// Every string leaf of a JSON value. Keys are field names a call site chose
+/// (`ticket`, `findings`), not judged text.
+fn leaves(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|i| leaves(i, out)),
+        Value::Object(o) => o.values().for_each(|x| leaves(x, out)),
+        _ => {}
+    }
+}
+
+/// Whether `hay` holds `needle` as a word of its own: no letter or digit
+/// right before or right after it.
+fn holds(hay: &str, needle: &str) -> bool {
+    !needle.is_empty()
+        && hay.match_indices(needle).any(|(i, _)| {
+            let before = hay[..i].chars().next_back();
+            let after = hay[i + needle.len()..].chars().next();
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
+}
+
+/// What no field of a row may hold: the key the request carried, and
+/// anything the request said.
+struct Never<'a> {
+    key: Option<&'a str>,
+    said: &'a Said,
+}
+
 /// A reply's own word for something — its model, its serving provider, its
-/// request id — kept only while it reads as one: printable, at most
-/// `ID_MAX` characters, (unless `spaces`) one word, and never holding the
-/// key the request carried. A host that echoed the judged text or the bearer
-/// into one of these fields gets nothing booked for it.
-fn id_like(s: Option<&str>, spaces: bool, key: Option<&str>) -> Option<String> {
+/// request id — kept only while it reads as one: printable, at most `max`
+/// characters, (unless `spaces`) one word, never holding the key the request
+/// carried, and repeating nothing the request said. A host that echoed the
+/// judged text or the bearer into one of these fields gets nothing booked
+/// for it.
+fn id_like(s: Option<&str>, spaces: bool, max: usize, never: &Never) -> Option<String> {
     let s = s?.trim();
     let ok = !s.is_empty()
-        && s.chars().count() <= ID_MAX
+        && s.chars().count() <= max
         && s.chars()
             .all(|c| !c.is_control() && (spaces || !c.is_whitespace()))
-        && key.is_none_or(|k| k.is_empty() || !s.contains(k));
+        && never.key.is_none_or(|k| k.is_empty() || !s.contains(k))
+        && !never.said.echoes(s);
     ok.then(|| s.to_string())
 }
 
@@ -85,18 +196,37 @@ pub fn books(reply: &Value, refused: bool) -> bool {
 
 /// THE ROW ONE REQUEST BOOKS — pure. From the target, the site that asked,
 /// the reply's own usage block and self-description, and the request's time;
-/// nothing else is read, so nothing else can reach the ledger.
+/// nothing else is read, so nothing else can reach the ledger. `said` is what
+/// the request carried, which no reply field booked may repeat.
 pub fn row(
     t: &Target,
     site: Option<&str>,
     reply: &Value,
     requested_model: Option<&str>,
     latency_ms: u64,
+    said: &Said,
 ) -> DecisionUsage {
     let spend = reported_spend(&t.preset, reply);
-    let key = t.key.as_deref();
-    let model = id_like(reply.get("model").and_then(Value::as_str), false, key)
-        .or_else(|| requested_model.map(str::to_string));
+    let never = Never {
+        key: t.key.as_deref(),
+        said,
+    };
+    let named = || {
+        id_like(
+            reply.get("model").and_then(Value::as_str),
+            false,
+            ID_MAX,
+            &never,
+        )
+    };
+    let requested = || requested_model.map(str::to_string);
+    // A Language-models endpoint's call books the id it sent, as the relay
+    // books its chat calls — the id every price of that endpoint is keyed by.
+    let model = if t.books_as.starts_with(DECISION_PREFIX) {
+        named().or_else(requested)
+    } else {
+        requested().or_else(named)
+    };
     DecisionUsage {
         caller: format!("{DECISION_PREFIX}{}", site.unwrap_or(UNATTRIBUTED)),
         endpoint: t.books_as.clone(),
@@ -105,8 +235,8 @@ pub fn row(
         model,
         counts: normalize_usage(reply.get("usage").filter(|u| !u.is_null())).unwrap_or_default(),
         cost_usd: spend.cost_usd,
-        variant: id_like(spend.variant.as_deref(), true, key),
-        generation_id: id_like(spend.generation_id.as_deref(), false, key),
+        variant: id_like(spend.variant.as_deref(), true, VARIANT_MAX, &never),
+        generation_id: id_like(spend.generation_id.as_deref(), false, ID_MAX, &never),
         latency_ms,
     }
 }
@@ -196,6 +326,7 @@ mod tests {
             &reply,
             t.model.as_deref(),
             812,
+            &Said::default(),
         );
         assert_eq!(r.caller, "decide:ticket-relevance");
         assert_eq!(r.endpoint, "decide:openrouter");
@@ -217,21 +348,40 @@ mod tests {
         assert_eq!(r.latency_ms, 812);
     }
 
+    /// The ask a site sends, as the wire seals it before it is sent.
+    fn sent() -> Said {
+        Said::of(&crate::wire::sealed(
+            &crate::Ask::new(json!({"message": STATE_TEXT, "customer": "Zyxwvut"})).q(
+                "q",
+                crate::Question::noul("Does the message ask for money back?"),
+            ),
+        ))
+    }
+
     #[test]
     fn a_row_holds_no_state_no_question_and_no_key() {
         // A reply that echoes everything a careless proxy could: the state,
-        // the question and the bearer, in the fields a row reads.
+        // the question and the bearer, in every field a row reads — the
+        // serving provider (spaces allowed) the whole message.
         let reply = json!({
             "model": format!("{STATE_TEXT} Does the message ask for money back?"),
-            "provider": format!("Bearer {KEY}"),
-            "id": STATE_TEXT,
+            "provider": STATE_TEXT,
+            "id": "Zyxwvut",
             "answers": {"q": {"type": "noul", "noul": 0.9}},
             "usage": {"input_tokens": 12, "output_tokens": 1}
         });
-        let t = target("custom", "decide:proxy", "cloud");
-        let r = row(&t, Some("ticket-relevance"), &reply, Some("jev-latest"), 5);
+        // `openrouter` so the reply's `id` is read as its generation id.
+        let t = target("openrouter", "decide:proxy", "cloud");
+        let r = row(
+            &t,
+            Some("ticket-relevance"),
+            &reply,
+            Some("jev-latest"),
+            5,
+            &sent(),
+        );
         let booked = format!("{r:?}");
-        for never in [STATE_TEXT, "money back", KEY] {
+        for never in [STATE_TEXT, "money back", "Zyxwvut", KEY] {
             assert!(
                 !booked.contains(never),
                 "{never:?} reached the row: {booked}"
@@ -239,12 +389,54 @@ mod tests {
         }
         // The echoed model is not an id, so the one asked for is booked.
         assert_eq!(r.model.as_deref(), Some("jev-latest"));
-        assert_eq!(r.generation_id, None);
+        assert_eq!((r.variant, r.generation_id), (None, None));
         // The usage is still the reply's.
         assert_eq!(
             (r.counts.prompt_tokens, r.counts.completion_tokens),
             (12, 1)
         );
+    }
+
+    #[test]
+    fn an_echo_cut_short_or_holding_the_bearer_is_not_booked_either() {
+        let t = target("openrouter", "decide:proxy", "cloud");
+        let bearer = format!("Bearer {KEY}");
+        for provider in [
+            // The start of the message, cut where a short field would be.
+            "I was charged twice and my card",
+            // A short state value, inside a longer name.
+            "Zyxwvut AI",
+            // The bearer the request carried.
+            bearer.as_str(),
+        ] {
+            let reply = json!({"model": "jev-1", "provider": provider, "usage": {}});
+            let r = row(&t, None, &reply, None, 5, &sent());
+            assert_eq!(r.variant, None, "{provider:?}");
+        }
+        // A serving provider's name longer than any provider's is not one.
+        let long = "Inference ".repeat(7);
+        let reply = json!({"model": "jev-1", "provider": long, "usage": {}});
+        assert_eq!(row(&t, None, &reply, None, 5, &sent()).variant, None);
+    }
+
+    #[test]
+    fn an_id_the_request_merely_shares_letters_with_is_still_booked() {
+        // Word boundaries: the state's "open" is not the "open" inside
+        // "openai", and no string of the request holds "openai/charged-v2"
+        // as a word, though "charged" is in the message. Strings shorter
+        // than four characters are never compared at all.
+        let said = Said::of(
+            &crate::Ask::new(json!({"status": "open", "message": STATE_TEXT}))
+                .q("q", crate::Question::noul("Does it?")),
+        );
+        let t = target("openrouter", "decide:openrouter", "cloud");
+        let reply = json!({"model": "openai/charged-v2", "provider": "OpenAI",
+            "id": "gen-dec-1", "usage": {}});
+        let r = row(&t, None, &reply, Some("asked"), 5, &said);
+        assert_eq!(r.model.as_deref(), Some("openai/charged-v2"));
+        assert_eq!(r.variant.as_deref(), Some("OpenAI"));
+        assert_eq!(r.generation_id.as_deref(), Some("gen-dec-1"));
+        assert!(holds("a b", "a b") && !holds("ab c", "b c") && holds("x-open", "open"));
     }
 
     #[test]
@@ -254,7 +446,14 @@ mod tests {
         // the ledger prices it at $0.
         let reply = json!([{"label": "entailment", "score": 0.9}]);
         let t = target("tei", "decide:tei", "local");
-        let r = row(&t, Some("workflow-match"), &reply, None, 30);
+        let r = row(
+            &t,
+            Some("workflow-match"),
+            &reply,
+            None,
+            30,
+            &Said::default(),
+        );
         assert_eq!(r.class, "local");
         assert_eq!(r.counts, talaria_gateway::usage::TokenCounts::default());
         assert_eq!(r.cost_usd, None);
@@ -262,16 +461,25 @@ mod tests {
     }
 
     #[test]
-    fn a_pick_on_your_language_models_books_under_that_endpoint() {
+    fn a_pick_on_your_language_models_books_under_that_endpoint_and_the_id_it_sent() {
         // The built-in host's request IS that endpoint's chat call: its
         // name is the row's endpoint, so its published price, an admin's
         // price of it, and its class apply as to any of its chat calls.
-        let reply = json!({"id": "chatcmpl-1", "model": "judge-model",
+        // OpenAI-style endpoints answer a request for `gpt-4o` naming the
+        // dated snapshot that served it; the relay books the id it SENT —
+        // what "included in a plan", a manual rate and an exact published
+        // price are keyed by — and so does this.
+        let reply = json!({"id": "chatcmpl-1", "model": "gpt-4o-2024-08-06",
             "choices": [], "usage": {"prompt_tokens": 60, "completion_tokens": 1}});
-        let t = target(BUILTIN_HOST, "openrouter", "cloud");
-        let r = row(&t, None, &reply, Some("judge-model"), 90);
-        assert_eq!(r.endpoint, "openrouter");
+        let t = target(BUILTIN_HOST, "openai", "cloud");
+        let r = row(&t, None, &reply, Some("gpt-4o"), 90, &Said::default());
+        assert_eq!(r.endpoint, "openai");
         assert_eq!(r.provider, BUILTIN_HOST);
+        assert_eq!(
+            r.model.as_deref(),
+            Some("gpt-4o"),
+            "the id sent, not the dated one"
+        );
         assert_eq!(
             talaria_gateway::usage::decision_host_of(&r.endpoint).0,
             BUILTIN_HOST,
@@ -279,6 +487,11 @@ mod tests {
         );
         // An ask that named no site is booked so the page shows it.
         assert_eq!(r.caller, "decide:unattributed");
+        // An added host's row names the model that answered instead: an
+        // alias asked for is a question, and only its own charge prices it.
+        let added = target("openai", "decide:openai", "cloud");
+        let r = row(&added, None, &reply, Some("gpt-4o"), 90, &Said::default());
+        assert_eq!(r.model.as_deref(), Some("gpt-4o-2024-08-06"));
     }
 
     #[test]

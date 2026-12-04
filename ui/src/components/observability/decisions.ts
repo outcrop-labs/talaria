@@ -37,7 +37,8 @@ export interface Decisions {
   calls: number
   inputTokens: number
   outputTokens: number
-  cost: number
+  /** The priced lines' dollars; null when no line is priced. */
+  cost: number | null
   unpricedTokens: number
   rows: DecisionLine[]
 }
@@ -76,10 +77,20 @@ export function decisionUnpricedWhy(l: Pick<DecisionLine, 'host' | 'unpricedToke
     : "This host's replies carried no charge, and no price can be set for a decision host's model."
 }
 
-/** The group in one line, under its title. */
-export function decisionsSummary(d: Pick<Decisions, 'calls' | 'inputTokens' | 'outputTokens' | 'cost'>): string {
+/** The group in one line, under its title. Its dollars are worded as a
+ *  line's are: nothing priced is "unpriced", never "$0", and only the priced
+ *  part is said to be in the spend above — unpriced tokens are in no dollar
+ *  figure on the page. */
+export function decisionsSummary(d: Pick<Decisions, 'calls' | 'inputTokens' | 'outputTokens' | 'cost' | 'unpricedTokens'>): string {
   const calls = `${d.calls.toLocaleString('en-US')} ${d.calls === 1 ? 'request' : 'requests'}`
-  return `${calls}, ${formatTokens(d.inputTokens + d.outputTokens)} tokens and ${usd(d.cost)} in the last 30 days, counted in the spend above and against no LLM budget.`
+  const tokens = `${formatTokens(d.inputTokens + d.outputTokens)} tokens`
+  if (d.cost === null) {
+    return `${calls} and ${tokens} in the last 30 days, all unpriced, so none of it is in the spend above. No LLM budget counts them.`
+  }
+  if (d.unpricedTokens > 0) {
+    return `${calls}, ${tokens}, ${usd(d.cost)} + ${formatTokens(d.unpricedTokens)} tokens unpriced in the last 30 days. The ${usd(d.cost)} is counted in the spend above; no LLM budget counts any of it.`
+  }
+  return `${calls}, ${tokens} and ${usd(d.cost)} in the last 30 days, counted in the spend above and against no LLM budget.`
 }
 
 /** The lines, most tokens first, then most calls — the api's own order,

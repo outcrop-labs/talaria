@@ -120,6 +120,9 @@ pub(crate) async fn dispatch(
     // summed over the ask: a chat host asked three questions makes three
     // requests, and each answer is the cost and the time of its own.
     let mut spent: Vec<(Reported, u64)> = Vec::new();
+    // What the requests carried, sealed exactly as they were sent — which no
+    // field of a ledger row may repeat (`meter::Said`).
+    let said = crate::meter::Said::of(&sealed(ask));
     for req in &requests {
         let sent = std::time::Instant::now();
         let reply = match send(http, "POST", url, Some(&req.body), key.as_deref(), timeout).await {
@@ -153,7 +156,7 @@ pub(crate) async fn dispatch(
         if crate::meter::books(&reply, refusal.is_some()) {
             crate::meter::book(
                 &state.pg,
-                crate::meter::row(t, ask.site, &reply, model.as_deref(), took),
+                crate::meter::row(t, ask.site, &reply, model.as_deref(), took, &said),
             );
         }
         let at = spent.len();

@@ -526,14 +526,17 @@ pub struct CostDecision {
 
 /// THE DECISIONS GROUP — every decision request in the window, kept out of
 /// the per-agent table (a decision is not an agent's turn) and summed here.
-/// Its dollars are in the windows' totals like any other spend.
+/// Its priced dollars are in the windows' totals like any other spend; its
+/// unpriced tokens are in no dollar figure at all.
 #[derive(Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CostDecisions {
     pub calls: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
-    pub cost: f64,
+    /// The priced lines' dollars. Null when no line is priced at all — the
+    /// group is then unpriced, never "$0".
+    pub cost: Option<serde_json::Number>,
     pub unpriced_tokens: i64,
     pub rows: Vec<CostDecision>,
 }
@@ -548,16 +551,22 @@ pub struct CostOverview {
     pub decisions: CostDecisions,
 }
 
-/// The Decisions group's totals, from its lines — pure.
+/// The Decisions group's totals, from its lines — pure. Its dollars are the
+/// priced lines' sum, or None when no line is priced: an unpriced line adds
+/// its tokens to `unpriced_tokens`, never a $0 to the dollars.
 pub fn decisions_of(rows: Vec<CostDecision>) -> CostDecisions {
     let mut out = CostDecisions::default();
+    let mut cost: Option<f64> = None;
     for r in &rows {
         out.calls += r.calls;
         out.input_tokens += r.input_tokens;
         out.output_tokens += r.output_tokens;
-        out.cost += r.cost.as_ref().and_then(|c| c.as_f64()).unwrap_or(0.0);
+        if let Some(c) = r.cost.as_ref().and_then(|c| c.as_f64()) {
+            cost = Some(cost.unwrap_or(0.0) + c);
+        }
         out.unpriced_tokens += r.unpriced_tokens;
     }
+    out.cost = cost.map(js_num);
     out.rows = rows;
     out
 }
@@ -596,14 +605,20 @@ pub async fn cost_overview(pg: &PgPool) -> Result<CostOverview, sqlx::Error> {
             .bind(days);
         async move { q.fetch_one(pg).await }
     };
+    // The share of AGENT generations that are character-based estimates — a
+    // decision request is not a generation, and is never estimated (its
+    // usage is the reply's or nothing), so counting it would dilute the
+    // share and hide the "~" on a window the agents' estimates dominate.
     let est = async {
-        let row: (i32, i32) = sqlx::query_as(
+        let sql = format!(
             "select count(*) filter (where estimated)::int as est, count(*)::int as all_n \
-             from usage_events where created_at > now() - make_interval(days => $1)",
-        )
-        .bind(30)
-        .fetch_one(pg)
-        .await?;
+             from usage_events where created_at > now() - make_interval(days => $1) \
+               and source <> '{DECISION_SOURCE}'"
+        );
+        let row: (i32, i32) = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(30)
+            .fetch_one(pg)
+            .await?;
         Ok::<_, sqlx::Error>(row)
     };
     let split = async {
@@ -754,20 +769,24 @@ pub async fn cost_overview(pg: &PgPool) -> Result<CostOverview, sqlx::Error> {
                 .collect(),
         )
     };
+    // A day's tokens count its decision requests like every token on the
+    // page; its "generations" are the agents' alone.
     let per_day = async {
-        let rows: Vec<(String, i32, i32, i32, i32, i32)> = sqlx::query_as(
+        let sql = format!(
             "select to_char(date_trunc('day', created_at), 'YYYY-MM-DD') as day, \
                     coalesce(sum(prompt_tokens),0)::int as prompt, \
                     coalesce(sum(completion_tokens),0)::int as completion, \
-                    count(*)::int as generations, \
+                    count(*) filter (where source <> '{DECISION_SOURCE}')::int as generations, \
                     coalesce(sum(prompt_tokens + completion_tokens + cache_write_tokens + cache_read_tokens) filter (where endpoint_class = 'local'), 0)::int as local, \
                     coalesce(sum(prompt_tokens + completion_tokens + cache_write_tokens + cache_read_tokens) filter (where endpoint_class = 'cloud'), 0)::int as cloud \
              from usage_events where created_at > now() - make_interval(days => $1) \
-             group by 1 order by 1 asc",
-        )
-        .bind(14)
-        .fetch_all(pg)
-        .await?;
+             group by 1 order by 1 asc"
+        );
+        let rows: Vec<(String, i32, i32, i32, i32, i32)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(14)
+                .fetch_all(pg)
+                .await?;
         Ok::<_, sqlx::Error>(
             rows.into_iter()
                 .map(
@@ -1762,12 +1781,24 @@ mod tests {
         ]);
         assert_eq!(d.calls, 5);
         assert_eq!((d.input_tokens, d.output_tokens), (500, 2));
-        assert_eq!(d.cost, 0.25, "an unpriced line is not $0 — it is left out");
+        assert_eq!(
+            d.cost.as_ref().and_then(|c| c.as_f64()),
+            Some(0.25),
+            "an unpriced line is not $0 — it is left out"
+        );
         assert_eq!(d.unpriced_tokens, 102);
         assert_eq!(d.rows.len(), 2);
         let v = serde_json::to_value(&d).unwrap();
         assert_eq!(v["rows"][1]["cost"], Value::Null, "shown as unpriced");
         assert!(v["rows"][0].get("hostLabel").is_none());
+        // A group with nothing priced is unpriced, never "$0"; one priced at
+        // $0 (a host you run) is $0.
+        let none = decisions_of(vec![decision_line(2, 424, None, 425)]);
+        assert_eq!(none.cost, None);
+        assert_eq!(serde_json::to_value(&none).unwrap()["cost"], Value::Null);
+        let local = decisions_of(vec![decision_line(1, 5, Some(0.0), 0)]);
+        assert_eq!(serde_json::to_value(&local).unwrap()["cost"], json!(0));
+        assert_eq!(decisions_of(Vec::new()).cost, None);
     }
 
     #[test]
@@ -2203,6 +2234,38 @@ mod live_db {
         assert_eq!(denial.unit, "tokens");
         assert_eq!(denial.used, 11.0, "the decision row is not in it");
         cleanup(&pg, &a).await;
+    }
+
+    /// A DECISION REQUEST IS NOT A GENERATION: the cost page's per-day
+    /// "generations" are the agents' calls alone, while the day's tokens take
+    /// the decision rows like every token on the page. Sixty requests under
+    /// the test's own stamp; other tests' rows move the count by far fewer,
+    /// either way. (The estimated share reads the same filter.)
+    #[tokio::test]
+    #[ignore = "needs a migrated Postgres (DATABASE_URL)"]
+    async fn decision_requests_are_in_the_days_tokens_and_not_its_generations() {
+        let pg = pg().await;
+        let a = agent();
+        cleanup(&pg, &a).await;
+        let days = |o: &CostOverview| {
+            o.per_day.iter().fold((0i64, 0i64), |(g, t), d| {
+                (g + i64::from(d.generations), t + i64::from(d.prompt))
+            })
+        };
+        let before = days(&cost_overview(&pg).await.expect("the overview"));
+        for _ in 0..60 {
+            book_decision(&pg, &a, 50_000).await;
+        }
+        let after = days(&cost_overview(&pg).await.expect("the overview"));
+        cleanup(&pg, &a).await;
+        assert!(
+            after.0 - before.0 < 60,
+            "decision requests counted as generations: {before:?} → {after:?}"
+        );
+        assert!(
+            after.1 - before.1 > 30 * 50_000,
+            "the day's tokens lost the decision rows: {before:?} → {after:?}"
+        );
     }
 
     /// The resume time a budget refusal names: the moment enough of the

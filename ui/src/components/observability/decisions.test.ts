@@ -61,9 +61,34 @@ describe('the Decisions group', () => {
   })
 
   it('sums the group in one line that says no budget counts it', () => {
-    const s = decisionsSummary({ calls: 12, inputTokens: 3_000, outputTokens: 400, cost: 0.0021 })
+    const s = decisionsSummary({ calls: 12, inputTokens: 3_000, outputTokens: 400, cost: 0.0021, unpricedTokens: 0 })
     expect(s).toBe('12 requests, 3.4k tokens and $0.0021 in the last 30 days, counted in the spend above and against no LLM budget.')
-    expect(decisionsSummary({ calls: 1, inputTokens: 5, outputTokens: 0, cost: 0 })).toMatch(/^1 request, 5 tokens and \$0 /)
+    expect(decisionsSummary({ calls: 1, inputTokens: 5, outputTokens: 0, cost: 0, unpricedTokens: 0 })).toMatch(/^1 request, 5 tokens and \$0 /)
+  })
+
+  it('never calls an unpriced group $0, and claims only its priced part is in the spend', () => {
+    // A host whose replies carry no charge (Requesty's captured reply has
+    // usage and no cost): nothing priced — the api sends a null cost.
+    const none = decisionsSummary({ calls: 3, inputTokens: 1_272, outputTokens: 0, cost: null, unpricedTokens: 1_272 })
+    expect(none).toBe('3 requests and 1.3k tokens in the last 30 days, all unpriced, so none of it is in the spend above. No LLM budget counts them.')
+    expect(none).not.toMatch(/\$0/)
+    // Part priced, part not: the dollars and the unpriced tokens, each said.
+    const mixed = decisionsSummary({ calls: 4, inputTokens: 984, outputTokens: 70, cost: 0.0013, unpricedTokens: 424 })
+    expect(mixed).toBe(
+      '4 requests, 1.1k tokens, $0.0013 + 424 tokens unpriced in the last 30 days. The $0.0013 is counted in the spend above; no LLM budget counts any of it.',
+    )
+    // Unpriced tokens beside a host you run ($0): the $0 is priced, the rest is not.
+    expect(decisionsSummary({ calls: 2, inputTokens: 500, outputTokens: 0, cost: 0, unpricedTokens: 100 })).toMatch(/\$0 \+ 100 tokens unpriced/)
+  })
+
+  it('reads the group totals the api sends, by the names the Rust struct serializes', () => {
+    const rust = src('../../../../api/crates/talaria-gateway/src/usage.rs')
+    const struct = rust.slice(rust.indexOf('pub struct CostDecisions {'), rust.indexOf('pub struct CostOverview'))
+    const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase())
+    const fields = [...struct.matchAll(/pub (\w+):/g)].map((m) => camel(m[1]!))
+    expect(fields.sort()).toEqual(['calls', 'cost', 'inputTokens', 'outputTokens', 'rows', 'unpricedTokens'])
+    // Its dollars are nullable, as the type here says.
+    expect(struct).toMatch(/pub cost: Option</)
   })
 
   it('orders the lines by tokens, then calls, and an api with no group reads as none', () => {

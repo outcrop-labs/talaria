@@ -51,7 +51,7 @@ spend today, the host (CPU and the fullest mount), the audit pulse, and any aler
 | :--- | :--- |
 | **Compute** | Self-hosted usage: tokens today and over 30 days, generations, which backends served them |
 | **Host** | The machine: CPU and load, memory, swap, disk per mount (fullest first), and the processes using them. Refreshes every few seconds. A container deploy shows the host, not the container, once the host mounts are in place |
-| **Cost** | Tokens per day (last 14), spend by agent (30 days), the self-hosted vs cloud split, **Decisions** (every request the decision model was sent, by decision, host and model), and — for admins — the unpriced models, each linking to its provider on **Models → Language models**, where it is priced ([When usage has no price](./admin-models.md#when-usage-has-no-price)) |
+| **Cost** | Tokens per day (last 14), spend by agent (30 days), the self-hosted vs cloud split, **Decisions** (every request the decision model was sent, by decision, host and model), and — for admins — the unpriced models, each linking to its provider on **Models → Language models**, where it is priced ([When usage has no price](./admin-models.md#when-usage-has-no-price)), except a decision host's, which has no fix to offer ([What decision calls cost](./admin-models.md#what-decision-calls-cost)) |
 | **Audit** | The record, filterable by kind |
 | **Alerts** | What needs a person: agents down, gateway trouble, unpriced ledger, stuck work, a filling disk or a box out of memory |
 
@@ -78,6 +78,8 @@ rides inside output). Dollars are the provider's own charge when it reports one,
 published price, then a price an admin set; a model nothing prices is listed under **Cost →
 Unpriced models** with the reason, and each row opens its provider on **Models → Language
 models**, where prices are set ([When usage has no price](./admin-models.md#when-usage-has-no-price)).
+The exception is a decision host's row: only the charge on the host's own reply prices its calls,
+so the row names the host and opens nothing ([What decision calls cost](./admin-models.md#what-decision-calls-cost)).
 The "Unpriced cloud usage" alert is the honesty check, and it opens Language models.
 **Models → Access & limits** carries the rolling-window LLM budgets (org-wide and per-caller
 token/$ ceilings, checked before every gateway call), and **Data & security → Security** the

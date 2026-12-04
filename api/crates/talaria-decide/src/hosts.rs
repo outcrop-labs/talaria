@@ -448,8 +448,9 @@ pub struct Target {
     /// are that endpoint's chat calls, priced as its chat calls are.
     pub books_as: String,
     /// Where it runs, as the ledger prices it: `local` ($0) or `cloud`. An
-    /// added host's preset says Cloud, or its URL decides (`infer_class`); a
-    /// Language-models endpoint's own class decides for the built-in host.
+    /// added host's preset decides when it says (Cloud, or self-hosted
+    /// software), else its URL does (`infer_class`); a Language-models
+    /// endpoint's own class decides for the built-in host.
     pub class: &'static str,
 }
 
@@ -479,12 +480,20 @@ pub fn infer_class(url: &str) -> &'static str {
     if local { "local" } else { "cloud" }
 }
 
-/// An added host's class: a Cloud preset is a cloud wherever it points;
-/// anything else is the class of the address its requests go to.
+/// An added host's class, AS THE LEDGER PRICES IT: a Cloud preset is a cloud
+/// wherever it points, and a self-hosted preset (LM Studio: software you run,
+/// which never bills a token) is $0 wherever it points — at a LAN name, at
+/// `host.docker.internal`, behind a tunnel. Only a preset that could be
+/// either (Ollama, TEI, a custom endpoint) takes the class of the address its
+/// requests go to. This is the price, not the egress: the Decision models
+/// tab still files a self-hosted preset at a public address under Cloud and
+/// says the text leaves the instance (`hostClass`, decision.ts), because it
+/// does.
 pub fn host_class(hosting: crate::config::Hosting, url: &str) -> &'static str {
     match hosting {
         crate::config::Hosting::Cloud => "cloud",
-        _ => infer_class(url),
+        crate::config::Hosting::SelfHosted => "local",
+        crate::config::Hosting::Inferred => infer_class(url),
     }
 }
 
@@ -1803,14 +1812,26 @@ mod tests {
         ] {
             assert_eq!(infer_class(cloud), "cloud", "{cloud}");
         }
-        // A Cloud preset is a cloud wherever it points; a self-hosted preset
-        // at a public address is that address's class.
+        // A Cloud preset is a cloud wherever it points, and a self-hosted
+        // preset is $0 wherever it points — LM Studio never bills a token,
+        // and no price could be set for it if it were filed a cloud. Only a
+        // preset that could be either takes its address's class.
         use crate::config::Hosting;
         assert_eq!(host_class(Hosting::Cloud, "http://127.0.0.1:9"), "cloud");
+        for url in [
+            "https://lmstudio.example.com",
+            "http://host.docker.internal:1234",
+            "http://localhost:1234",
+        ] {
+            assert_eq!(host_class(Hosting::SelfHosted, url), "local", "{url}");
+        }
+        assert_eq!(host_class(Hosting::Inferred, "http://192.168.1.2"), "local");
         assert_eq!(
-            host_class(Hosting::SelfHosted, "https://lmstudio.example.com"),
+            host_class(Hosting::Inferred, "https://ollama.com/api"),
             "cloud"
         );
-        assert_eq!(host_class(Hosting::Inferred, "http://192.168.1.2"), "local");
+        // The one self-hosted preset there is, filed so.
+        let lmstudio = crate::config::meta_of("lmstudio").expect("the LM Studio preset");
+        assert_eq!(lmstudio.hosting, Hosting::SelfHosted);
     }
 }

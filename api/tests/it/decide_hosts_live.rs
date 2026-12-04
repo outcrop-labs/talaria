@@ -217,6 +217,13 @@ pub(crate) async fn cleanup(pg: &PgPool) {
     .execute(pg)
     .await
     .unwrap();
+    // A price an admin set on one of our endpoints' models (the metering
+    // test's "included in a plan").
+    sqlx::query("delete from model_price_overrides where endpoint like $1")
+        .bind(format!("{PREFIX}-%"))
+        .execute(pg)
+        .await
+        .unwrap();
     sqlx::query(
         "delete from audit_log where target_type = 'endpoint' and target_id in \
          (select id::text from llm_endpoints where name like $1)",

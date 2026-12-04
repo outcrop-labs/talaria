@@ -111,6 +111,14 @@ async fn booked(pg: &PgPool, endpoint: &str, want: usize) -> Vec<Booked> {
 /// charge OpenRouter-shaped endpoints put on it.
 const CHAT_WITH_CHARGE: &str = r#"{"id":"gen-meter-1","object":"chat.completion","created":1,"model":"judge-model","choices":[{"index":0,"message":{"role":"assistant","content":"YES"},"logprobs":{"content":[{"token":"YES","logprob":-0.05,"top_logprobs":[{"token":"YES","logprob":-0.05},{"token":"NO","logprob":-3.0}]}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":60,"completion_tokens":1,"cost":0.00042}}"#;
 
+/// The same answer from an OpenAI-style endpoint: the dated snapshot that
+/// served the id asked for, and usage with no charge on it.
+const CHAT_DATED_NO_CHARGE: &str = r#"{"id":"chatcmpl-meter-2","object":"chat.completion","created":1,"model":"judge-model-2026-01-01","choices":[{"index":0,"message":{"role":"assistant","content":"YES"},"logprobs":{"content":[{"token":"YES","logprob":-0.05,"top_logprobs":[{"token":"YES","logprob":-0.05},{"token":"NO","logprob":-3.0}]}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":60,"completion_tokens":1}}"#;
+
+/// How long the stand-in takes over each chat request of the Test — so each
+/// answer's own time is told apart from the whole Test's, three times it.
+const CHAT_DELAY_MS: u64 = 300;
+
 /// A System One reply to the production-shaped ask: two answers, one request.
 const TWO_ANSWERS: &str = r#"{"model":"stand-in-1","answers":{"a":{"type":"noul","noul":0.9},"b":{"type":"noul","noul":0.2}},"usage":{"input_tokens":30,"output_tokens":4}}"#;
 
@@ -167,7 +175,7 @@ async fn a_test_and_a_site_call_book_their_requests_and_no_budget_counts_them() 
         json!({}),
     )
     .await;
-    si.answer(200, CHAT_WITH_CHARGE, 0);
+    si.answer(200, CHAT_WITH_CHARGE, CHAT_DELAY_MS);
     let (chat_status, chat_test) = admin(
         &state,
         &cookie,
@@ -189,6 +197,19 @@ async fn a_test_and_a_site_call_book_their_requests_and_no_budget_counts_them() 
     let chat_call = talaria_decide::try_decide(&state, &http, &one).await;
     let chat_rows = booked(&pg, &ep_name, 4).await;
     let chat_posts = si.posts("/v1/chat/completions").len();
+    // An admin's "included in a plan" on the id the pick SENDS prices a call
+    // whose reply names a dated snapshot of it, as it prices the endpoint's
+    // chat calls: the row books the id sent.
+    sqlx::query(
+        "insert into model_price_overrides (endpoint, model, mode) values ($1, 'judge-model', 'included')",
+    )
+    .bind(&ep_name)
+    .execute(&pg)
+    .await
+    .expect("the included price");
+    si.answer(200, CHAT_DATED_NO_CHARGE, 0);
+    let dated_call = talaria_decide::try_decide(&state, &http, &one).await;
+    let dated_rows = booked(&pg, &ep_name, 5).await;
 
     // ── No budget counts any of it ───────────────────────────────────────
     let tested = spend_since(&pg, 24, Some("decide:test")).await.unwrap();
@@ -259,6 +280,17 @@ async fn a_test_and_a_site_call_book_their_requests_and_no_budget_counts_them() 
         json!(1),
         "{chat_test}"
     );
+    // EACH ANSWER'S OWN REQUEST'S TIME: three requests of CHAT_DELAY_MS
+    // each, so the whole Test's time (the old bug) is three times that and
+    // fails the upper bound — on the Test's answer and on every row.
+    let own = |ms: u64| (CHAT_DELAY_MS..3 * CHAT_DELAY_MS).contains(&ms);
+    let noul_ms = chat_test["outcomes"]["noul"]["latencyMs"]
+        .as_u64()
+        .expect("the answer's time");
+    assert!(
+        own(noul_ms),
+        "{noul_ms} ms is not one request's: {chat_test}"
+    );
     assert_eq!(chat_after_test.len(), 3, "{chat_after_test:?}");
     for r in &chat_after_test {
         assert_eq!(r.caller, "decide:test");
@@ -268,11 +300,27 @@ async fn a_test_and_a_site_call_book_their_requests_and_no_budget_counts_them() 
         assert_eq!((r.prompt, r.completion), (60, 1));
         assert_eq!(r.basis.as_deref(), Some("provider"));
         assert!((r.cost.unwrap() - 0.00042).abs() < 1e-12, "{r:?}");
+        let ms = r.latency_ms.expect("its own time");
+        assert!(own(u64::try_from(ms).unwrap()), "{r:?}");
     }
     assert!(chat_call.expect("it answers")["q"].calibrated);
     assert_eq!(chat_posts, 4);
     assert_eq!(chat_rows.len(), 4, "{chat_rows:?}");
     assert_eq!(chat_rows[3].caller, "decide:workflow-match");
+    // The dated reply: booked under the id sent, so the admin's "included"
+    // prices it at $0, as it would the endpoint's own chat call.
+    assert_eq!(
+        dated_call.expect("it answers")["q"].model.as_deref(),
+        Some("judge-model-2026-01-01")
+    );
+    assert_eq!(dated_rows.len(), 5, "{dated_rows:?}");
+    let d = &dated_rows[4];
+    assert_eq!(d.model.as_deref(), Some("judge-model"), "{d:?}");
+    assert_eq!(
+        (d.cost, d.basis.as_deref()),
+        (Some(0.0), Some("included")),
+        "{d:?}"
+    );
 
     // No budget: the window under the Test's and the site's stamps is
     // empty, and a one-token, one-microdollar cap on the Test refuses nothing.
