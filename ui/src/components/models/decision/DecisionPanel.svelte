@@ -1,5 +1,6 @@
 <script lang="ts">
   import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+  import { searchParams } from 'sv-router'
   import FactsList from '@/components/admin/FactsList.svelte'
   import NoticeRow from '@/components/admin/NoticeRow.svelte'
   import RowStatus from '@/components/admin/RowStatus.svelte'
@@ -24,8 +25,8 @@
   import { getJson, postJson, putJson } from '@/lib/fetch-json'
   import { slide } from '@/lib/motion'
   import { toastError } from '@/lib/toast.svelte'
-  import AdminDecideSiteModal from './AdminDecideSiteModal.svelte'
-  import { PRIMITIVE_LABEL, pct, siteStatus, type DecideData } from './admin-decide'
+  import DecisionSiteModal from './DecisionSiteModal.svelte'
+  import { PRIMITIVE_LABEL, pct, siteStatus, type DecideData } from './decision'
 
   // THE DECISION MODEL — the port Talaria's own judgments can run on instead
   // of asking a text model to decide and parsing the answer back out.
@@ -63,8 +64,17 @@
   const allSites = $derived(data?.sites ?? [])
   const speechRooms = $derived(data?.speechRooms ?? [])
   // One site's detail at a time, looked up by id so the dialog follows a save.
-  let openSiteId = $state<string | null>(null)
+  // The address is the selection (`?site=<id>`), so a link elsewhere — a
+  // channel's settings naming Unprompted agent replies — opens that site's
+  // details, and Back closes them. sv-router parses query values, and a site
+  // id must stay a string. An id the census does not list opens nothing.
+  const openSiteId = $derived.by((): string | null => {
+    const v = searchParams.get('site')
+    return v == null || v === true ? null : String(v)
+  })
   const openSite = $derived(allSites.find((s) => s.id === openSiteId))
+  const showSite = (id: string) => searchParams.set('site', id)
+  const closeSite = () => searchParams.delete('site')
   const shadowFor = (id: string) => shadow.find((s) => s.site === id)
   const autosave = useAutosave()
   // Whether a provider needs a key is not known until the read lands, and a
@@ -221,7 +231,7 @@
 <SettingsSection
   title="Decision model"
   description="The model that answers Talaria's own yes-or-no and pick-one questions, off until you choose one."
-  info="A decision model answers a typed question, such as yes or no, pick one, or how much, with a probability, instead of writing prose that code has to read back. Use a hosted decision API, a classifier on your own hardware, a model you already added on Models, or any endpoint of your own. Talaria ships no default and recommends no model. Changes apply at once."
+  info="A decision model answers a typed question, such as yes or no, pick one, or how much, with a probability, instead of writing prose that code has to read back. Use a hosted decision API, a classifier on your own hardware, a model you already added on Language models, or any endpoint of your own. Talaria ships no default and recommends no model. Changes apply at once."
 >
   {#snippet action()}
     {#if meta}
@@ -377,7 +387,7 @@
               {#if result.calibrated === false}
                 <NoticeRow status="warn" class="border-t border-line-subtle">
                   The answer carried no confidence, so every decision that needs one will fall back to its own path. For a model from
-                  Models this usually means the endpoint does not serve logprobs.
+                  Language models this usually means the endpoint does not serve logprobs.
                 </NoticeRow>
               {/if}
             {:else}
@@ -417,7 +427,7 @@
         {@const st = siteStatus(s, m)}
         {@const acts = s.on && !s.switchLivesAt}
         <SettingsRow
-          onOpen={() => (openSiteId = s.id)}
+          onOpen={() => showSite(s.id)}
           openLabel={`Details for ${s.label}`}
           saved={autosave.saved(`site:${s.id}`)}
           class="min-h-11 py-1.5"
@@ -432,7 +442,7 @@
               <Toggle checked={s.on} onChange={(on) => void setSite(s.id, on)} title={`Use the decision model for ${s.label}`} />
             {/if}
           </span>
-          <SettingsRowMenu label={`Actions for ${s.label}`} items={[{ label: 'Details', onSelect: () => (openSiteId = s.id) }]} />
+          <SettingsRowMenu label={`Actions for ${s.label}`} items={[{ label: 'Details', onSelect: () => showSite(s.id) }]} />
         </SettingsRow>
       {/each}
     </SettingsGroup>
@@ -440,13 +450,13 @@
 {/if}
 
 {#if openSite}
-  <AdminDecideSiteModal
+  <DecisionSiteModal
     site={openSite}
     shadow={shadowFor(openSite.id)}
     configured={data?.configured ?? false}
     {speechRooms}
     floorSaved={floorSaved.saved}
     onFloor={(floor) => void setFloor(floor)}
-    onClose={() => (openSiteId = null)}
+    onClose={closeSite}
   />
 {/if}

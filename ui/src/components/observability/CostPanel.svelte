@@ -8,7 +8,7 @@
   import QueryError from '@/components/ui/QueryError.svelte'
   import SkeletonRows from '@/components/ui/SkeletonRows.svelte'
   import StatusDot from '@/components/ui/StatusDot.svelte'
-  import { UNPRICED_ANCHOR } from './pricing'
+  import { UNPRICED_ANCHOR } from '@/components/models/pricing'
   import { cn } from '@/lib/cn'
   import { relativeTime } from '@/lib/fleet'
   import { fade, slide } from '@/lib/motion'
@@ -23,8 +23,8 @@
   // The token ledger: every agent generation (1:1 chat + channel replies) lands in
   // usage_events, as real gateway-reported counts or char-based estimates (~).
   const costQuery = useCost()
-  // Admins get the unpriced panel (the fix is theirs to make); everyone else
-  // keeps the one-line note.
+  // Admins get the unpriced list, whose rows open each model's provider on
+  // Models, where the fix is theirs to make; everyone else keeps the note.
   const session = useSession()
   const isAdmin = $derived(session.data?.role === 'admin')
   const data = $derived(costQuery.data)
@@ -102,8 +102,8 @@
         </StatStrip>
 
         <!-- Missing pricing is attention (gold), not failure. Orange stays
-             reserved for real failures. The fix is an admin's, at the foot
-             of the tab. -->
+             reserved for real failures. The list is at the foot of the tab,
+             and each row opens the provider where an admin prices it. -->
         {#if (t?.unpricedCloudTokens ?? 0) > 0}
           <p transition:slide={{ duration: 150 }} class="flex flex-wrap items-center gap-2 font-sans text-[13px] leading-5 text-muted">
             <StatusDot status="warn" />
@@ -114,7 +114,7 @@
                 class="rounded font-medium text-accent transition-colors hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
                 onclick={() => document.getElementById(UNPRICED_ANCHOR)?.scrollIntoView({ block: 'start', behavior: 'smooth' })}
               >
-                Set prices
+                See which
               </button>
             {/if}
           </p>

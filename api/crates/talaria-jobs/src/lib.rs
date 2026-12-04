@@ -631,16 +631,17 @@ pub async fn register_all(state: &AppState, run: Arc<RunDeps>, rt: RealtimeDeps,
                 // the fail-open default already said.
                 let gate = talaria_decide::gate_of(&state.pg, SITE_TICKET).await;
                 let def = talaria_decide::sites::def_of(SITE_TICKET);
-                let judged = if gate.on {
+                let measured = if gate.on {
                     let http = talaria_retrieval_http::real_http();
-                    talaria_decide::decide(&state, &http, &ask)
+                    talaria_decide::measure(&state, &http, &ask)
                         .await
                         .and_then(|mut m| m.remove("relevant"))
                 } else {
-                    None
+                    talaria_decide::Measured::NotAsked
                 };
                 if let Some(def) = def
-                    && let Some(j) = talaria_decide::sites::acts_on(def, &gate, judged.clone())
+                    && let Some(j) =
+                        talaria_decide::sites::acts_on(def, &gate, measured.clone().answer())
                     && let Some(p) = j.answer.probability()
                 {
                     // No baseline: the harness did not run, so there is no
@@ -685,26 +686,26 @@ pub async fn register_all(state: &AppState, run: Arc<RunDeps>, rt: RealtimeDeps,
                     baseline: relevant.to_string(),
                     agrees: talaria_decide::shadow::noul_agrees,
                 };
-                match judged {
-                    // The site is switched on and the port answered, but below
-                    // its floor — so the harness ran and we have a real
-                    // baseline for an answer already paid for. Recording it is
-                    // what makes the uncertain middle visible: a floor lowered
-                    // from here is lowered against these rows.
-                    Some(_) => {
-                        talaria_decide::shadow::record(&state.pg, &cmp, judged.as_ref()).await;
+                match measured {
+                    // The site is switched on and the port was asked. Either
+                    // it answered below its floor — so the harness ran and we
+                    // have a real baseline for an answer already paid for,
+                    // which is what makes the uncertain middle visible: a
+                    // floor lowered from here is lowered against these rows —
+                    // or it said nothing, and the silence belongs in the
+                    // denominator. Asking again would not change either.
+                    talaria_decide::Measured::Asked(_) => {
+                        talaria_decide::shadow::record_measured(&state.pg, &cmp, &measured).await;
                     }
-                    // Nothing asked yet (the common case: the site is off), or
-                    // asked and silent. `compare` asks detached and costs this
-                    // turn nothing.
-                    None if !gate.on => {
+                    // Nothing asked yet (the common case: the site is off).
+                    // `compare` asks detached and costs this turn nothing —
+                    // and records nothing either while the port is off.
+                    talaria_decide::Measured::NotAsked if !gate.on => {
                         talaria_decide::shadow::compare(&state, cmp, ask);
                     }
-                    // Asked and the port said nothing. The silence belongs in
-                    // the denominator, and asking again would not change it.
-                    None => {
-                        talaria_decide::shadow::record(&state.pg, &cmp, None).await;
-                    }
+                    // Switched on with the port off: there was no question,
+                    // so there is no silence to record.
+                    talaria_decide::Measured::NotAsked => {}
                 }
                 relevant
             })

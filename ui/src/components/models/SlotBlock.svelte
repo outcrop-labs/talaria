@@ -5,7 +5,7 @@
   import EffortSlotPicker from './EffortSlotPicker.svelte'
   import { CAPABILITY_WORDS, assignmentNotice, suppliedSearchNote, tagTitle, type ModelRow } from './fitness'
   import { useModelCapabilities } from './fitness-queries'
-  import type { RoleIssue, Slot } from './slot'
+  import type { RoleIssue, Slot, SlotNote } from './slot'
 
   // ONE SETTING'S ROW, inside its category's detail (CategoryDetail owns the
   // frame and the scroll). A slot is either a model ROLE or a platform WORKER
@@ -21,6 +21,7 @@
     models,
     effort,
     issues,
+    note,
     onModel,
     onEffort,
   }: {
@@ -34,6 +35,8 @@
     effort: string | null
     /** The server's role-capability issues (advisory), for the assignment notice. */
     issues: RoleIssue[]
+    /** Somewhere else that can do this job, linked under the row's own line. */
+    note?: SlotNote
     onModel: (model: string | null) => void
     onEffort: (effort: string | null) => void
   } = $props()
@@ -108,6 +111,11 @@
       <!-- A worker declares what its harness already brings, which is why most
            of them want so little from a model. -->
       <p class="font-sans text-xs leading-5 text-muted">Brings {slot.row.skills.join(', ')}</p>
+    {/if}
+    {#if note}
+      <p class="font-sans text-xs leading-5 text-muted">
+        {note.text} · <a href={note.href} class="text-accent hover:underline">{note.link}</a>
+      </p>
     {/if}
     {#if notice}
       <p class="mt-1.5 max-w-[72ch] text-warning" role="status">{notice.text}</p>

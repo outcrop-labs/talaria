@@ -1,5 +1,6 @@
 <script lang="ts">
   import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+  import { searchParams } from 'sv-router'
   import EmptyState from '@/components/ui/EmptyState.svelte'
   import LibraryPane from '@/components/ui/LibraryPane.svelte'
   import { useAutosave } from '@/components/settings/autosave.svelte'
@@ -8,7 +9,8 @@
   import { toastError } from '@/lib/toast.svelte'
   import CategoryDetail from '@/components/models/CategoryDetail.svelte'
   import { useModelNames } from '@/components/models/model-names.svelte'
-  import { slotState, type ModelRoleRow, type PlatformAgentRow, type RoleIssue, type Slot } from '@/components/models/slot'
+  import { jobsOf, pickJob } from '@/components/models/jobs'
+  import { slotState, type ModelRoleRow, type PlatformAgentRow, type RoleIssue, type Slot, type SlotNote } from '@/components/models/slot'
 
   // ── Roles & workers — which model runs what ────────────────────────────────
   // Two catalogs, one question. The old Platform tab answered it for
@@ -57,78 +59,33 @@
       ? rolesQuery.data?.efforts?.[s.row.role]
       : agentsQuery.data?.efforts?.[s.row.id]) ?? null
 
-  // THE MENU IS THE CATEGORIES. Every setting in both catalogs files under
-  // exactly one, and a category's members share the fallback chain its blurb
-  // names — Chores rides the Utility chain (Utility at its head), Writing is
-  // the Muse family, Oversight stands alone on pl-main — so the grouping
-  // doubles as the resolution map. Anything a later build adds to either
-  // catalog without a home here lands in Other rather than silently
-  // vanishing from the menu.
-  const CATEGORIES: Array<{ id: string; label: string; blurb: string; info?: string; ids: string[] }> = [
-    {
-      id: 'research',
-      label: 'Research',
-      blurb: 'The search stages behind every research run.',
-      info: 'A stage fetches through a web-search tool the harness supplies, or through a model that browses on its own. Without either, a run has nothing to fetch with.',
-      ids: ['role:research-recon', 'role:research-brief', 'role:research-expedition'],
+  // A line under one slot's own, for a job something else can also do.
+  // The ticket gate's question is one of the decision model's sites.
+  const SLOT_NOTES: Record<string, SlotNote> = {
+    'agent:ticket-relevance': {
+      text: 'The decision model can also answer this',
+      link: 'Decision models › Where it decides',
+      href: '/models/decision?site=ticket-relevance',
     },
-    {
-      id: 'workbench',
-      label: 'Coding',
-      blurb: 'Agents pick how much effort a coding task gets. These pick the model that runs it.',
-      ids: ['role:code-light', 'role:code-standard', 'role:code-heavy'],
-    },
-    {
-      id: 'chores',
-      label: 'Chores',
-      blurb: 'Background upkeep: blurbs, titles, summaries and digests.',
-      info: 'Everything here falls back to Utility, so Utility is the one pick that moves them all.',
-      ids: ['role:utility', 'agent:blurb-writer', 'agent:titler', 'agent:summarizer', 'agent:librarian'],
-    },
-    {
-      id: 'writing',
-      label: 'Writing',
-      blurb: 'Drafting and distilling. Each follows the model of the person asking, then Utility.',
-      ids: ['agent:muse', 'agent:distiller', 'agent:concluder', 'agent:briefer'],
-    },
-    {
-      id: 'oversight',
-      label: 'Judging',
-      blurb: 'Checks what agents report on a ticket against what was asked.',
-      ids: ['agent:judge'],
-    },
-    {
-      id: 'eyes',
-      label: 'Vision',
-      blurb: 'Reads images for agents whose own model cannot.',
-      ids: ['role:vision'],
-    },
-    {
-      id: 'reserved',
-      label: 'Reserved',
-      blurb: 'For features that have not shipped. A pick takes effect the day they do.',
-      ids: ['role:image-generation', 'role:embedding', 'role:reranker'],
-    },
-  ]
-  const categories = $derived.by(() => {
-    const known = new Set(CATEGORIES.flatMap((c) => c.ids))
-    const out = CATEGORIES.map(({ ids, ...c }) => ({ ...c, slots: slots.filter((s) => ids.includes(s.id)) })).filter(
-      (c) => c.slots.length > 0,
-    )
-    const other = slots.filter((s) => !known.has(s.id))
-    if (other.length)
-      out.push({ id: 'other', label: 'Other', blurb: 'Settings added since this page was last arranged.', slots: other })
-    return out
-  })
+  }
 
-  // A fixed menu, not a user library: the categories are known, so the view
-  // opens ON one rather than on a nothing-selected zero state.
-  let selectedId = $state<string | null>(null)
-  $effect(() => {
-    if (selectedId || categories.length === 0) return
-    selectedId = categories[0]!.id
+  // The menu is the categories: components/models/jobs.ts files every slot
+  // of both catalogs under one, and its ids are addresses —
+  // `/models/roles?job=<id>` opens one.
+  const categories = $derived(jobsOf(slots))
+
+  // Which job is open is worked out on every pass, never stored once: a
+  // click, else `?job=`, else the first — and nothing is settled until both
+  // reads have answered, because Judging holds only workers and is not in the
+  // menu while the roles' read alone has landed (pickJob says why).
+  let clicked = $state<string | null>(null)
+  const selected = $derived.by(() => {
+    const id = pickJob(
+      categories.map((c) => c.id),
+      { clicked, asked: searchParams.get('job'), settled: !anyPending(rolesQuery, agentsQuery) },
+    )
+    return categories.find((c) => c.id === id) ?? null
   })
-  const selected = $derived(categories.find((c) => c.id === selectedId) ?? null)
 
   // One act, two endpoints: each route treats absent fields as "leave it
   // alone", so a model save and an effort save are the same PUT either way.
@@ -181,7 +138,7 @@
     idOf={(c: (typeof categories)[number]) => c.id}
     labelOf={(c: (typeof categories)[number]) => c.label}
     selectedId={selected?.id ?? null}
-    onSelect={(c: (typeof categories)[number]) => (selectedId = c.id)}
+    onSelect={(c: (typeof categories)[number]) => (clicked = c.id)}
     pending={anyPending(rolesQuery, agentsQuery)}
     notice={loadFailed
       ? {
@@ -222,6 +179,7 @@
             slots={selected.slots}
             models={rolesQuery.data?.models ?? agentsQuery.data?.models ?? []}
             issues={rolesQuery.data?.issues ?? []}
+            notes={SLOT_NOTES}
             {assignmentOf}
             {effortOf}
             onSave={(slot, patch) => void save(slot, patch)}

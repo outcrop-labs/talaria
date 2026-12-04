@@ -1,10 +1,17 @@
-// /api/fleet/endpoints/{id}. PUT → edit an endpoint (class, pricing, model
-// catalog). Removing catalog models that agents use returns 409 with the
-// blast radius; retry with force:true to cascade (agents get new versions
-// with the tier stripped). DELETE → remove the endpoint, same double-opt-in
-// flow (?force=1). An agent's MAIN model is never cascaded — reassign it
-// first. An id that names no endpoint is a 404 on both: a PUT to nothing
-// wrote nothing, and a DELETE of nothing removed nothing.
+// /api/fleet/endpoints/{id}. PUT → edit an endpoint (class, key, pricing,
+// model catalog): a non-empty apiKey replaces the sealed key, removeKey:true
+// clears it, and an empty or absent apiKey keeps it. Removing catalog models
+// that agents use returns 409 with the blast radius; retry with force:true
+// to cascade (agents get new versions with the tier stripped). DELETE →
+// remove the endpoint, same double-opt-in flow (?force=1). An agent's MAIN
+// model is never cascaded — reassign it first. The DELETE's 409 also carries
+// `decide: {pick, hosts, pickHost}` when the decision model runs on this
+// endpoint or a decision host borrows its key (`pickHost` names the borrowing
+// host the decision model runs on); force turns a pick on this endpoint off,
+// and each borrowing host then needs a key of its own (a pick on one stays,
+// answering nothing until it has one). An id that names no endpoint is a 404
+// on both: a PUT to nothing wrote nothing, and a DELETE of nothing removed
+// nothing.
 
 use crate::fleet::fleet_endpoints::price_record;
 use axum::Json;
@@ -131,6 +138,9 @@ pub async fn put(
     if patch.rotates_key {
         after.insert("apiKeyRotated".into(), json!(true));
     }
+    if patch.removes_key {
+        after.insert("apiKeyRemoved".into(), json!(true));
+    }
     if let Some(models) = &patch.models {
         after.insert("models".into(), json!(models.len()));
     }
@@ -196,12 +206,16 @@ pub async fn delete(
             ),
         ));
     }
-    if !usage.is_empty() && !force {
-        return Ok((
-            StatusCode::CONFLICT,
-            Json(json!({ "needsForce": true, "affected": summarize(&usage) })),
-        )
-            .into_response());
+    // THE DECISION PORT LEANS ON ENDPOINTS TOO: the pick can run on one, and
+    // a decision host can borrow one's key. Both are named in the 409, so the
+    // confirm says what turns off; neither blocks a forced delete.
+    let decide_use = talaria_api_facades::decide::endpoint_in_use(&state, ep).await;
+    if (!usage.is_empty() || decide_use.any()) && !force {
+        let mut body = json!({ "needsForce": true, "affected": summarize(&usage) });
+        if decide_use.any() {
+            body["decide"] = decide_use.to_json();
+        }
+        return Ok((StatusCode::CONFLICT, Json(body)).into_response());
     }
     let mut cascade: (Vec<String>, Option<String>) = (Vec::new(), None);
     if !usage.is_empty() {
@@ -226,6 +240,16 @@ pub async fn delete(
             &format!("still in use by: {}", deleted.1.join(", ")),
         ));
     }
+    // Only once the endpoint is gone: a refused delete leaves decisions as
+    // they were.
+    let released = if decide_use.any() {
+        match talaria_api_facades::decide::release_endpoint(&state, ep, &eps).await {
+            Ok(r) => Some(r),
+            Err(e) => return Ok(internal("[fleet] releasing the decision port failed", e)),
+        }
+    } else {
+        None
+    };
     let actor = actor_of(&user);
     let label = ep.name.clone();
     let id_for_audit = id.clone();
@@ -240,7 +264,7 @@ pub async fn delete(
                 target_id: Some(&id_for_audit),
                 target_label: Some(&label),
                 before: None,
-                after: None,
+                after: released.map(|r| r.audit_value()),
             },
         )
         .await;
@@ -277,6 +301,7 @@ struct ValidatedPatch {
     models: Option<Vec<String>>,
     force: bool,
     rotates_key: bool,
+    removes_key: bool,
 }
 
 /// The PUT patch: every member optional. Price fields are ignored — spend
@@ -308,14 +333,27 @@ fn validate_patch(obj: &serde_json::Map<String, Value>) -> Result<ValidatedPatch
     };
     // Empty string = an untouched masked field round-tripping — keep the
     // stored key. Only a non-empty value rotates it. A present NULL round-
-    // trips the same way: this route can only ROTATE a key, never clear
-    // one.
+    // trips the same way: `apiKey` can only ROTATE a key, never clear one;
+    // clearing is `removeKey`, below, and nothing else.
     let api_key_raw = present_nullable_max_string_member(obj, "apiKey", 400)?;
     let rotates = api_key_raw
         .as_ref()
         .and_then(|o| o.as_deref())
         .is_some_and(|k| !k.trim().is_empty());
-    let api_key = if rotates { api_key_raw.flatten() } else { None };
+    // true clears the sealed key, and no env key is sealed back in on a list read; calls still
+    // fall back to the key env, as for an endpoint never given a key. Absent or false keeps it.
+    let removes_key = optional_boolean_member(obj, "removeKey")?.unwrap_or(false);
+    if removes_key && rotates {
+        return Err("send apiKey or removeKey, not both".to_string());
+    }
+    let api_key = if rotates {
+        api_key_raw.flatten()
+    } else if removes_key {
+        // The registry reads a present empty key as "clear".
+        Some(String::new())
+    } else {
+        None
+    };
     let rotates_key = rotates;
     let force = optional_boolean_member(obj, "force")?.unwrap_or(false);
     Ok(ValidatedPatch {
@@ -332,6 +370,7 @@ fn validate_patch(obj: &serde_json::Map<String, Value>) -> Result<ValidatedPatch
         models,
         force,
         rotates_key,
+        removes_key,
     })
 }
 
@@ -397,4 +436,59 @@ fn effort_record(v: &Value, key_max: usize) -> Result<Value, String> {
         out.insert(k.clone(), json!(ladder));
     }
     Ok(Value::Object(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn patch(body: Value) -> Result<ValidatedPatch, String> {
+        validate_patch(body.as_object().expect("an object"))
+    }
+
+    #[test]
+    fn remove_key_clears_and_nothing_else_does() {
+        // `removeKey: true` is the one way to clear: the registry reads a
+        // present empty key as "clear the cipher".
+        let p = patch(json!({ "removeKey": true })).unwrap();
+        assert_eq!(p.endpoint.api_key.as_deref(), Some(""));
+        assert!(p.removes_key && !p.rotates_key);
+        // The masked field round-tripping beside it changes nothing.
+        let p = patch(json!({ "removeKey": true, "apiKey": "" })).unwrap();
+        assert_eq!(p.endpoint.api_key.as_deref(), Some(""));
+        assert!(p.removes_key);
+
+        // An absent, empty or null apiKey KEEPS the key. 'Remove key' sent
+        // `apiKey: ''` once and nothing was removed: that answer stands, and
+        // the button no longer sends it.
+        for keeps in [
+            json!({}),
+            json!({ "apiKey": "" }),
+            json!({ "apiKey": "   " }),
+            json!({ "apiKey": null }),
+            json!({ "removeKey": false }),
+            json!({ "class": "cloud" }),
+        ] {
+            let p = patch(keeps.clone()).unwrap();
+            assert_eq!(p.endpoint.api_key, None, "{keeps}");
+            assert!(!p.removes_key && !p.rotates_key, "{keeps}");
+        }
+
+        // A non-empty key rotates.
+        let p = patch(json!({ "apiKey": "sk-new" })).unwrap();
+        assert_eq!(p.endpoint.api_key.as_deref(), Some("sk-new"));
+        assert!(p.rotates_key && !p.removes_key);
+    }
+
+    #[test]
+    fn remove_key_refuses_a_new_key_beside_it_and_a_non_boolean() {
+        assert_eq!(
+            patch(json!({ "removeKey": true, "apiKey": "sk-new" }))
+                .err()
+                .as_deref(),
+            Some("send apiKey or removeKey, not both")
+        );
+        assert!(patch(json!({ "removeKey": "yes" })).is_err());
+        assert!(patch(json!({ "removeKey": 1 })).is_err());
+    }
 }

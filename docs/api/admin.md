@@ -7,7 +7,7 @@
 > The **Returns** column is the first success-shaped `json!({…})` literal and is heuristic —
 > `…` means the shape is not a literal in source.
 
-37 routes.
+42 routes.
 
 | Route | Method | Auth |
 | :--- | :--- | :--- |
@@ -31,6 +31,11 @@
 | [`/api/admin/decide`](#apiadmindecide) | GET | `admin` |
 | [`/api/admin/decide`](#apiadmindecide) | POST | `admin` |
 | [`/api/admin/decide`](#apiadmindecide) | PUT | `admin` |
+| [`/api/admin/decide/hosts`](#apiadmindecidehosts) | POST | `admin` |
+| [`/api/admin/decide/hosts/{id}`](#apiadmindecidehostsid) | PUT | `admin` |
+| [`/api/admin/decide/hosts/{id}`](#apiadmindecidehostsid) | DELETE | `admin` |
+| [`/api/admin/decide/hosts/{id}/models`](#apiadmindecidehostsidmodels) | GET | `admin` |
+| [`/api/admin/decide/hosts/{id}/test`](#apiadmindecidehostsidtest) | POST | `admin` |
 | [`/api/admin/domains`](#apiadmindomains) | GET | `admin` |
 | [`/api/admin/domains`](#apiadmindomains) | POST | `admin` |
 | [`/api/admin/domains`](#apiadmindomains) | DELETE | `admin` |
@@ -76,6 +81,7 @@
 | [`/api/admin/rag`](#apiadminrag) | GET | `admin` |
 | [`/api/admin/rag`](#apiadminrag) | POST | `admin` |
 | [`/api/admin/rag`](#apiadminrag) | PUT | `admin` |
+| [`/api/admin/rag/rerank`](#apiadminragrerank) | GET | `admin` |
 | [`/api/admin/search`](#apiadminsearch) | GET | `admin` |
 | [`/api/admin/search`](#apiadminsearch) | PUT | `admin` |
 | [`/api/admin/search/agents`](#apiadminsearchagents) | GET | `admin` |
@@ -316,16 +322,16 @@ Source: [`api/crates/talaria-routes-admin/src/admin/admin_coding_accounts.rs`](.
 Source: [`api/crates/talaria-routes-admin/src/admin/admin_decide.rs`](../../api/crates/talaria-routes-admin/src/admin/admin_decide.rs)
 
 > /api/admin/decide. The decision-model port's one config row (admin).
-> GET → the provider catalog with its capability sheet, the current config
-> redacted, the SITE CENSUS (every place in Talaria that asks a decision model
-> anything, with each site's cost, the models that answered it, and the rooms
+> GET → the presets hosts are made from, the hosts (every key redacted to
+> `hasKey`, a borrowed one to its endpoint's id and name), the pick (`use`,
+> null = Off) and its status, the time budget, the cached catalogs and Test
 > …
 
 | Method | Auth | Body | Returns | Status | Flags |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| GET | `admin` | — | `{providers, wires, config, configured, shadow, sites, speechRooms}` | 200 | — |
+| GET | `admin` | — | `{presets, wires, hosts, use, useStatus, timeoutMs, defaultTimeoutMs, configured, catalogs, probes, providers, config, shadow, sites, speechRooms}` | 200 | — |
 | POST | `admin` | [body](#post-apiadmindecide-body) | `{ok, kind, reason}` | 200, 400 | audit |
-| PUT | `admin` | [body](#put-apiadmindecide-body) | `{config, configured}` | 200, 400 | audit |
+| PUT | `admin` | [body](#put-apiadmindecide-body) | `{use, timeoutMs, configured, config}` | 200, 400 | audit |
 
 ### POST `/api/admin/decide` body
 
@@ -339,12 +345,100 @@ Source: [`api/crates/talaria-routes-admin/src/admin/admin_decide.rs`](../../api/
 
 | field | schema | notes |
 | :--- | :--- | :--- |
-| `provider` | `enum(…)` |  |
+| `timeoutMs` | `number?(250, 60000)` |  |
+| `provider` | `enum(off|jev|tei|gateway|custom)?` |  |
 | `url` | `string? nullable(500)` |  |
 | `model` | `string? nullable(200)` |  |
 | `wire` | `enum(…)` |  |
 | `apiKey` | `string? nullable(500)` |  |
-| `timeoutMs` | `number?(250, 60000)` |  |
+
+## `/api/admin/decide/hosts`
+
+Source: [`api/crates/talaria-routes-admin/src/admin/admin_decide_hosts.rs`](../../api/crates/talaria-routes-admin/src/admin/admin_decide_hosts.rs)
+
+> /api/admin/decide/hosts. POST { preset, label?, url?, wire?, path?, apiKey?,
+> keyFrom? } → add a decision host made from a preset, answering {host} — the
+> host as GET /api/admin/decide lists it, its key redacted to `hasKey`.
+> `label` defaults to the preset's and becomes the host's id as a slug (a
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| POST | `admin` | [body](#post-apiadmindecidehosts-body) | `{host}` | 200, 400 | audit |
+
+### POST `/api/admin/decide/hosts` body
+
+| field | schema | notes |
+| :--- | :--- | :--- |
+| `preset` | `enum(…)` |  |
+| `label` | `string? nullable(60)` |  |
+| `url` | `string? nullable(500)` |  |
+| `wire` | `enum(…)` |  |
+| `path` | `string? nullable(200)` |  |
+| `apiKey` | `string? nullable(500)` |  |
+| `keyFrom` | `uuid?` |  |
+
+## `/api/admin/decide/hosts/{id}`
+
+Source: [`api/crates/talaria-routes-admin/src/admin/admin_decide_hosts_id.rs`](../../api/crates/talaria-routes-admin/src/admin/admin_decide_hosts_id.rs)
+
+> /api/admin/decide/hosts/{id}. PUT { label?, url?, wire?, path?, apiKey?,
+> removeKey?: true, keyFrom?: uuid | null } → edit one decision host,
+> answering {host}. A non-empty `apiKey` replaces the sealed key; an empty or
+> absent one keeps it; `removeKey: true` clears it (and is refused beside a
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| PUT | `admin` | [body](#put-apiadmindecidehostsid-body) | `{host}` | 200, 400, 404 | audit |
+| DELETE | `admin` | — | `{ok}` | 200, 400, 404, 409 | audit |
+
+### PUT `/api/admin/decide/hosts/{id}` body
+
+| field | schema | notes |
+| :--- | :--- | :--- |
+| `label` | `string? nullable(60)` |  |
+| `url` | `string? nullable(500)` |  |
+| `wire` | `enum(…)` |  |
+| `path` | `string? nullable(200)` |  |
+| `apiKey` | `string? nullable(500)` | An empty key is the masked field coming back untouched: it keeps. |
+| `removeKey` | `bool?` |  |
+| `keyFrom` | `uuid?` |  |
+
+## `/api/admin/decide/hosts/{id}/models`
+
+Source: [`api/crates/talaria-routes-admin/src/admin/admin_decide_hosts_id_models.rs`](../../api/crates/talaria-routes-admin/src/admin/admin_decide_hosts_id_models.rs)
+
+> /api/admin/decide/hosts/{id}/models. GET ?refresh=1 → one host's decision
+> models: {models: [{id, name?, description?, released?, route?, facts}],
+> source ("live", "documented" or "endpoints"), fetchedAt, note?, reader?}.
+> Read from the host's own catalog by its preset's rule and cached a day;
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| GET | `admin` | — | `…` | 200, 404 | — |
+
+## `/api/admin/decide/hosts/{id}/test`
+
+Source: [`api/crates/talaria-routes-admin/src/admin/admin_decide_hosts_id_test.rs`](../../api/crates/talaria-routes-admin/src/admin/admin_decide_hosts_id_test.rs)
+
+> /api/admin/decide/hosts/{id}/test. POST { model?, endpoint? } → ask one
+> host the fixed probe questions, one per primitive its wire serves (a duplicate
+> charge someone wants refunded today: does it ask for money back, which team
+> takes it, how upset is the writer), answering {ok, model, latencyMs,
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| POST | `admin` | [body](#post-apiadmindecidehostsidtest-body) | `…` | 200, 400, 404 | audit |
+
+### POST `/api/admin/decide/hosts/{id}/test` body
+
+| field | schema | notes |
+| :--- | :--- | :--- |
+| `model` | `string? nullable(200)` |  |
+| `endpoint` | `uuid?` |  |
 
 ## `/api/admin/domains`
 
@@ -631,7 +725,10 @@ Source: [`api/crates/talaria-routes-admin/src/admin/admin_invites.rs`](../../api
 Source: [`api/crates/talaria-routes-admin/src/admin/admin_judge.rs`](../../api/crates/talaria-routes-admin/src/admin/admin_judge.rs)
 
 > /api/admin/judge. The automated QA judge config (admin). GET → current +
-> available models. PUT → enable/disable + pick the judge model.
+> available models. PUT → enable/disable, the stance, and the judge model.
+> The model is picked on Models › Roles › Judging, which writes the same
+> row, so a PUT without `model` keeps it: Quality review's switch never
+> …
 
 | Method | Auth | Body | Returns | Status | Flags |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -643,8 +740,8 @@ Source: [`api/crates/talaria-routes-admin/src/admin/admin_judge.rs`](../../api/c
 | field | schema | notes |
 | :--- | :--- | :--- |
 | `enabled` | `bool` |  |
-| `model` | `string? nullish(200)` |  |
-| `mode` | `enum(advisory|enforcing)?` |  |
+| `model` | `string? nullable(200)` | Absent = keep the stored pick (Roles › Judging's); null or blank = clear. |
+| `mode` | `enum(advisory|enforcing)?` | mode defaults to 'enforcing' |
 
 ## `/api/admin/model-fitness`
 
@@ -686,7 +783,7 @@ Source: [`api/crates/talaria-routes-admin/src/admin/admin_model_roles.rs`](../..
 
 | field | schema | notes |
 | :--- | :--- | :--- |
-| `role` | `enum(research-recon|research-brief|research-expedition|utility|code-light|code-standard|code-heavy|vision|image-generation|embedding|reranker)` | Schema order: role, then model, then effort — an invalid role outranks an invalid model, which outranks an invalid effort. |
+| `role` | `enum(research-recon|research-brief|research-expedition|utility|code-light|code-standard|code-heavy|vision|image-generation)` | Schema order: role, then model, then effort — an invalid role outranks an invalid model, which outranks an invalid effort. |
 | `model` | `string? nullable(200)` |  |
 | `effort` | `string? nullable` | Absent = leave the preference alone (a model-only save); null = clear. |
 
@@ -821,6 +918,20 @@ source.
 Body is validated imperatively (`obj.get` dispatch / element-wise walks), not
 through the `crate::body` member vocabulary — the field set lives in the route
 source.
+
+## `/api/admin/rag/rerank`
+
+Source: [`api/crates/talaria-routes-admin/src/admin/admin_rag_rerank.rs`](../../api/crates/talaria-routes-admin/src/admin/admin_rag_rerank.rs)
+
+> /api/admin/rag/rerank. Models › Retrieval models. GET → the reranker's
+> providers and config, plus what the embedding service serves: one probe of
+> the served model (its own /info and a live dimension), never the vector
+> store, so the tab loads while Qdrant is down. Writes stay on
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| GET | `admin` | — | `{rerank, embed}` | 200 | — |
 
 ## `/api/admin/search`
 

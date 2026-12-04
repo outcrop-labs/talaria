@@ -13,18 +13,21 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use talaria_gateway::registry::list_endpoints;
+use talaria_gateway::provider::{OPENROUTER_BORROW, endpoints_matching};
 use talaria_gateway::settings::{get_setting, set_setting};
 use talaria_state::AppState;
 
 use talaria_retrieval_http::HttpFetch;
 
+/// The key of the first Language-models endpoint that reaches OpenRouter —
+/// its provider slug, or a base URL on openrouter.ai — through the one rule
+/// every borrower outside the relay uses (`talaria_gateway::provider::
+/// OPENROUTER_BORROW`, shared with the decision hosts). An endpoint merely
+/// NAMED "openrouter" that points somewhere else no longer lends its key to
+/// OpenRouter: that key was saved for the other host.
 async fn openrouter_fallback_key(state: &AppState) -> Option<String> {
-    let eps = list_endpoints(&state.pg).await.ok()?;
-    let ep = eps
-        .iter()
-        .find(|e| e.provider == "openrouter" || e.name == "openrouter")?;
-    talaria_gateway::provider::resolve_endpoint_key(state, ep).await
+    let eps = endpoints_matching(&state.pg, &OPENROUTER_BORROW).await;
+    talaria_gateway::provider::resolve_endpoint_key(state, eps.first()?).await
 }
 
 pub struct RerankProviderMeta {
@@ -911,6 +914,22 @@ mod tests {
         assert!(!d.needs_key);
         assert!(d.fallback_models.is_empty());
         assert!(!d.live_catalog);
+    }
+
+    #[test]
+    fn the_census_names_the_option_the_reranker_picker_shows_and_the_page_it_is_on() {
+        // The decision-model census says where the rerank site is switched.
+        // That sentence has to name the option a person will actually see in
+        // the picker (its label, never its id) and the page it moved to.
+        let d = RERANK_PROVIDERS
+            .iter()
+            .find(|p| p.id == "decide")
+            .expect("the decision-model provider is in the table");
+        let switch = talaria_decide::sites::def_of("rerank")
+            .and_then(|s| s.switch_lives_at)
+            .expect("the rerank site is switched from the reranker picker");
+        assert!(switch.contains(&format!("\"{}\"", d.label)), "{switch}");
+        assert!(switch.contains("Models › Retrieval models"), "{switch}");
     }
 
     #[test]

@@ -39,7 +39,7 @@ the platform for other people lives in them.
 | :--- | :--- |
 | [Admin: People](./admin-people.md) | Invites, roles, the permission catalog, view access |
 | [Admin: Agents](./admin-agents.md) | The roster: hire, configure, version, retire |
-| [Admin: Models](./admin-models.md) | Providers, which model runs what, fitness, member access |
+| [Admin: Models](./admin-models.md) | Language models, the decision model, the retrieval models, which model runs what, fitness, member access |
 | [Admin: MCP, Observability, Apps](./admin-mcp-observability-apps.md) | Tool servers, the ops plane, app governance |
 
 Stuck on a word? The [glossary](./glossary.md) defines every term these guides use.

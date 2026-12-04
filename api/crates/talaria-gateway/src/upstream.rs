@@ -56,6 +56,40 @@ pub fn deep_merge(base: &Value, extra: &Value) -> Value {
     }
 }
 
+/// THE ENDPOINT'S OWN REQUEST DEFAULTS, as every call to it carries them:
+/// `request_defaults` (an object, else nothing), and — on an OpenRouter
+/// endpoint whose no-train toggle is on (`provider.data_collection: deny`) —
+/// the live US pool as `provider.only`, fetched from OpenRouter's provider
+/// catalog (briefly cached) and never maintained by hand; a stored `only`
+/// list is only the offline fallback. The caller merges its own body OVER
+/// this with `deep_merge`, so its keys win and a nested `provider` keeps the
+/// toggle's keys beside the caller's.
+///
+/// One function because two callers need the same answer: the relay below,
+/// and the decision port's calls to an endpoint it borrows (talaria-decide),
+/// which skip the relay and must not skip the no-train rule.
+pub async fn endpoint_defaults(ep: &crate::registry::LlmEndpoint) -> Value {
+    let mut defaults = match &ep.request_defaults {
+        Value::Object(_) => ep.request_defaults.clone(),
+        _ => Map::new().into(),
+    };
+    if ep.provider == "openrouter"
+        && defaults
+            .get("provider")
+            .and_then(|p| p.get("data_collection"))
+            .and_then(|d| d.as_str())
+            == Some("deny")
+        && let Some(pool) = openrouter_us_pool().await
+        && let Some(prov) = defaults.get_mut("provider").and_then(|p| p.as_object_mut())
+    {
+        prov.insert(
+            "only".into(),
+            Value::Array(pool.into_iter().map(Value::String).collect()),
+        );
+    }
+    defaults
+}
+
 /// One assembled upstream request. `vault` and `contract_drops` ride the
 /// call — the caller reads drops AFTER the fetch resolves (a live 400 can
 /// add one mid-call).
@@ -94,27 +128,7 @@ pub async fn build_upstream(
         }
     }
 
-    let mut defaults = match &ep.request_defaults {
-        Value::Object(_) => ep.request_defaults.clone(),
-        _ => Map::new().into(),
-    };
-    // No-train routing on an OpenRouter endpoint: the US pool is fetched LIVE
-    // from OpenRouter's provider catalog (briefly cached), never maintained by
-    // hand — a stored `only` list is only the offline fallback.
-    if ep.provider == "openrouter"
-        && defaults
-            .get("provider")
-            .and_then(|p| p.get("data_collection"))
-            .and_then(|d| d.as_str())
-            == Some("deny")
-        && let Some(pool) = openrouter_us_pool().await
-        && let Some(prov) = defaults.get_mut("provider").and_then(|p| p.as_object_mut())
-    {
-        prov.insert(
-            "only".into(),
-            Value::Array(pool.into_iter().map(Value::String).collect()),
-        );
-    }
+    let defaults = endpoint_defaults(ep).await;
     let mut body = deep_merge(&defaults, client_body);
     if let Some(obj) = body.as_object_mut() {
         obj.insert("model".into(), Value::String(route.upstream_model.clone()));

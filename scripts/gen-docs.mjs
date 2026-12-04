@@ -362,6 +362,10 @@ function authClassRust(combined, locals, fileRaw) {
   // reason acting_user above gets an explicit entry rather than falling
   // through to the unrecognized-guard scan.
   if (has('body_editor(')) return { auth: 'dual' }
+  // may_read_upload is uploads_id.rs's "may this caller read this upload"
+  // resolver, shared with the text read in uploads_id_text.rs: an agent-key
+  // arm and a require_user arm, both inside it — dual for the same reason.
+  if (has('may_read_upload(')) return { auth: 'dual' }
   const manager = has('require_agent_manager(') || has('require_agent_manager_by_model(')
   const agentReader = has('require_agent_reader(')
   const session =

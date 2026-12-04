@@ -383,53 +383,8 @@ async fn compute_alerts_fresh(state: &AppState, user_id: &str) -> Vec<Alert> {
         }
     }
     // ── Retrieval plane: Qdrant + embeddings must be up or the brains starve ────
-    if !rag.qdrant || !rag.embeddings {
-        let down = [
-            (!rag.qdrant).then_some("Qdrant (vector store)"),
-            (!rag.embeddings).then_some("embeddings (TEI)"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" and ");
-        alerts.push(Alert {
-            severity: AlertSeverity::Critical,
-            title: "Retrieval plane down".into(),
-            detail: format!("{down} unreachable, so nothing new is being indexed and agent knowledge search fails. Start the services (docker/dev-compose.yml), then run the backfill in Admin → Retrieval."),
-            href: "/admin",
-        });
-    } else if upgrade.as_ref().is_some_and(|u| u.dim_mismatch) {
-        // Services up, but do the collections still match the live embedding
-        // model? A TALARIA_EMBED_MODEL swap changes dimensions and every index/
-        // search against the old collections fails just as silently.
-        let u = upgrade.as_ref().expect("checked dim_mismatch above");
-        let bad: Vec<&str> = u
-            .collections
-            .iter()
-            .filter(|c| c.dim_mismatch)
-            .map(|c| c.name.as_str())
-            .collect();
-        let is_one = bad.len() == 1;
-        let (was, it) = if is_one {
-            ("is", "it")
-        } else {
-            ("are", "them")
-        };
-        let model = u
-            .embed
-            .as_ref()
-            .map(|e| e.model_id.clone())
-            .unwrap_or_default();
-        let dim = u.embed.as_ref().map(|e| e.dim).unwrap_or(0);
-        alerts.push(Alert {
-            severity: AlertSeverity::Critical,
-            title: "Embedding model changed: brains need a rebuild".into(),
-            detail: format!(
-                "The embedding service now serves {model} ({dim}d) but {} {was} built at a different dimension, so indexing and search against {it} are failing. Run the rebuild in Admin → Retrieval.",
-                bad.join(", ")
-            ),
-            href: "/admin",
-        });
+    if let Some(alert) = retrieval_alert(&rag, upgrade.as_ref()) {
+        alerts.push(alert);
     }
 
     // ── Brain routability: configured models still on the registry? ────────────
@@ -815,6 +770,69 @@ fn mcp_attention_alert(labels: &[String]) -> Option<Alert> {
     })
 }
 
+/// Where a retrieval alert sends an admin: Agent policy → Knowledge search,
+/// which holds the backfill and the rebuild both alerts ask for. ui's
+/// retrieval-links test reads this and checks it opens that tab.
+pub const KNOWLEDGE_SEARCH_HREF: &str = "/admin/retrieval";
+
+/// The retrieval plane's one alert, if it has one: a service down (Qdrant or
+/// the embeddings), or — with both up — collections built for a different
+/// embedding model. Down outranks the mismatch, which cannot be read then.
+pub fn retrieval_alert(
+    rag: &talaria_retrieval::backfill::RagHealth,
+    upgrade: Option<&talaria_retrieval::migrate::RetrievalUpgradeStatus>,
+) -> Option<Alert> {
+    if !rag.qdrant || !rag.embeddings {
+        let down = [
+            (!rag.qdrant).then_some("Qdrant (vector store)"),
+            (!rag.embeddings).then_some("embeddings (TEI)"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" and ");
+        return Some(Alert {
+            severity: AlertSeverity::Critical,
+            title: "Retrieval plane down".into(),
+            detail: format!(
+                "{down} unreachable, so nothing new is being indexed and agent knowledge search fails. Start the services (docker/dev-compose.yml), then run the backfill in Agent policy → Knowledge search."
+            ),
+            href: KNOWLEDGE_SEARCH_HREF,
+        });
+    }
+    // Services up, but do the collections still match the live embedding
+    // model? A TALARIA_EMBED_MODEL swap changes dimensions and every index/
+    // search against the old collections fails just as silently.
+    let u = upgrade.filter(|u| u.dim_mismatch)?;
+    let bad: Vec<&str> = u
+        .collections
+        .iter()
+        .filter(|c| c.dim_mismatch)
+        .map(|c| c.name.as_str())
+        .collect();
+    let is_one = bad.len() == 1;
+    let (was, it) = if is_one {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
+    let model = u
+        .embed
+        .as_ref()
+        .map(|e| e.model_id.clone())
+        .unwrap_or_default();
+    let dim = u.embed.as_ref().map(|e| e.dim).unwrap_or(0);
+    Some(Alert {
+        severity: AlertSeverity::Critical,
+        title: "Embedding model changed: brains need a rebuild".into(),
+        detail: format!(
+            "The embedding service now serves {model} ({dim}d) but {} {was} built at a different dimension, so indexing and search against {it} are failing. Run the rebuild in Agent policy → Knowledge search.",
+            bad.join(", ")
+        ),
+        href: KNOWLEDGE_SEARCH_HREF,
+    })
+}
+
 /// Where a git host's alert sends an admin: Admin → Git hosts, whose host
 /// card lists each installation's permissions and has the Refresh.
 pub const GIT_HOSTS_HREF: &str = "/admin/git";
@@ -1080,8 +1098,13 @@ pub fn refused_credentials_alert(rows: &[RefusedCredential]) -> Option<Alert> {
     })
 }
 
-/// Where the unpriced alert sends an admin: the Cost tab's unpriced panel.
-pub const UNPRICED_HREF: &str = "/observability/cost#unpriced";
+/// Where the unpriced alert sends an admin: Models › Language models, where
+/// each provider's dialog prices its models and its row counts the ones
+/// nothing prices (usage under a provider that is gone is listed there too,
+/// under Removed providers). The alert linked the Cost tab's unpriced list
+/// until pricing moved; that anchor still lands on the list, whose rows link
+/// here, so links in alert history keep working.
+pub const UNPRICED_HREF: &str = "/models";
 
 /// The "Unpriced cloud usage" warning for the window's unpriced cloud tokens,
 /// or None when there are none — the whole decision, so a test can hold the
@@ -1091,7 +1114,7 @@ pub fn unpriced_alert(unpriced_cloud_tokens: i64) -> Option<Alert> {
         severity: AlertSeverity::Warning,
         title: "Unpriced cloud usage".into(),
         detail: format!(
-            "{} cloud tokens (30d) have no price, so spend is understated. Set a price, mark the model included in a plan, or retry the price lookup.",
+            "{} cloud tokens (30d) have no price, so spend is understated. On the model's provider in Models → Language models, set a price, mark the model included in a plan, or retry the price lookup.",
             fmt(unpriced_cloud_tokens)
         ),
         href: UNPRICED_HREF,
@@ -1145,15 +1168,90 @@ mod tests {
     use talaria_git_hosts::{Level, PermissionSet};
 
     #[test]
-    fn the_unpriced_alert_names_the_tokens_and_links_the_panel_that_fixes_them() {
+    fn the_unpriced_alert_names_the_tokens_and_links_the_providers_that_price_them() {
         assert!(unpriced_alert(0).is_none(), "nothing unpriced, no alert");
         let alert = unpriced_alert(1_234_567).expect("unpriced tokens raise it");
         assert_eq!(alert.severity, AlertSeverity::Warning);
         assert_eq!(alert.title, "Unpriced cloud usage");
-        assert_eq!(alert.href, "/observability/cost#unpriced");
+        // Pricing is set on each provider, on Models › Language models, and
+        // the detail names the place the link opens.
+        assert_eq!(alert.href, "/models");
         assert!(alert.detail.starts_with(&fmt(1_234_567)));
-        // It no longer sends anyone to /models, where no price can be set.
-        assert!(!alert.detail.contains("/models"));
+        assert!(alert.detail.contains("Models → Language models"));
+        assert!(!alert.detail.contains("Cost"));
+    }
+
+    fn collection(name: &str, dim_mismatch: bool) -> talaria_retrieval::migrate::CollectionStatus {
+        talaria_retrieval::migrate::CollectionStatus {
+            id: name.into(),
+            name: name.into(),
+            qdrant_name: name.into(),
+            points_count: 1,
+            dense_dim: Some(384),
+            hybrid: true,
+            dim_mismatch,
+            missing: false,
+        }
+    }
+
+    #[test]
+    fn a_retrieval_alert_sends_an_admin_to_knowledge_search_where_the_fix_is() {
+        use talaria_retrieval::backfill::RagHealth;
+        use talaria_retrieval::migrate::{EmbedInfoPublic, RetrievalUpgradeStatus};
+        let up = RagHealth {
+            qdrant: true,
+            embeddings: true,
+        };
+        assert!(retrieval_alert(&up, None).is_none(), "up, nothing known");
+
+        // A service down: the backfill lives on Knowledge search.
+        let down = retrieval_alert(
+            &RagHealth {
+                qdrant: false,
+                embeddings: true,
+            },
+            None,
+        )
+        .expect("a dead vector store raises it");
+        assert_eq!(down.severity, AlertSeverity::Critical);
+        assert_eq!(down.href, "/admin/retrieval");
+        assert_eq!(
+            down.detail,
+            "Qdrant (vector store) unreachable, so nothing new is being indexed and agent knowledge search fails. Start the services (docker/dev-compose.yml), then run the backfill in Agent policy → Knowledge search."
+        );
+
+        // Collections built for another model: so does the rebuild.
+        let upgrade = RetrievalUpgradeStatus {
+            embed: Some(EmbedInfoPublic {
+                model_id: "BAAI/bge-m3".into(),
+                dim: 1024,
+            }),
+            collections: vec![collection("activity", true), collection("org-kb", false)],
+            dim_mismatch: true,
+            legacy_schema: false,
+            needs_reindex: true,
+        };
+        let changed = retrieval_alert(&up, Some(&upgrade)).expect("a mismatch raises it");
+        assert_eq!(changed.href, "/admin/retrieval");
+        assert_eq!(
+            changed.detail,
+            "The embedding service now serves BAAI/bge-m3 (1024d) but activity is built at a different dimension, so indexing and search against it are failing. Run the rebuild in Agent policy → Knowledge search."
+        );
+        // No alert names the page the console no longer goes by.
+        for alert in [&down, &changed] {
+            assert!(
+                !alert.detail.contains("Admin → Retrieval"),
+                "{}",
+                alert.detail
+            );
+        }
+        // Matching collections raise nothing.
+        let fine = RetrievalUpgradeStatus {
+            dim_mismatch: false,
+            collections: vec![collection("activity", false)],
+            ..upgrade
+        };
+        assert!(retrieval_alert(&up, Some(&fine)).is_none());
     }
 
     fn member(id: &str, name: &str, renders: bool) -> talaria_agent_defs::DepartmentMember {

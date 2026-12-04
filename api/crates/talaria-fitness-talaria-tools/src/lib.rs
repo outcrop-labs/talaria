@@ -234,8 +234,15 @@ pub static TALARIA_TOOLS: LazyLock<Vec<SandboxTool>> = LazyLock::new(|| {
             name: "fetch_attachment",
             caller: ToolCaller::Hermes,
             group: ToolGroup::Tickets,
-            description: "Read an attached file by upload id (from a ticket or chat attachments array; ref-type entries are knowledge docs/artifacts — use read_kb_doc/get_document for those). Text files come back as text, images as a MEDIA: file path — the picture is attached too when your model can see, and otherwise you read that path with vision_analyze; other binary formats report metadata only.",
-            parameters: json!({ "type": "object", "properties": { "uploadId": str_schema("Attachment upload id") }, "required": ["uploadId"] }),
+            description: "Read an attached file by upload id (from a ticket or chat attachments array, or the uploadId a clipped \"Attached file\" block names; ref-type entries are knowledge docs/artifacts — use read_kb_doc/get_document for those). Text files and Office documents (.docx, .xlsx, .pptx) come back as text, a page at a time: while more remains the result carries nextOffset — call again with offset set to it until it is gone. Images come back as a MEDIA: file path — the picture is attached too when your model can see, and otherwise you read that path with vision_analyze; other binary formats report metadata only.",
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "uploadId": str_schema("Attachment upload id"),
+                    "offset": { "type": "integer", "minimum": 0, "description": "Where to resume a long text file: the nextOffset the previous call returned" }
+                },
+                "required": ["uploadId"]
+            }),
             assistant_only: false,
             needs_google: false,
         },

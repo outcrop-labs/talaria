@@ -31,6 +31,7 @@
   import ComposerToolbar from './ComposerToolbar.svelte'
   import { emojify } from '@/lib/emoji'
   import type { Mentionable } from '@/components/chat/mentions.svelte'
+  import { liveRead } from '@/lib/live-read.svelte'
   import { claimDraftKey, clearDraft, parseNewAgentDraftKey, readDraft, releaseDraftKey, saveDraft, useCommsDraftScope } from '@/lib/comms-drafts'
 
   // The Slack-shaped message editor: rich formatting with markdown under the
@@ -143,6 +144,11 @@
   /** One list of names for BOTH halves: what the menu can insert is exactly
    *  what the send path expands. */
   const commandNames = $derived(commandSkills.map((s) => s.name))
+  // What the editor's own callbacks read — the @ and / menus, the send
+  // keymap's expansion — as an effect keeps it (live-read.svelte.ts). Read
+  // straight from those callbacks, the channel's members never arrived.
+  const mentionPool = liveRead(() => mentionables ?? [])
+  const commandLists = liveRead(() => ({ skills: commandSkills, names: commandNames, blueprints, viewerId }))
 
   let empty = $state(true)
   let editor = $state() as Readable<Editor>
@@ -157,7 +163,7 @@
   // transcript that disagreed with the message in the one that forgot.
   const outgoing = (e: Editor): string => {
     const text = emojify((e.storage.markdown as { getMarkdown: () => string }).getMarkdown().trim())
-    return commands ? expandSlashCommand(text, commandNames) : text
+    return commands ? expandSlashCommand(text, commandLists().names) : text
   }
 
   const submit = () => {
@@ -239,8 +245,10 @@
   /** Every row the menu shows for what has been typed, save row included.
    *  `markdownOf` is the drafts helper below — the composer's whole text is
    *  what the save row would keep. */
-  const commandRowsFor = (e: CoreEditor, query: string): CommandItem[] =>
-    commandItems({ query, skills: commandSkills, blueprints, text: e.isEmpty ? '' : markdownOf(e), viewerId })
+  const commandRowsFor = (e: CoreEditor, query: string): CommandItem[] => {
+    const lists = commandLists()
+    return commandItems({ query, skills: lists.skills, blueprints: lists.blueprints, text: e.isEmpty ? '' : markdownOf(e), viewerId: lists.viewerId })
+  }
 
   /** The save row: name it, keep it, and leave the well holding the body
    *  alone — the "/" that opened the menu was a gesture, not content. */
@@ -410,11 +418,11 @@
         Placeholder.configure({ placeholder }),
         Markdown.configure({ html: false, breaks: true, transformPastedText: true }),
         SendKeymap,
-        // Installed unconditionally with a LIVE read: the candidate list is
-        // `$derived` over async queries everywhere it is built, so a snapshot
-        // here froze whoever had resolved by mount (and an empty-at-mount
-        // list installed nothing — the @ key did nothing at all).
-        MentionSuggest.configure({ items: () => mentionables ?? [] }),
+        // Installed unconditionally, reading the pool above: the candidate
+        // list is `$derived` over async queries everywhere it is built, so a
+        // snapshot here froze whoever had resolved by mount (and an
+        // empty-at-mount list installed nothing — the @ key did nothing).
+        MentionSuggest.configure({ items: mentionPool }),
         EmojiSuggest,
         ...(commands ? [CommandSuggest] : []),
       ],

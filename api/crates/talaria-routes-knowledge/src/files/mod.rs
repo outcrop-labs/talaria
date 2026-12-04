@@ -18,3 +18,4 @@ pub mod artifacts_public_slug;
 pub mod artifacts_public_slug_download;
 pub mod uploads;
 pub mod uploads_id;
+pub mod uploads_id_text;

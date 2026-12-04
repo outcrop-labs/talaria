@@ -38,25 +38,27 @@
 use talaria_retrieval_http::HttpFetch;
 use talaria_state::AppState;
 
-use crate::{Ask, Judgment, Question, ask_one, sites};
+use crate::{Ask, Judgment, Measured, Question, measure_one, sites};
 
 /// The census id this site records under.
 pub const SITE: &str = "research-scope";
 
 /// Judge whether an ask can be researched as typed.
 ///
-/// Answers the judgment rather than a boolean, because the caller records it
-/// against its own answer and the comparison is the whole point today.
+/// Answers the measurement rather than a boolean, because the caller records
+/// it against its own answer and the comparison is the whole point today —
+/// and `NotAsked` (an empty ask, or the port off) is what tells the caller
+/// there is no row to write.
 pub async fn judge_crisp(
     state: &AppState,
     http: &HttpFetch,
     question: &str,
     mode: &str,
-) -> Option<Judgment> {
+) -> Measured<Judgment> {
     if question.trim().is_empty() {
-        return None;
+        return Measured::NotAsked;
     }
-    ask_one(
+    measure_one(
         state,
         http,
         serde_json::json!({
@@ -129,7 +131,7 @@ pub async fn crisp_override(
     if !sites::gate_of(&state.pg, SITE).await.on {
         return false;
     }
-    let judged = judge_crisp(state, http, question, mode).await;
+    let judged = judge_crisp(state, http, question, mode).await.answer();
     overrides(sites::acted(&state.pg, SITE, judged).await)
 }
 

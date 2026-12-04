@@ -5,15 +5,19 @@
   import SettingsSection from '@/components/settings/SettingsSection.svelte'
   import QueryState from '@/components/ui/QueryState.svelte'
   import Segmented from '@/components/ui/Segmented.svelte'
-  import Select from '@/components/ui/Select.svelte'
   import SkeletonRows from '@/components/ui/SkeletonRows.svelte'
   import Toggle from '@/components/ui/Toggle.svelte'
+  import ModelName from '@/components/models/ModelName.svelte'
+  import { useModelNames } from '@/components/models/model-names.svelte'
   import { useAutosave } from '@/components/settings/autosave.svelte'
   import { getJson, putJson } from '@/lib/fetch-json'
   import { toastError } from '@/lib/toast.svelte'
 
   // The automated QA judge — an advisory reliability gate. When a ticket hits
   // quality_review, a judge model reviews the agent's work and posts a verdict.
+  // WHICH model judges is set on Models › Roles › Judging, the one place every
+  // model is picked; this section says which and links there. Its saves send
+  // no `model`, and the api keeps the stored pick when none is sent.
   type JudgeData = { config: { enabled: boolean; model: string | null; mode?: 'advisory' | 'enforcing' }; models: string[] }
 
   const qc = useQueryClient()
@@ -24,11 +28,12 @@
   const data = $derived(query.data)
   const autosave = useAutosave()
   const enabled = $derived(data?.config.enabled ?? false)
-  const model = $derived(data?.config.model ?? '')
+  const model = $derived(data?.config.model ?? null)
   const mode = $derived(data?.config.mode ?? 'enforcing')
+  const modelName = useModelNames()
 
-  const save = async (patch: { enabled?: boolean; model?: string | null; mode?: 'advisory' | 'enforcing' }) => {
-    const body = { enabled: patch.enabled ?? enabled, model: patch.model !== undefined ? patch.model : model, mode: patch.mode ?? mode }
+  const save = async (patch: { enabled?: boolean; mode?: 'advisory' | 'enforcing' }) => {
+    const body = { enabled: patch.enabled ?? enabled, mode: patch.mode ?? mode }
     try {
       await putJson<{ config: JudgeData['config'] }>('/api/admin/judge', body)
     } catch (e) {
@@ -48,7 +53,7 @@
   <SettingsGroup>
     <QueryState query={query} errorTitle="Could not load the judge configuration" errorVariant="compact">
       {#snippet skeleton()}
-        <!-- The toggle and model select seed from the query — hold the rows so
+        <!-- The toggle and the judge model seed from the query — hold the rows so
              nothing renders off and then flips. -->
         <div class="px-5 py-4"><SkeletonRows rows={3} /></div>
       {/snippet}
@@ -75,12 +80,19 @@
             onChange={(m) => void save({ mode: m })}
           />
         </SettingsRow>
-        <SettingsRow label="Judge model" hint="The model that writes the verdict." as="label" saved={autosave.saved('model')}>
-          <Select size="sm" value={model} onchange={(e) => void save({ model: e.currentTarget.value || null })} class="w-[280px]" disabled={!enabled}>
-            <option value="">Default (self-hosted)</option>
-            {#each data?.models ?? [] as m (m)}<option value={m}>{m}</option>{/each}
-            {#if model && !(data?.models ?? []).includes(model)}<option value={model}>{model}</option>{/if}
-          </Select>
+        <!-- A pointer, not a picker: the judge is a model job like any other,
+             so it is picked with the rest on Models › Roles. -->
+        <SettingsRow label="Judge model">
+          {#snippet hint()}
+            The model that writes the verdict · set on <a href="/models/roles?job=judging" class="text-accent hover:underline">Models › Roles</a>
+          {/snippet}
+          <span class="flex w-[280px] min-w-0 justify-end">
+            {#if model}
+              <ModelName id={model} name={modelName(model)} />
+            {:else}
+              <span class="font-sans text-[13px] leading-5 text-muted">Auto</span>
+            {/if}
+          </span>
         </SettingsRow>
       {/snippet}
     </QueryState>

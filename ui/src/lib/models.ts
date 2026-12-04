@@ -183,6 +183,16 @@ export interface AffectedAgent {
   fallbacks: number
 }
 
+/** What on the decision port leans on an endpoint a DELETE would remove: the
+ *  decision model (when it runs there) and the decision hosts that borrow its
+ *  key, by label — `pickHost` being the borrowing host the decision model runs
+ *  on, whose decisions stop answering until it has a key of its own. */
+export interface DecideAffected {
+  pick: boolean
+  hosts: string[]
+  pickHost?: string | null
+}
+
 export interface EndpointOpResult {
   ok?: boolean
   /** The created endpoint's id (POST /api/fleet/endpoints). */
@@ -190,6 +200,8 @@ export interface EndpointOpResult {
   error?: string
   needsForce?: boolean
   affected?: AffectedAgent[]
+  /** DELETE's 409 only, when the decision port leans on the endpoint. */
+  decide?: DecideAffected
   cascaded?: string[]
 }
 
@@ -222,8 +234,11 @@ export const patchEndpoint = (
      *  same read-modify-write shape as modelPrices. */
     modelEfforts?: Record<string, string[]>
     requestDefaults?: Record<string, unknown>
-    /** Raw provider key — sealed server-side. '' clears it; omitted leaves it. */
+    /** Raw provider key — sealed server-side. A non-empty key replaces the
+     *  stored one; '', null or omitted leaves it (the masked field round-trips). */
     apiKey?: string | null
+    /** Clears the stored key. The only way to: an empty apiKey keeps it. */
+    removeKey?: true
     force?: boolean
   },
 ) =>

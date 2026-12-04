@@ -31,7 +31,7 @@ use sqlx::PgPool;
 use sqlx::Row;
 use talaria_state::AppState;
 
-use crate::{Answer, Ask, Judgment, decide};
+use crate::{Answer, Ask, Judgment, Measured, measure};
 
 /// How a site renders its own answers for the ledger, and what it counts as
 /// agreement. Declared per call rather than inferred, because the primitive
@@ -68,17 +68,28 @@ pub fn noul_agrees(answer: &Answer, baseline: &str) -> bool {
 /// can act on it.
 ///
 /// A no-op when the port is off, which is the default — so wiring a site for
-/// shadow costs an unconfigured install one `get_decide_config` read and
-/// nothing else.
+/// shadow costs an unconfigured install one `get_state_hot` read and
+/// nothing else. No request, and no row: a silence is a measurement of a port
+/// that was on (see `Measured`).
 pub fn compare(state: &AppState, cmp: Compare, ask: Ask) {
     let state = state.clone();
     tokio::spawn(async move {
         let http = talaria_retrieval_http::real_http();
-        let judgment = decide(&state, &http, &ask)
+        let judgment = measure(&state, &http, &ask)
             .await
             .and_then(|m| m.into_values().next());
-        record(&state.pg, &cmp, judgment.as_ref()).await;
+        record_measured(&state.pg, &cmp, &judgment).await;
     });
+}
+
+/// Write one comparison row for a measurement — or none, when nothing was
+/// asked. THE DOOR EVERY MEASURING SITE RECORDS THROUGH, so "an off port
+/// records nothing" is one rule here rather than a check each site has to
+/// remember. A port that was asked and said nothing still writes its silence.
+pub async fn record_measured(pg: &PgPool, cmp: &Compare, measured: &Measured<Judgment>) {
+    if let Measured::Asked(judgment) = measured {
+        record(pg, cmp, judgment.as_ref()).await;
+    }
 }
 
 /// The one row this module writes. Private, and the only place the column
