@@ -1,6 +1,7 @@
 // The settings area's sidebar reads this model, so its rules are pinned here.
 // Fixtures are hand-built cores shaped like NAV, as in manage-area.test.ts.
 import { describe, expect, it } from 'vitest'
+import { MODEL_TABS } from '@/routes/app/models'
 import type { NavSection } from './nav'
 import { INSTANCE_PAGES, instanceAt, OWN_PAGE_TABS, searchSettings, settingsNav, type SettingsNavApp, type SettingsPageTabs } from './settings-nav'
 
@@ -17,10 +18,9 @@ const CORE: NavSection[] = [
   },
 ]
 const TABS: SettingsPageTabs = {
-  '/models': [
-    { id: 'models', label: 'Providers' },
-    { id: 'roles', label: 'Roles' },
-  ],
+  // The Models page's own table, as the sidebar passes it, so what search
+  // finds there is what the page shows.
+  '/models': MODEL_TABS,
   '/observability': [
     { id: 'overview', label: 'Overview' },
     { id: 'cost', label: 'Cost' },
@@ -212,6 +212,16 @@ describe('searchSettings', () => {
     expect(found('installation')).toEqual(['Agent policy › GitHub access'])
   })
 
+  it("finds Agent policy's Git hosts tab, where GitHub is connected, under the words an admin looks for", () => {
+    for (const q of ['github', 'GitHub', 'forgejo', 'gitea', 'private key', 'connect']) {
+      expect(searchSettings(groups, TABS, q), q).toContainEqual(
+        expect.objectContaining({ to: '/admin/git', label: 'Git hosts', parent: 'Agent policy', rowTo: '/admin/agents', group: 'instance' }),
+      )
+    }
+    // GitHub finds where it is connected and where each agent's access is set.
+    expect(found('github')).toEqual(expect.arrayContaining(['Agent policy › Git hosts', 'Agent policy › GitHub access']))
+  })
+
   it('never finds the GitHub access tab for a viewer who cannot open Agent policy', () => {
     const member = { isAdmin: false, denied: [] as string[], appGrants: [] as string[] }
     const theirs = settingsNav(CORE, [], member, '/agents').groups
@@ -225,21 +235,50 @@ describe('searchSettings', () => {
     expect(groups.flatMap((g) => g.rows.map((r) => r.label))).not.toContain('Admin')
   })
 
-  it('finds the Models page by its first tab, once, at the page', () => {
-    expect(searchSettings(groups, TABS, 'providers')).toEqual([
-      { to: '/models', label: 'Providers', parent: 'Models', icon: 'models', rowTo: '/models', group: 'workspace' },
-    ])
+  it("finds the Models page under its first tab's old name, Providers, once, at the page", () => {
+    // The tab is Language models now. The word people still search for is a
+    // keyword of the row, and a row lands on its page's first tab.
+    expect(MODEL_TABS[0]).toEqual({ id: 'models', label: 'Language models' })
+    for (const q of ['providers', 'Providers', 'provider']) {
+      expect(searchSettings(groups, TABS, q), q).toEqual([{ to: '/models', label: 'Models', icon: 'models', rowTo: '/models', group: 'workspace' }])
+    }
+    expect(found('language models')).toEqual(['Models › Language models'])
+    expect(searchSettings(groups, TABS, 'language').at(-1)).toMatchObject({ to: '/models', label: 'Language models', parent: 'Models' })
+  })
+
+  it('finds Decision models at its own tab, under the words its owner looks for', () => {
+    for (const q of ['decision', 'Decision models', 'decisions', 'jev', 'JEV', 'typesafe', 'system one', 'classifier', 'tei']) {
+      expect(searchSettings(groups, TABS, q), q).toEqual([
+        { to: '/models/decision', label: 'Decision models', parent: 'Models', icon: 'models', rowTo: '/models', group: 'workspace' },
+      ])
+    }
+  })
+
+  it('no longer sends a search for decisions to Agent policy, where the decision model was', () => {
+    for (const q of ['decision', 'decisions', 'jev']) {
+      expect(searchSettings(groups, TABS, q).map((m) => m.rowTo), q).not.toContain('/admin/agents')
+    }
+    // What still lives on Oversight is still found there.
+    expect(found('judge')).toEqual(['Agent policy'])
+    expect(found('guardrails')).toEqual(['Agent policy'])
+  })
+
+  it('never finds Decision models for a viewer who cannot open Models', () => {
+    const member = { isAdmin: false, denied: ['/models'], appGrants: [] as string[] }
+    const theirs = settingsNav(CORE, [], member, '/agents').groups
+    for (const q of ['jev', 'decision', 'providers']) expect(searchSettings(theirs, TABS, q), q).toEqual([])
   })
 
   it('lists rows before tabs and does not repeat a page as its own tab', () => {
     expect(found('cost')).toEqual(['Observability', 'Observability › Cost'])
-    expect(found('models')).toEqual(['Models'])
+    expect(found('agents')).toEqual(['Agents'])
+    expect(found('models')).toEqual(['Models', 'Models › Language models', 'Models › Decision models'])
   })
 
   it('says which group each match is in, and lists them in the order of the groups', () => {
     const where = (q: string) => searchSettings(groups, TABS, q).map((m) => `${m.group}: ${m.label}`)
     expect(where('crm')).toEqual(['apps: CRM', 'apps: CRM setup'])
-    expect(where('model')).toEqual(['personal: Profile', 'workspace: Models'])
+    expect(where('model')).toEqual(['personal: Profile', 'workspace: Models', 'workspace: Language models', 'workspace: Decision models'])
     expect(where('setup')).toEqual(['apps: CRM setup'])
   })
 

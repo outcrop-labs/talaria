@@ -7,13 +7,20 @@
 // NO BLESSED DEFAULT AND NO RECOMMENDED MODEL, and this is a position rather
 // than an omission. Talaria's job is to make the choice real and to state
 // honestly what each option can and cannot do; it is not to have an opinion
-// about which decision model an operator should run. So the registry carries a
-// CAPABILITY SHEET per provider — which primitives it serves, whether it
-// answers several questions in one request, and where its probability actually
-// comes from — and `decide` refuses a question a provider cannot answer
-// instead of letting it guess. Where a provider publishes a catalog we list it
-// live; where it does not we carry its documented ids as a fallback, exactly
-// as the rerank panel does.
+// about which decision model an operator should run. So every WIRE carries a
+// CAPABILITY SHEET — which primitives it serves, whether it answers several
+// questions in one request, and where its probability actually comes from —
+// and `decide` refuses a question the configured wire cannot answer instead of
+// letting it guess. Where a provider publishes a catalog we list it live;
+// where it does not we carry its documented ids as a fallback, exactly as the
+// rerank panel does.
+//
+// THE SHEET BELONGS TO THE WIRE, NOT TO THE PROVIDER. What a request can ask
+// and what a reply can carry are facts about the bytes: a classifier's
+// `/predict` answers one question per forward pass and has no Score whoever
+// runs it. A sheet per provider let `custom` declaring `predict` claim Score
+// and fan-out — the custom entry's own optimistic sheet — and then fail every
+// such question as unreadable. `sheet(wire)` is the one answer.
 //
 // `custom` IS WHAT MAKES THE LIST OPEN rather than a menu. It takes a URL, an
 // optional key, and a declaration of which wire shape the endpoint speaks — so
@@ -68,8 +75,31 @@ pub struct DecideProviderMeta {
     /// Documented models — the fallback when there is no live catalog API.
     pub fallback_models: &'static [&'static str],
     pub live_catalog: bool,
-    /// THE CAPABILITY SHEET, and the reason it is here rather than assumed.
-    /// Which primitives this provider can answer at all.
+}
+
+impl DecideProviderMeta {
+    /// The sheet this provider shows before anything is configured: its own
+    /// wire's. `off` serves nothing — it is the absence of a provider, not a
+    /// provider that speaks a wire.
+    ///
+    /// For `custom` this is the DEFAULT wire's sheet, and only that: what a
+    /// custom endpoint can answer is decided by the wire it is declared to
+    /// speak, which `try_decide` reads from the config rather than from here.
+    pub fn sheet(&self) -> Sheet {
+        if self.id == "off" {
+            Sheet::NONE
+        } else {
+            sheet(self.wire)
+        }
+    }
+}
+
+// ── The capability sheet ─────────────────────────────────────────────────────
+
+/// What one wire can answer, and how much a number on its answer is worth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sheet {
+    /// Which primitives a request on this wire can carry at all.
     pub primitives: &'static [&'static str],
     /// Can it answer several questions over one state in ONE request? A
     /// hosted decision model can; a classifier is one forward pass per
@@ -82,6 +112,45 @@ pub struct DecideProviderMeta {
     ///   `logprobs`   derived from a text model's token logprobs, and absent
     ///                entirely on an endpoint that does not serve them
     pub calibration: &'static str,
+}
+
+impl Sheet {
+    /// Serves nothing: `off`, and a wire this build does not speak.
+    pub const NONE: Sheet = Sheet {
+        primitives: &[],
+        fans_out: false,
+        calibration: "none",
+    };
+}
+
+/// THE SHEET OF A WIRE. A wire this build does not speak serves nothing, so a
+/// config naming one refuses every question rather than falling through to a
+/// different protocol's answer.
+///
+/// `chat` fans out by making one call per question — the first content token
+/// is the whole answer, and two answers cannot both be the first token — so it
+/// is "several questions per ask", honest about costing several requests.
+pub fn sheet(wire: &str) -> Sheet {
+    match wire {
+        WIRE_SYSTEMONE => Sheet {
+            primitives: &["noul", "choice", "score"],
+            fans_out: true,
+            calibration: "native",
+        },
+        WIRE_PREDICT => Sheet {
+            // `score` is out because a classification head over ordered
+            // levels is a different model, not a different request.
+            primitives: &["noul", "choice"],
+            fans_out: false,
+            calibration: "classifier",
+        },
+        WIRE_CHAT => Sheet {
+            primitives: &["noul", "choice", "score"],
+            fans_out: true,
+            calibration: "logprobs",
+        },
+        _ => Sheet::NONE,
+    }
 }
 
 pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
@@ -99,9 +168,6 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         wire: WIRE_SYSTEMONE,
         fallback_models: &[],
         live_catalog: false,
-        primitives: &[],
-        fans_out: false,
-        calibration: "none",
     },
     // TypeSafe's Jev — the model this port was designed against, because it is
     // the one that exists and publishes numbers. It is not the model the
@@ -119,15 +185,11 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         // `GET /v1/models` — the list above is the documented fallback for
         // when that call cannot be made (no key yet, or it refuses).
         live_catalog: true,
-        primitives: &["noul", "choice", "score"],
-        fans_out: true,
-        calibration: "native",
     },
     // A classifier on the operator's own hardware, through the TEI sidecar
     // this repo already runs and already calls for reranking. Narrower than a
-    // hosted decision model and honest about it: one question per forward
-    // pass, and `score` is out because a classification head over ordered
-    // levels is a different model, not a different request.
+    // hosted decision model and honest about it — the `predict` wire's sheet:
+    // one question per forward pass, and no `score`.
     DecideProviderMeta {
         id: "tei",
         label: "Self-hosted classifier (TEI)",
@@ -139,9 +201,6 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         wire: WIRE_PREDICT,
         fallback_models: &[],
         live_catalog: false,
-        primitives: &["noul", "choice"],
-        fans_out: false,
-        calibration: "classifier",
     },
     // Any model the operator already registered on /models, asked for a
     // constrained answer. The one whose confidence may simply not exist: an
@@ -170,14 +229,10 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         wire: WIRE_CHAT,
         fallback_models: &[],
         live_catalog: true,
-        primitives: &["noul", "choice", "score"],
-        fans_out: true,
-        calibration: "logprobs",
     },
-    // The entry that makes the registry open. Capabilities are declared
-    // optimistically — we cannot know what an endpoint we have never seen can
-    // do, and refusing a primitive on a guess would make the escape hatch
-    // narrower than the things it exists to reach.
+    // The entry that makes the registry open. What it can answer is the
+    // sheet of the wire it is declared to speak — nothing more optimistic: a
+    // custom classifier behind `predict` has no Score whoever wrote it.
     DecideProviderMeta {
         id: "custom",
         label: "Custom endpoint",
@@ -189,9 +244,6 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         wire: WIRE_SYSTEMONE,
         fallback_models: &[],
         live_catalog: false,
-        primitives: &["noul", "choice", "score"],
-        fans_out: true,
-        calibration: "native",
     },
 ];
 
@@ -215,6 +267,8 @@ pub struct DecideProviderPublic {
     pub wire: &'static str,
     pub fallback_models: &'static [&'static str],
     pub live_catalog: bool,
+    /// The provider's own wire's sheet (`DecideProviderMeta::sheet`), spelled
+    /// out field by field so the panel reads what it always read.
     pub primitives: &'static [&'static str],
     pub fans_out: bool,
     pub calibration: &'static str,
@@ -223,20 +277,23 @@ pub struct DecideProviderPublic {
 pub fn providers_public() -> Vec<DecideProviderPublic> {
     DECIDE_PROVIDERS
         .iter()
-        .map(|p| DecideProviderPublic {
-            id: p.id,
-            label: p.label,
-            country: p.country,
-            needs_url: p.needs_url,
-            needs_key: p.needs_key,
-            needs_model: p.needs_model,
-            needs_wire: p.needs_wire,
-            wire: p.wire,
-            fallback_models: p.fallback_models,
-            live_catalog: p.live_catalog,
-            primitives: p.primitives,
-            fans_out: p.fans_out,
-            calibration: p.calibration,
+        .map(|p| {
+            let sheet = p.sheet();
+            DecideProviderPublic {
+                id: p.id,
+                label: p.label,
+                country: p.country,
+                needs_url: p.needs_url,
+                needs_key: p.needs_key,
+                needs_model: p.needs_model,
+                needs_wire: p.needs_wire,
+                wire: p.wire,
+                fallback_models: p.fallback_models,
+                live_catalog: p.live_catalog,
+                primitives: sheet.primitives,
+                fans_out: sheet.fans_out,
+                calibration: sheet.calibration,
+            }
         })
         .collect()
 }
@@ -390,6 +447,25 @@ pub async fn decide_config_public(pg: &PgPool) -> Value {
     talaria_gateway::settings::public_of(stored_config(pg).await)
 }
 
+/// IS THE PORT SWITCHED OFF — no decision model chosen at all? `off` itself,
+/// an absent or unparseable row (both read as `off`), and a provider id this
+/// build does not know. That last is not a model this install can be failing
+/// at: it is a row written by hand, or by a release whose shape this one
+/// cannot read (a later `decide_config` carries no `provider` at all, which
+/// reads as blank), and reading it as on would put the wall of silences back
+/// on every site.
+///
+/// NOT THE SAME QUESTION AS `configured`, and the difference is the census.
+/// A provider that is chosen but cannot be used — its key missing, its URL
+/// blank — is a port that is ON and failing, and the sites measuring it keep
+/// recording their silences so the census says "silent on N of N" beside a
+/// provider that needs fixing. Only a port nobody switched on records
+/// nothing, so an untouched install's census reads Off rather than a wall of
+/// silences that were never measurements.
+pub fn port_off(cfg: &DecideConfig) -> bool {
+    meta_of(&cfg.provider).is_none()
+}
+
 /// Is this config complete enough to try? The panel's own answer, computed
 /// from the registry rather than from a second list that could drift.
 pub fn configured(cfg: &DecideConfig) -> bool {
@@ -437,26 +513,129 @@ mod tests {
     }
 
     #[test]
-    fn every_dispatchable_provider_declares_at_least_one_primitive_and_a_known_wire() {
+    fn every_dispatchable_provider_speaks_a_known_wire_that_serves_something() {
         for p in DECIDE_PROVIDERS.iter().filter(|p| p.id != "off") {
-            assert!(
-                !p.primitives.is_empty(),
-                "{} serves nothing and could never answer",
-                p.id
-            );
-            for prim in p.primitives {
-                assert!(
-                    ["noul", "choice", "score"].contains(prim),
-                    "{} declares unknown primitive {prim}",
-                    p.id
-                );
-            }
             assert!(
                 ALL_WIRES.contains(&p.wire),
                 "{} speaks unknown wire {}",
                 p.id,
                 p.wire
             );
+            assert!(
+                !p.sheet().primitives.is_empty(),
+                "{} serves nothing and could never answer",
+                p.id
+            );
+        }
+    }
+
+    #[test]
+    fn every_wire_has_a_sheet_and_only_known_primitives_are_on_it() {
+        // Every wire, not a sample: a wire this build speaks with an empty
+        // sheet would refuse every question forever.
+        for w in ALL_WIRES {
+            let s = sheet(w);
+            assert!(!s.primitives.is_empty(), "{w} serves nothing");
+            for prim in s.primitives {
+                assert!(
+                    ["noul", "choice", "score"].contains(prim),
+                    "{w} declares unknown primitive {prim}"
+                );
+            }
+        }
+        assert_eq!(
+            sheet(WIRE_SYSTEMONE),
+            Sheet {
+                primitives: &["noul", "choice", "score"],
+                fans_out: true,
+                calibration: "native",
+            }
+        );
+        // A classification head: one forward pass per question, no Score.
+        assert_eq!(
+            sheet(WIRE_PREDICT),
+            Sheet {
+                primitives: &["noul", "choice"],
+                fans_out: false,
+                calibration: "classifier",
+            }
+        );
+        assert_eq!(
+            sheet(WIRE_CHAT),
+            Sheet {
+                primitives: &["noul", "choice", "score"],
+                fans_out: true,
+                calibration: "logprobs",
+            }
+        );
+        // A protocol we do not speak serves nothing rather than borrowing
+        // another wire's sheet.
+        assert_eq!(sheet("grpc"), Sheet::NONE);
+    }
+
+    #[test]
+    fn the_panels_capability_sheet_reads_exactly_what_it_read_before_the_sheet_moved() {
+        // NO UI CHANGE rides on moving the sheet: the GET's `providers` array
+        // carries the same three fields with the same values for every entry,
+        // `custom` included (its default wire is systemone, whose sheet is
+        // what it used to declare by hand).
+        let got: Vec<(&str, &[&str], bool, &str)> = providers_public()
+            .iter()
+            .map(|p| (p.id, p.primitives, p.fans_out, p.calibration))
+            .collect();
+        let all: &[&str] = &["noul", "choice", "score"];
+        assert_eq!(
+            got,
+            vec![
+                ("off", &[][..], false, "none"),
+                ("jev", all, true, "native"),
+                ("tei", &["noul", "choice"][..], false, "classifier"),
+                ("gateway", all, true, "logprobs"),
+                ("custom", all, true, "native"),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_port_nobody_switched_on_is_off_and_a_broken_one_is_not() {
+        // Off: the switch, its absence, a hand-edit nobody can parse, and an
+        // id this build does not know.
+        for provider in ["off", "", "nonsense"] {
+            let cfg = DecideConfig {
+                provider: provider.into(),
+                ..Default::default()
+            };
+            assert!(port_off(&cfg), "{provider:?} is off");
+        }
+        // ON AND FAILING is not off. Each of these is a provider an operator
+        // chose that cannot be used as written — and every one keeps its
+        // sites recording silences, so the census shows the failure instead
+        // of reading Off.
+        for cfg in [
+            // jev with no key and no model
+            DecideConfig {
+                provider: "jev".into(),
+                ..Default::default()
+            },
+            // tei with no URL
+            DecideConfig {
+                provider: "tei".into(),
+                ..Default::default()
+            },
+            // gateway with no model
+            DecideConfig {
+                provider: "gateway".into(),
+                ..Default::default()
+            },
+            // custom with no wire declared
+            DecideConfig {
+                provider: "custom".into(),
+                url: Some("https://example.invalid".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(!configured(&cfg), "{} is incomplete", cfg.provider);
+            assert!(!port_off(&cfg), "{} is on, and failing", cfg.provider);
         }
     }
 

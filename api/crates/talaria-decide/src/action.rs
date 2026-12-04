@@ -30,7 +30,7 @@
 use talaria_retrieval_http::HttpFetch;
 use talaria_state::AppState;
 
-use crate::{Ask, Judgment, Opt, Question, decide};
+use crate::{Ask, Judgment, Measured, Opt, Question, measure};
 
 /// The census id this site records under.
 pub const SITE: &str = "action-select";
@@ -56,18 +56,19 @@ pub struct Offered {
 
 /// Judge which authorized action an instruction asks for.
 ///
-/// Answers the judgment rather than an id, because the CALLER records it
-/// against its own answer and the comparison is the whole point today. `None`
-/// whenever the port has nothing, which is every install by default.
+/// Answers the measurement rather than an id, because the CALLER records it
+/// against its own answer and the comparison is the whole point today.
+/// `NotAsked` with the port off — every install by default — and with nothing
+/// to ask about; `Asked(None)` when a chosen model said nothing.
 pub async fn judge_action(
     state: &AppState,
     http: &HttpFetch,
     instruction: &str,
     item_question: &str,
     offered: &[Offered],
-) -> Option<Judgment> {
+) -> Measured<Judgment> {
     if instruction.trim().is_empty() || offered.is_empty() {
-        return None;
+        return Measured::NotAsked;
     }
     let mut options = vec![Opt::new(
         NO_ACTION,
@@ -101,7 +102,9 @@ pub async fn judge_action(
             options,
         ),
     );
-    decide(state, http, &ask).await?.remove("action")
+    measure(state, http, &ask)
+        .await
+        .and_then(|mut m| m.remove("action"))
 }
 
 /// How this site renders the harness's own answer for the ledger: the

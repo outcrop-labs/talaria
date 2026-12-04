@@ -242,7 +242,12 @@ pub const DECIDE_SITES: &[SiteDef] = &[
         primitive: "noul",
         acts: "Files a guard finding with the model's own calibrated probability as its confidence — the field min_confidence has been comparing against developer-typed constants since it shipped. It cannot annotate or redact: the pass runs after the completion has gone back to the caller.",
         default_on: false,
-        switch_lives_at: Some("the per-rule toggles on Guardrails, plus that panel's mode ladder"),
+        // Named by page: the census sits on Models › Decision models, and the
+        // toggles stayed on Agent policy. Each Guardrails row the decision
+        // model judges links back here.
+        switch_lives_at: Some(
+            "the Guardrails rows marked \"Judged by the decision model\" on Agent policy › Oversight, plus that section's mode",
+        ),
         measured_at: Some(
             "guard_findings, grouped by check type on Guardrails - a finding IS the output here, so there is no second answer to compare it against",
         ),
@@ -413,7 +418,7 @@ pub async fn set_site(
     let def = def_of(site).ok_or_else(|| format!("unknown site \"{site}\""))?;
     if def.switch_lives_at.is_some() {
         return Err(format!(
-            "\"{}\" is switched {} — setting it here would be a second spelling of the same switch.",
+            "\"{}\" is switched from {} — setting it here would be a second spelling of the same switch.",
             def.label,
             def.switch_lives_at.unwrap_or_default()
         ));

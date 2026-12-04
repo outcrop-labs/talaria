@@ -746,8 +746,18 @@ async fn fetch_models(
 /// invention is the failure this whole function exists to undo. Shared by the
 /// decision wires (talaria-decide) and the model catalogs below, so a refusal
 /// reads the same wherever the operator meets it.
+///
+/// KEY-SHAPED SPANS ARE REDACTED (`guard::redact_secrets`, the vault's
+/// patterns): the quote goes on to a log line and an admin's browser, and an
+/// error body can echo the credential it rejected. The fallback is redacted
+/// BEFORE it is clipped — a key across the cut would otherwise be shortened
+/// below its pattern's minimum length (a GitHub token cut at 35 of its 36
+/// characters matches nothing) and go out nearly whole.
 pub fn quote_error(text: &str) -> String {
-    let clipped = || talaria_body::truncate_utf16(text.trim(), 300).to_string();
+    let clipped = || {
+        let whole = crate::guard::redact_secrets(text.trim(), None).0;
+        talaria_body::truncate_utf16(&whole, 300).to_string()
+    };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
         return clipped();
     };
@@ -779,6 +789,7 @@ pub fn quote_error(text: &str) -> String {
         .or_else(|| from("error"))
         .or_else(|| from("errors"))
         .or_else(|| one(&v))
+        .map(|said| crate::guard::redact_secrets(&said, None).0)
         .unwrap_or_else(clipped)
 }
 

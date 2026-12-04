@@ -251,8 +251,9 @@ pub async fn request_focus_command(
 }
 
 /// Record what a decision model would have picked, beside what the harness
-/// picked. Returns immediately; a no-op unless an operator has configured a
-/// decision model and switched `action-select` on.
+/// picked. Returns immediately. With no decision model chosen — the default —
+/// nothing is asked and nothing is recorded; a chosen model that says nothing
+/// still leaves its silence in the ledger.
 fn judge_action_selection(
     state: &AppState,
     input: &FocusCommandInput,
@@ -281,7 +282,7 @@ fn judge_action_selection(
         let judged =
             talaria_decide::action::judge_action(&state, &http, &instruction, &question, &offered)
                 .await;
-        talaria_decide::shadow::record(
+        talaria_decide::shadow::record_measured(
             &state.pg,
             &talaria_decide::shadow::Compare {
                 site: talaria_decide::action::SITE,
@@ -289,7 +290,7 @@ fn judge_action_selection(
                 baseline,
                 agrees: talaria_decide::action::agrees,
             },
-            judged.as_ref(),
+            &judged,
         )
         .await;
     });
