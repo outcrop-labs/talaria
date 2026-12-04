@@ -305,7 +305,9 @@ async fn send(
         .await
         .map_err(NoAnswer::Unreachable)?;
     if !(200..300).contains(&status) {
-        let message = talaria_gateway::provider::quote_error(&text);
+        // The provider's own words, with the key this request carried struck
+        // from them: the message is logged and shown on the admin panel.
+        let message = talaria_gateway::provider::quote_refusal(&text, key);
         // Still logged — a call site that fell back silently leaves this as
         // the only trace that it did.
         tracing::warn!("decide: {url} answered {status}: {message}");
@@ -1462,6 +1464,46 @@ mod tests {
         assert!(close(weighted_position(&[1.0, 0.0, 0.0]), 0.0));
         assert!(close(weighted_position(&[0.0, 0.0, 1.0]), 2.0));
         assert!(close(weighted_position(&[0.0, 0.5, 0.5]), 1.5));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_echoes_the_bearer_never_carries_the_key() {
+        // An endpoint that echoes the bearer it was sent, as a hand-rolled
+        // proxy can. The refusal is logged and carried to the admin panel, so
+        // it quotes the endpoint's words with the key struck from them.
+        let http: HttpFetch = std::sync::Arc::new(
+            |_m: &str, _u: &str, _b: Option<&Value>, h: &[(&str, &str)], _t: u64| {
+                let auth = h
+                    .iter()
+                    .find(|(k, _)| *k == "authorization")
+                    .map(|(_, v)| v.to_string())
+                    .unwrap_or_default();
+                Box::pin(async move {
+                    Ok((
+                        401,
+                        format!(r#"{{"error":{{"message":"rejected {auth}"}}}}"#),
+                    ))
+                })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<(u16, String), String>> + Send>,
+                    >
+            },
+        );
+        let key = "sk-decide-not-a-real-key-0123456789";
+        let Err(NoAnswer::Refused { status, message }) = send(
+            &http,
+            "POST",
+            "http://127.0.0.1:9/v1/systemone",
+            Some(&json!({})),
+            Some(key),
+            1_000,
+        )
+        .await
+        else {
+            panic!("a 401 is a refusal");
+        };
+        assert_eq!(status, 401);
+        assert_eq!(message, "rejected Bearer [redacted key]");
     }
 
     #[test]

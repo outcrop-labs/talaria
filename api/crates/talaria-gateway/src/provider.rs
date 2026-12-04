@@ -768,20 +768,33 @@ pub fn quote_error(text: &str) -> String {
         .unwrap_or_else(clipped)
 }
 
+/// `quote_error` for a refusal to a request that carried a key: THE KEY IS
+/// NEVER QUOTED BACK. A provider that echoes the bearer in its refusal (a
+/// hand-rolled proxy, a debug build) would otherwise put the plaintext key in
+/// an admin's browser and in the log. Every caller that sent a key quotes
+/// through this, the catalogs below and the decision wires alike.
+///
+/// The key is struck from the body BEFORE the quote is clipped (so a key cut
+/// at the 300th character leaves no prefix behind) and again after it is
+/// parsed (so a key JSON escaped on the wire cannot come back out unescaped).
+/// A key shorter than eight characters is left alone: it is too short to tell
+/// apart from ordinary words, and too short to be worth hiding.
+pub fn quote_refusal(text: &str, sent_key: Option<&str>) -> String {
+    let strike = |t: &str| match sent_key.map(str::trim).filter(|k| k.len() >= 8) {
+        Some(key) => t.replace(key, "[redacted key]"),
+        None => t.to_string(),
+    };
+    strike(&quote_error(&strike(text)))
+}
+
 /// The note a failed catalog read carries: the status, then the provider's
-/// own words (`quote_error`), never a sentence of ours in their place. Only a
-/// 404 keeps a next step after the quote, because "Not Found" alone does not
+/// own words (`quote_refusal`), never a sentence of ours in their place. Only
+/// a 404 keeps a next step after the quote, because "Not Found" alone does not
 /// say what to do: most often the provider publishes no catalog at all.
 ///
 /// Two bodies are not quoted. An empty one has nothing to say. An HTML page is
 /// a website's error page (observed: Together's Next.js 404, Hugging Face's
 /// 401), and three hundred characters of its markup would bury the status.
-///
-/// THE KEY WE SENT IS NEVER QUOTED BACK. A provider that echoes the bearer in
-/// its refusal (a hand-rolled proxy, a debug build) would otherwise put the
-/// plaintext key in an admin's browser. A key shorter than eight characters is
-/// left alone: it is too short to tell apart from ordinary words, and too
-/// short to be worth hiding.
 fn catalog_refusal(status: u16, body: &str, sent_key: Option<&str>) -> String {
     let trimmed = body.trim_start();
     let html = trimmed
@@ -790,17 +803,10 @@ fn catalog_refusal(status: u16, body: &str, sent_key: Option<&str>) -> String {
         || trimmed
             .get(..5)
             .is_some_and(|h| h.eq_ignore_ascii_case("<html"));
-    // Struck from the body BEFORE the quote is clipped (so a key cut at the
-    // 300th character leaves no prefix behind) and again after it is parsed
-    // (so a key JSON escaped on the wire cannot come back out unescaped).
-    let strike = |text: &str| match sent_key.map(str::trim).filter(|k| k.len() >= 8) {
-        Some(key) => text.replace(key, "[redacted key]"),
-        None => text.to_string(),
-    };
     let quote = if html || trimmed.is_empty() {
         String::new()
     } else {
-        strike(&quote_error(&strike(body)))
+        quote_refusal(body, sent_key)
     };
     let mut note = format!("provider answered {status}");
     if html {
@@ -1240,6 +1246,11 @@ mod tests {
             Some(slashed),
         );
         assert_eq!(note, "provider answered 401: bad key [redacted key]");
+        // With no key sent there is nothing to strike: the quote is the quote.
+        assert_eq!(
+            quote_refusal(r#"{"detail":"Not authenticated"}"#, None),
+            quote_error(r#"{"detail":"Not authenticated"}"#)
+        );
         // Too short to tell from a word, and too short to be worth hiding.
         assert_eq!(
             catalog_refusal(401, "test failed", Some("test")),
