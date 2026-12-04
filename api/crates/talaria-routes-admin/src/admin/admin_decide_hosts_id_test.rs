@@ -4,8 +4,10 @@
 // takes it, how upset is the writer), answering {ok, model, latencyMs,
 // outcomes: {noul?, choice?, score?}, refusal?: {kind, status?, message}} — a
 // refusal in the host's own words, quoted with any key struck. On the built-in
-// host (`providers`) `endpoint` names the Language-models endpoint and `model`
-// its model, whole; elsewhere `endpoint` is refused. The Test is the SERVER'S:
+// host (`providers`) `model` is required: with `endpoint`, the Language-models
+// endpoint and its model, whole; without one, a pick saved before hosts
+// (`endpoint:model` or a bare id), resolved as a decision call resolves it.
+// Elsewhere `endpoint` is refused. The Test is the SERVER'S:
 // it runs as its own task and is kept under `decide_probe` (running first,
 // then the result), so a refresh or a dropped connection does not cancel it
 // and GET /api/admin/decide shows it — `interrupted` if the api restarted
@@ -56,10 +58,12 @@ pub async fn post(
     if id != BUILTIN_HOST && !s.hosts.contains_key(&id) {
         return Ok(house_error(StatusCode::NOT_FOUND, "not found"));
     }
-    if id == BUILTIN_HOST && (endpoint.is_none() || model.is_none()) {
-        return Ok(bad(
-            "Name the Language-models endpoint (endpoint) and its model (model) to test.",
-        ));
+    // A PICK SAVED BEFORE HOSTS names no endpoint: a v1 gateway row upgrades
+    // to `{host: providers, model: "endpoint:model"}`, the decision call
+    // resolves it, and so does its Test (`probe::run` → `target`), under the
+    // key the tab looks it up by.
+    if id == BUILTIN_HOST && model.is_none() {
+        return Ok(bad("Name the model (model) to test."));
     }
     if id != BUILTIN_HOST && endpoint.is_some() {
         return Ok(bad(

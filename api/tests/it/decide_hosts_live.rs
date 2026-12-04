@@ -1,14 +1,14 @@
 // Live-DB + live-Redis proof of the decision hosts: the v1 row upgraded on
-// the first save with its ciphertext byte for byte, a legacy built-in pick, an
-// endpoint-form pick and a borrowing host reaching a loopback stand-in with
-// the right key and the right bytes, Test answering every primitive and
-// quoting a refusal word for word, a host edit that forgets its kept Test and
-// drops its key at another origin, a provider removal that names the decision
-// model and leaves a borrowing host needing a key, a cleared host key that
-// reads "Needs a key", a forced host removal that records nothing, a Test
-// that outlives its client, and the reads the hosts page makes: the pick in
-// words, the endpoints that may lend a host its key, and the v1 bodies
-// refused now that the panel that sent them is gone.
+// the first save with its ciphertext byte for byte, a legacy built-in pick
+// (decided and Tested), an endpoint-form pick and a borrowing host reaching
+// a loopback stand-in with the right key and the right bytes, Test answering
+// every primitive and quoting a refusal word for word, a host edit that
+// forgets its kept Test and drops its key at another origin, a provider
+// removal that names the decision model and leaves a borrowing host needing a
+// key, a cleared host key that reads "Needs a key", a forced host removal
+// that records nothing, a Test that outlives its client, and the reads the
+// hosts page makes: the pick in words, the endpoints that may lend a host its
+// key, and the v1 bodies refused now that the panel that sent them is gone.
 //
 // THE STAND-IN IS ONE LOOPBACK LISTENER per test, answering every POST with
 // whatever the test set and recording what it was sent. A loopback port can
@@ -450,6 +450,27 @@ async fn a_legacy_built_in_pick_and_a_borrowing_host_send_the_right_bytes_with_t
         .q("q", Question::noul("Is this urgent?"));
     let legacy = talaria_decide::try_decide(&state, &http, &ask).await;
     let chat_posts = si.posts("/v1/chat/completions");
+    // THE SAME ROW, TESTED as the tab tests it: the upgraded pick names no
+    // endpoint, and the Test resolves it as the call above did — the same
+    // bytes, the same key — and keeps it under the key the tab reads.
+    let legacy_model = format!("{ep_name}:judge-model");
+    let (legacy_test_status, legacy_test) = admin(
+        &state,
+        &cookie,
+        "POST",
+        "/api/admin/decide/hosts/providers/test",
+        Some(json!({"model": legacy_model})),
+    )
+    .await;
+    let legacy_test_posts: Vec<Seen> = si
+        .posts("/v1/chat/completions")
+        .into_iter()
+        .skip(chat_posts.len())
+        .collect();
+    let legacy_kept = talaria_settings::try_get_setting(&pg, "decide_probe")
+        .await
+        .unwrap()
+        .unwrap_or(Value::Null);
 
     // A custom host borrowing an OpenRouter endpoint's key, at the same host,
     // on OpenRouter's decision route; the endpoint's no-train toggle is on.
@@ -521,6 +542,31 @@ async fn a_legacy_built_in_pick_and_a_borrowing_host_send_the_right_bytes_with_t
     assert_eq!(sent.body["provider"]["data_collection"], json!("deny"));
     assert_eq!(sent.body["provider"]["require_parameters"], json!(true));
     assert_eq!(sent.body["temperature"], json!(0), "decide's own keys win");
+
+    assert_eq!(legacy_test_status, StatusCode::OK, "{legacy_test}");
+    assert_eq!(legacy_test["ok"], json!(true), "{legacy_test}");
+    assert_eq!(
+        legacy_test["outcomes"]["noul"]["calibrated"],
+        json!(true),
+        "{legacy_test}"
+    );
+    assert!(
+        !legacy_test_posts.is_empty(),
+        "the Test reached the endpoint"
+    );
+    for sent in &legacy_test_posts {
+        assert_eq!(
+            sent.auth.as_deref(),
+            Some("Bearer ep-key-for-the-legacy-row-0123456789")
+        );
+        assert_eq!(sent.body["model"], json!("judge-model"));
+        assert!(sent.body.get("provider").is_none(), "{}", sent.body);
+    }
+    assert_eq!(
+        legacy_kept[format!("providers||{legacy_model}").as_str()]["state"],
+        json!("done"),
+        "{legacy_kept}"
+    );
 
     let legacy = legacy.expect("the legacy row answers");
     assert!(legacy["q"].calibrated, "a real distribution");
