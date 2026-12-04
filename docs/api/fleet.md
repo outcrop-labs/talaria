@@ -530,7 +530,7 @@ Source: [`api/crates/talaria-routes-fleet/src/fleet/fleet_endpoints_id.rs`](../.
 | `priceOutPerMtok` | `nullish_nonneg` |  |
 | `models` | `string[]?(1, 120, 100)` |  |
 | `apiKey` | `string? nullable(400)` |  |
-| `removeKey` | `bool?` | true clears the sealed key: calls fall back to the key env, as for an endpoint that never had a stored key. Absent or false keeps the key. |
+| `removeKey` | `bool?` | true clears the sealed key, and no env key is sealed back in on a list read; calls still fall back to the key env, as for an endpoint never given a key. Absent or false keeps it. |
 | `force` | `bool?` |  |
 
 ## `/api/fleet/endpoints/{id}/available`

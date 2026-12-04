@@ -313,7 +313,8 @@ pub struct EndpointPatch {
     pub model_efforts: Option<serde_json::Value>,
     pub request_defaults: Option<serde_json::Value>,
     /// Raw provider API key: a non-empty string seals + stores it; '' or null
-    /// clears it; None (absent) leaves the stored key untouched. Never
+    /// clears it and stamps the removal (`key_removed_at`), so no env key is
+    /// sealed back in; None (absent) leaves the stored key untouched. Never
     /// round-tripped to clients.
     pub api_key: Option<String>,
 }
@@ -329,16 +330,24 @@ pub async fn update_endpoint(
 ) -> Result<(), sqlx::Error> {
     if let Some(api_key) = &patch.api_key {
         // '' and null both clear; anything else seals the trimmed value.
-        let cipher = if api_key.trim().is_empty() {
+        let removed = api_key.trim().is_empty();
+        let cipher = if removed {
             None
         } else {
             sb.seal(api_key.trim()).ok()
         };
+        // A clear is an admin removing the key on purpose, so it is stamped:
+        // `migrate_env_keys_to_cipher` skips a stamped row instead of sealing
+        // the env key back into it on the next list read. A saved key lifts
+        // the stamp.
         sqlx::query(
-            "update llm_endpoints set api_key_cipher = $2, updated_at = now() where id = $1::uuid",
+            "update llm_endpoints set api_key_cipher = $2, \
+             key_removed_at = case when $3 then now() end, \
+             updated_at = now() where id = $1::uuid",
         )
         .bind(id)
         .bind(cipher)
+        .bind(removed)
         .execute(pg)
         .await?;
         crate::provider::invalidate_endpoint_key(Some(id));

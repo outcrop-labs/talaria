@@ -321,8 +321,8 @@ fn validate_patch(obj: &serde_json::Map<String, Value>) -> Result<ValidatedPatch
         .as_ref()
         .and_then(|o| o.as_deref())
         .is_some_and(|k| !k.trim().is_empty());
-    // true clears the sealed key: calls fall back to the key env, as for an
-    // endpoint that never had a stored key. Absent or false keeps the key.
+    // true clears the sealed key, and no env key is sealed back in on a list read; calls still
+    // fall back to the key env, as for an endpoint never given a key. Absent or false keeps it.
     let removes_key = optional_boolean_member(obj, "removeKey")?.unwrap_or(false);
     if removes_key && rotates {
         return Err("send apiKey or removeKey, not both".to_string());

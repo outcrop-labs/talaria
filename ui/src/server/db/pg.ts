@@ -5361,6 +5361,12 @@ alter table tasks drop column if exists conversation_id`,
   `create statistics if not exists mcp_library_entries_url_stats
      on (entry->>'url') from mcp_library_entries`,
   `analyze mcp_library_entries`,
+  // When an admin removed an endpoint's stored key (Remove key on Models,
+  // Language models). Every read of the endpoint list seals the provider's
+  // env key into each row that has no key (migrate_env_keys_to_cipher in
+  // talaria-gateway), and that sealed a removed key straight back in. The
+  // sealing skips a row with this stamp; saving a key clears it.
+  `alter table llm_endpoints add column if not exists key_removed_at timestamptz`,
 ]
 
 // One row per APPLIED statement, keyed by its index in MIGRATIONS. The checksum

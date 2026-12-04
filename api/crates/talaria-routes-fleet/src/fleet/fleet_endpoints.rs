@@ -21,7 +21,8 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
     require_admin(&state, &headers).await?;
     let listed = list_endpoints_wire(&state.pg).await;
     maybe_refresh_auto_prices(&state.pg); // background; persisted rates show on the next load
-    // one-time: seal any config-only keys into the DB (fire-and-forget)
+    // one-time: seal any config-only keys into the DB (fire-and-forget). A
+    // row whose key an admin removed is skipped, so Remove key stays removed.
     tokio::spawn(async move {
         let _ = migrate_env_keys_to_cipher(&state).await;
     });

@@ -208,11 +208,18 @@ pub fn invalidate_endpoint_key(id: Option<&str>) {
 /// One-time migration: seal any provider key that still lives only in the env
 /// / fleet .env into the DB, so keys stop depending on config files.
 /// Idempotent — only touches endpoints with no sealed key yet. Safe to call
-/// on every boot. Answers how many keys it sealed.
+/// on every boot (the endpoint list calls it on every read). Answers how many
+/// keys it sealed.
+///
+/// A row whose key an admin REMOVED (`key_removed_at`, stamped by the
+/// registry's key write) is skipped: it has no sealed key because someone
+/// decided so, and sealing the env key back in undid Remove key on the very
+/// next list read. A key that went missing any other way (secret_health
+/// clearing one it cannot open) is still filled from the env.
 pub async fn migrate_env_keys_to_cipher(state: &AppState) -> Result<usize, sqlx::Error> {
     let eps: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "select id::text, provider, api_key_env from llm_endpoints \
-         where api_key_cipher is null",
+         where api_key_cipher is null and key_removed_at is null",
     )
     .fetch_all(&state.pg)
     .await?;
@@ -227,16 +234,18 @@ pub async fn migrate_env_keys_to_cipher(state: &AppState) -> Result<usize, sqlx:
         let Some(key) = resolve_key(env_name).await else {
             continue;
         };
+        // The select's condition again: a key saved or removed while the env
+        // was being read is the admin's, and wins.
         if let Ok(cipher) = sb.seal(&key)
             && sqlx::query(
                 "update llm_endpoints set api_key_cipher = $2, updated_at = now() \
-                 where id = $1::uuid",
+                 where id = $1::uuid and api_key_cipher is null and key_removed_at is null",
             )
             .bind(&id)
             .bind(cipher)
             .execute(&state.pg)
             .await
-            .is_ok()
+            .is_ok_and(|done| done.rows_affected() == 1)
         {
             sealed += 1;
         }
@@ -715,18 +724,22 @@ async fn fetch_models(
 
 // ── What a provider said when it refused ─────────────────────────────────────
 
-/// Pull the provider's OWN sentence out of an error body. Five envelopes, each
+/// Pull the provider's OWN sentence out of an error body. Seven envelopes, each
 /// one observed rather than guessed at:
 ///
 ///   `{"detail":{"error_type":…,"message":"…"}}`  TypeSafe's auth and model
 ///                                                refusals
 ///   `{"detail":[{"loc":…,"msg":"…"}]}`           FastAPI request validation
 ///   `{"detail":"Not Found"}`                     a bare route miss (Cerebras,
-///                                                Mistral, Nebius say their
-///                                                auth refusals this way too)
+///                                                Mistral, Nebius, DeepInfra
+///                                                and Replicate say their auth
+///                                                refusals this way too)
 ///   `{"error":{"message":"…"}}`                  every OpenAI-compatible
 ///                                                endpoint, Anthropic included
-///   `{"error":"…"}`                              Baseten, Hugging Face
+///   `{"error":"…"}`                              Baseten, Hugging Face,
+///                                                ollama.com
+///   `{"errors":[{"code":…,"message":"…"}]}`      Cloudflare's v4 envelope
+///   `{"message":"…"}`                            Cerebras chat, Novita
 ///
 /// Anything else falls back to the body itself, clipped: bytes we cannot parse
 /// are still the most informative thing we have, and a message of our own
@@ -764,6 +777,7 @@ pub fn quote_error(text: &str) -> String {
     };
     from("detail")
         .or_else(|| from("error"))
+        .or_else(|| from("errors"))
         .or_else(|| one(&v))
         .unwrap_or_else(clipped)
 }
@@ -794,15 +808,16 @@ pub fn quote_refusal(text: &str, sent_key: Option<&str>) -> String {
 ///
 /// Two bodies are not quoted. An empty one has nothing to say. An HTML page is
 /// a website's error page (observed: Together's Next.js 404, Hugging Face's
-/// 401), and three hundred characters of its markup would bury the status.
-fn catalog_refusal(status: u16, body: &str, sent_key: Option<&str>) -> String {
+/// 401, Apache's and nginx's stock 404s), and three hundred characters of its
+/// markup would bury the status.
+fn catalog_refusal(
+    status: u16,
+    content_type: Option<&str>,
+    body: &str,
+    sent_key: Option<&str>,
+) -> String {
     let trimmed = body.trim_start();
-    let html = trimmed
-        .get(..15)
-        .is_some_and(|h| h.eq_ignore_ascii_case("<!doctype html>"))
-        || trimmed
-            .get(..5)
-            .is_some_and(|h| h.eq_ignore_ascii_case("<html"));
+    let html = !trimmed.is_empty() && is_html_page(content_type, trimmed);
     let quote = if html || trimmed.is_empty() {
         String::new()
     } else {
@@ -821,6 +836,26 @@ fn catalog_refusal(status: u16, body: &str, sent_key: Option<&str>) -> String {
         );
     }
     note
+}
+
+/// Whether a refusal is a web page rather than an API's answer. The server's
+/// own `Content-Type` decides first: every page observed was served as
+/// `text/html`, and every API answer as something else (a JSON body sent as
+/// `text/plain` included). The markup itself is the fallback for a server
+/// that names no type: a doctype of any spelling (Apache's stock pages open
+/// `<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">`) or a bare `<html`.
+fn is_html_page(content_type: Option<&str>, body: &str) -> bool {
+    let media = content_type
+        .and_then(|ct| ct.split(';').next())
+        .map(str::trim);
+    if media.is_some_and(|m| m.eq_ignore_ascii_case("text/html")) {
+        return true;
+    }
+    let opens = |prefix: &str| {
+        body.get(..prefix.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(prefix))
+    };
+    opens("<!doctype html") || opens("<html")
 }
 
 /// The models a provider reports right now, WITH everything it says about
@@ -895,9 +930,19 @@ pub async fn catalog_models(
         let r = fetch_models(base, &headers, &qs).await?;
         if !r.status().is_success() {
             let status = r.status().as_u16();
+            let content_type = r
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             // An unreadable body is an empty one: the status still stands.
             let body = r.text().await.unwrap_or_default();
-            return Err(catalog_refusal(status, &body, sent_key.as_deref()));
+            return Err(catalog_refusal(
+                status,
+                content_type.as_deref(),
+                &body,
+                sent_key.as_deref(),
+            ));
         }
         let j: serde_json::Value = r.json().await.map_err(|e| e.to_string())?;
         let list: Vec<&serde_json::Value> = match &j {
@@ -1095,87 +1140,371 @@ mod tests {
         assert!(quote_error(&long).chars().count() <= 310, "clipped");
     }
 
-    // ── A failed catalog read ────────────────────────────────────────────────
+    // ── Every refusal on record ──────────────────────────────────────────────
     //
-    // CAPTURED, not imagined. Each body below is what the provider's public
-    // catalog URL answered to a GET with no key, re-captured with curl on
-    // 2026-12-04 (UTC). Sources, in the order the tests use them:
+    // CAPTURED, not imagined. Each body below is what its URL answered to curl
+    // with no key (the two rows marked "a made-up key" sent a made-up `hf_…`
+    // bearer; a POST sent a JSON body, `{}` or a near-empty one), captured on
+    // 2026-12-04 (UTC): every body in the series' errors-observed list, the
+    // catalog URLs Models › Language models reads, and the stock 404 pages of
+    // Apache and nginx. A long web page keeps only its head, because the head
+    // is all the decision reads.
     //
-    //   https://api.groq.com/openai/v1/models         401 application/json
-    //   https://api.openai.com/v1/models               401 application/json
-    //   https://api.anthropic.com/v1/models            401 application/json
-    //   https://api.typesafe.ai/v1/models              403 application/json
-    //   https://api.cerebras.ai/v1/models              403 application/json
-    //   https://api.mistral.ai/v1/models               401 application/json
-    //   https://api.studio.nebius.com/v1/models        401 application/json
-    //   https://api.fireworks.ai/inference/v1/models   401 application/json
-    //   https://api.together.xyz/v1/models             401 text/plain
-    //   https://inference.baseten.co/v1/models         401 text/plain
-    //   https://api.typesafe.ai/v1/no-such/models      404 application/json
-    //   https://router.requesty.ai/v1/no-such/models   404 text/plain
-    //   https://api.together.xyz/no-such/models        404 text/html (the
-    //                                                  page's head, below)
-    //   https://api.perplexity.ai/models               404, empty body
-    //   https://api.openai.com/v1/models with the bearer
-    //     `sk-talaria-not-a-real-key-0123456789`     401 application/json
+    // A request whose body matched a row's byte for byte is not repeated:
+    // OpenRouter's POST /api/v1/systemone and /api/alpha/decisions (as its
+    // chat completions), TypeSafe's POST /v1/systemone (as its /v1/models),
+    // DeepInfra's POST /v1/decisions and /v1/systemone (as its
+    // /typesafe/v1/models), Requesty's POST /v1/systemone (as its chat
+    // completions), TypeSafe's GET /v1/no-such/models and Requesty's GET
+    // /v1/no-such/models (as their POST /v1/no-such-route). Together's POST
+    // /v1/decisions answered a page whose head is the row's from GET
+    // /no-such/models.
+    //
+    // Each row: the request, its status and Content-Type, the body, and the
+    // provider's words `quote_error` must find in it (None: a web page, which
+    // a catalog note names and never quotes).
+
+    type Seen = (
+        &'static str,
+        u16,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+    );
+
+    const SEEN: &[Seen] = &[
+        (
+            "GET https://api.groq.com/openai/v1/models",
+            401,
+            "application/json",
+            "{\"error\":{\"message\":\"Invalid API Key\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}\n",
+            Some("Invalid API Key"),
+        ),
+        (
+            "GET https://api.openai.com/v1/models",
+            401,
+            "application/json",
+            "{\n  \"error\": {\n    \"message\": \"Missing bearer authentication in header\",\n    \"type\": \"invalid_request_error\",\n    \"param\": null,\n    \"code\": null\n  }\n}",
+            Some("Missing bearer authentication in header"),
+        ),
+        (
+            "GET https://api.anthropic.com/v1/models",
+            401,
+            "application/json",
+            r#"{"type":"error","error":{"type":"authentication_error","message":"x-api-key header is required"},"request_id":"req_011Chg1zSs4DRQwmHosnuXHs"}"#,
+            Some("x-api-key header is required"),
+        ),
+        (
+            "GET https://api.typesafe.ai/v1/models",
+            403,
+            "application/json",
+            r#"{"detail":{"error_type":"authentication_error","message":"Must supply an API key! Check your request and try again."}}"#,
+            Some("Must supply an API key! Check your request and try again."),
+        ),
+        (
+            "GET https://api.cerebras.ai/v1/models",
+            403,
+            "application/json",
+            r#"{"detail":"Not authenticated"}"#,
+            Some("Not authenticated"),
+        ),
+        (
+            "GET https://api.mistral.ai/v1/models",
+            401,
+            "application/json",
+            "{\"detail\":\"Missing or unsupported credentials\"}\n",
+            Some("Missing or unsupported credentials"),
+        ),
+        (
+            "GET https://api.studio.nebius.com/v1/models",
+            401,
+            "application/json",
+            r#"{"detail":"Couldn't authenticate. Reason: token is not present"}"#,
+            Some("Couldn't authenticate. Reason: token is not present"),
+        ),
+        (
+            "GET https://api.fireworks.ai/inference/v1/models",
+            401,
+            "application/json",
+            r#"{"error":{"message":"You must provide an API key. See https://docs.fireworks.ai/api-reference/introduction#authentication for more information.","param":null,"code":"UNAUTHORIZED","type":"error"},"request_id":"8a874b94-b48e-4e44-a216-f927078413f4"}"#,
+            Some(
+                "You must provide an API key. See https://docs.fireworks.ai/api-reference/introduction#authentication for more information.",
+            ),
+        ),
+        (
+            "GET https://api.together.xyz/v1/models",
+            401,
+            "text/plain; charset=utf-8",
+            "Missing API key",
+            Some("Missing API key"),
+        ),
+        (
+            "GET https://inference.baseten.co/v1/models",
+            401,
+            "text/plain; charset=utf-8",
+            "No Authorization header provided\n",
+            Some("No Authorization header provided"),
+        ),
+        (
+            "GET https://api.hyperbolic.xyz/v1/models",
+            401,
+            "application/json",
+            r#"{"detail":"Not authenticated"}"#,
+            Some("Not authenticated"),
+        ),
+        (
+            "GET https://api.replicate.com/v1/models",
+            401,
+            "application/problem+json",
+            "{\"title\":\"Unauthenticated\",\"detail\":\"You did not pass an authentication token\",\"status\":401}\n",
+            Some("You did not pass an authentication token"),
+        ),
+        (
+            "GET https://api.deepinfra.com/typesafe/v1/models",
+            401,
+            "application/json",
+            r#"{"detail":"User is not authorized to access this resource"}"#,
+            Some("User is not authorized to access this resource"),
+        ),
+        (
+            "GET https://api.deepinfra.com/typesafe/v1/systemone",
+            405,
+            "application/json",
+            r#"{"detail":"Method Not Allowed"}"#,
+            Some("Method Not Allowed"),
+        ),
+        (
+            "POST https://api.deepinfra.com/v1/openai/chat/completions",
+            401,
+            "application/json",
+            r#"{"error":{"message":"missing API key","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}"#,
+            Some("missing API key"),
+        ),
+        (
+            "GET https://openrouter.ai/api/v1/models/does-not/exist/endpoints",
+            404,
+            "application/json",
+            r#"{"error":{"message":"Not Found","code":404}}"#,
+            Some("Not Found"),
+        ),
+        (
+            "POST https://openrouter.ai/api/v1/chat/completions",
+            401,
+            "application/json",
+            r#"{"error":{"message":"No cookie auth credentials found","code":401}}"#,
+            Some("No cookie auth credentials found"),
+        ),
+        (
+            "POST https://api.typesafe.ai/v1/no-such-route",
+            404,
+            "application/json",
+            r#"{"detail":"Not Found"}"#,
+            Some("Not Found"),
+        ),
+        (
+            "POST https://api.together.xyz/v1/chat/completions",
+            401,
+            "application/json; charset=utf-8",
+            "{\n  \"id\": \"pBru1ma-2kFHot-a647e62d0d59fa0d\",\n  \"error\": {\n    \"message\": \"Missing API key. You need to provide your API key in an Authorization header using Bearer auth (i.e. Authorization: Bearer YOUR_KEY) You can find your API key at https://api.together.ai/settings/api-keys.\",\n    \"type\": \"invalid_request_error\",\n    \"param\": null,\n    \"code\": \"missing_api_key\"\n  }\n}",
+            Some(
+                "Missing API key. You need to provide your API key in an Authorization header using Bearer auth (i.e. Authorization: Bearer YOUR_KEY) You can find your API key at https://api.together.ai/settings/api-keys.",
+            ),
+        ),
+        (
+            "POST https://api.fireworks.ai/inference/v1/systemone",
+            422,
+            "application/json",
+            r#"{"error":{"message":"model is required","param":null,"code":"UNPROCESSABLE_ENTITY","type":"error"},"request_id":"a489fdfd-218d-4550-95e3-c62b447d6fcc"}"#,
+            Some("model is required"),
+        ),
+        (
+            "POST https://api.cerebras.ai/v1/chat/completions",
+            401,
+            "application/json",
+            r#"{"message":"Wrong API Key","type":"invalid_request_error","param":"api_key","code":"wrong_api_key"}"#,
+            Some("Wrong API Key"),
+        ),
+        (
+            "POST https://inference.baseten.co/v1/decisions",
+            401,
+            "application/json",
+            r#"{"error":"Authentication required."}"#,
+            Some("Authentication required."),
+        ),
+        (
+            "POST https://inference.baseten.co/v1/anything",
+            400,
+            "application/json",
+            "{\"error\":\"Invalid request body\"}\n",
+            Some("Invalid request body"),
+        ),
+        (
+            "POST https://router.huggingface.co/v1/chat/completions (a made-up key)",
+            401,
+            "application/json; charset=utf-8",
+            r#"{"error":"Invalid username or password."}"#,
+            Some("Invalid username or password."),
+        ),
+        (
+            "POST https://router.huggingface.co/v1/systemone (a made-up key)",
+            404,
+            "text/plain; charset=utf-8",
+            "Not Found",
+            Some("Not Found"),
+        ),
+        (
+            "POST https://ai-gateway.vercel.sh/v1/decisions",
+            400,
+            "application/json",
+            r#"{"error":{"message":"model: Invalid input: expected string, received undefined","type":"invalid_request_error","param":"model","code":"invalid_request_error"}}"#,
+            Some("model: Invalid input: expected string, received undefined"),
+        ),
+        (
+            "POST https://ai-gateway.vercel.sh/v1/systemone",
+            404,
+            "application/json",
+            r#"{"error":{"message":"The requested resource was not found: /v1/systemone","type":"not_found_error","param":null,"code":"not_found_error"}}"#,
+            Some("The requested resource was not found: /v1/systemone"),
+        ),
+        (
+            "POST https://router.requesty.ai/v1/chat/completions",
+            401,
+            "application/json",
+            "{\"error\":{\"origin\":\"router\",\"message\":\"Unauthorized\"}}\n",
+            Some("Unauthorized"),
+        ),
+        (
+            "POST https://router.requesty.ai/v1/no-such-route",
+            404,
+            "text/plain",
+            "404 page not found",
+            Some("404 page not found"),
+        ),
+        (
+            "POST https://api.novita.ai/openai/v1/chat/completions",
+            403,
+            "application/json",
+            "{\"code\":403,\"reason\":\"INVALID_API_KEY\",\"message\":\"invalid API key\",\"metadata\":{}}\n",
+            Some("invalid API key"),
+        ),
+        (
+            "POST https://api.sambanova.ai/v1/chat/completions",
+            400,
+            "application/json",
+            "{\"error\":{\"code\":null,\"message\":\"you must provide a model parameter\",\"param\":null,\"type\":\"invalid_request_error\"},\"request_id\":\"0f5d9567\"}\n",
+            Some("you must provide a model parameter"),
+        ),
+        (
+            "POST https://api.openai.com/v1/decisions",
+            401,
+            "text/plain",
+            "{\n  \"error\": {\n    \"message\": \"Invalid runtime agent assertion.\",\n    \"type\": null,\n    \"code\": \"invalid_agent_instance_assertion\",\n    \"param\": null\n  },\n  \"status\": 401\n}",
+            Some("Invalid runtime agent assertion."),
+        ),
+        (
+            "POST https://integrate.api.nvidia.com/v1/chat/completions",
+            400,
+            "text/plain; charset=utf-8",
+            "{\"error\":{\"message\":\"model field is required\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"missing_required_field\"}}\n",
+            Some("model field is required"),
+        ),
+        (
+            "POST https://api.aimlapi.com/v1/systemone",
+            401,
+            "application/problem+json; charset=utf-8",
+            r#"{"title":"Unauthorized","status":401,"message":"You provided an empty string instead of valid API key. You can create a new API key on the Billing page: https://aimlapi.com/app/keys","instance":"/v1/systemone","requestId":"vXVRfgsOpBDwUqiC4oNq0","timestamp":"2026-12-04T03:59:38.960Z","error":{"name":"UnauthorizedException","message":"You provided an empty string instead of valid API key. You can create a new API key on the Billing page: https://aimlapi.com/app/keys"}}"#,
+            Some(
+                "You provided an empty string instead of valid API key. You can create a new API key on the Billing page: https://aimlapi.com/app/keys",
+            ),
+        ),
+        (
+            "POST https://api.cloudflare.com/client/v4/accounts/x/ai/v1/decisions",
+            404,
+            "application/json",
+            r#"{"result":null,"success":false,"errors":[{"code":7003,"message":"Could not route to /client/v4/accounts/x/ai/v1/decisions, perhaps your object identifier is invalid?"}],"messages":[]}"#,
+            Some(
+                "Could not route to /client/v4/accounts/x/ai/v1/decisions, perhaps your object identifier is invalid?",
+            ),
+        ),
+        (
+            "POST https://ollama.com/v1/systemone",
+            401,
+            "application/json",
+            "{\"error\":\"Unauthorized\"}\n",
+            Some("Unauthorized"),
+        ),
+        (
+            "GET https://api.perplexity.ai/models",
+            404,
+            "text/plain; charset=utf-8",
+            "",
+            Some(""),
+        ),
+        (
+            "GET https://api.together.xyz/no-such/models",
+            404,
+            "text/html; charset=utf-8",
+            r#"<!DOCTYPE html><html lang="en" translate="no" class="__variable_b297e4 __variable_f9c3d4"><head>"#,
+            None,
+        ),
+        (
+            "POST https://router.huggingface.co/v1/chat/completions (no key)",
+            401,
+            "text/html",
+            "<!DOCTYPE html>\n<html class=\"\" lang=\"en\">\n<head>",
+            None,
+        ),
+        (
+            "GET https://archive.apache.org/talaria-no-such-page",
+            404,
+            "text/html; charset=iso-8859-1",
+            "<!DOCTYPE HTML PUBLIC \"-//IETF//DTD HTML 2.0//EN\">\n<html><head>\n<title>404 Not Found</title>\n</head><body>\n<h1>Not Found</h1>\n<p>The requested URL was not found on this server.</p>\n</body></html>\n",
+            None,
+        ),
+        (
+            "GET https://www.kernel.org/talaria-no-such-page",
+            404,
+            "text/html; charset=utf-8",
+            "<html>\n<head><title>404 Not Found</title></head>\n<body>\n<center><h1>404 Not Found</h1></center>\n<hr><center>nginx</center>\n</body>\n</html>\n",
+            None,
+        ),
+    ];
+
+    const NO_CATALOG: &str =
+        " — this provider doesn't publish a model catalog; type model ids from its docs";
 
     #[test]
-    fn a_failed_catalog_quotes_the_providers_own_words_after_the_status() {
-        let cases: &[(u16, &str, &str)] = &[
-            (
-                401,
-                r#"{"error":{"message":"Invalid API Key","type":"invalid_request_error","code":"invalid_api_key"}}"#,
-                "provider answered 401: Invalid API Key",
-            ),
-            (
-                401,
-                "{\n  \"error\": {\n    \"message\": \"Missing bearer authentication in header\",\n    \"type\": \"invalid_request_error\",\n    \"param\": null,\n    \"code\": null\n  }\n}",
-                "provider answered 401: Missing bearer authentication in header",
-            ),
-            (
-                401,
-                r#"{"type":"error","error":{"type":"authentication_error","message":"x-api-key header is required"},"request_id":"req_011ChfvG4RSA37TycpAXu99k"}"#,
-                "provider answered 401: x-api-key header is required",
-            ),
-            (
-                403,
-                r#"{"detail":{"error_type":"authentication_error","message":"Must supply an API key! Check your request and try again."}}"#,
-                "provider answered 403: Must supply an API key! Check your request and try again.",
-            ),
-            (
-                403,
-                r#"{"detail":"Not authenticated"}"#,
-                "provider answered 403: Not authenticated",
-            ),
-            (
-                401,
-                r#"{"detail":"Missing or unsupported credentials"}"#,
-                "provider answered 401: Missing or unsupported credentials",
-            ),
-            (
-                401,
-                r#"{"detail":"Couldn't authenticate. Reason: token is not present"}"#,
-                "provider answered 401: Couldn't authenticate. Reason: token is not present",
-            ),
-            (
-                401,
-                r#"{"error":{"message":"You must provide an API key. See https://docs.fireworks.ai/api-reference/introduction#authentication for more information.","param":null,"code":"UNAUTHORIZED","type":"error"},"request_id":"62a9b82e-9d9a-491b-a879-2135fd61876a"}"#,
-                "provider answered 401: You must provide an API key. See https://docs.fireworks.ai/api-reference/introduction#authentication for more information.",
-            ),
-            (
-                401,
-                "Missing API key",
-                "provider answered 401: Missing API key",
-            ),
-            (
-                401,
-                "No Authorization header provided\n",
-                "provider answered 401: No Authorization header provided",
-            ),
-        ];
-        for (status, body, want) in cases {
-            let note = catalog_refusal(*status, body, None);
-            assert_eq!(&note, want, "{body}");
+    fn every_refusal_on_record_reads_as_the_provider_said_it() {
+        for (request, status, content_type, body, says) in SEEN {
+            let note = catalog_refusal(*status, Some(*content_type), body, None);
+            let next = if *status == 404 { NO_CATALOG } else { "" };
+            match says {
+                Some(says) => {
+                    assert_eq!(quote_error(body), *says, "{request}");
+                    let quoted = if says.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {says}")
+                    };
+                    assert_eq!(
+                        note,
+                        format!("provider answered {status}{quoted}{next}"),
+                        "{request}"
+                    );
+                }
+                None => assert_eq!(
+                    note,
+                    format!("provider answered {status} with an HTML page{next}"),
+                    "{request}"
+                ),
+            }
+            // A server that names no Content-Type gets the same reading: no
+            // API answer above opens like markup, and every page does.
+            assert_eq!(
+                catalog_refusal(*status, None, body, None),
+                note,
+                "{request} without its Content-Type"
+            );
             // The sentence this replaced guessed at the cause; the provider
             // says it.
             assert!(!note.contains("check the API key env"), "{note}");
@@ -1183,43 +1512,80 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_404_keeps_its_next_step_after_the_quote() {
-        const NEXT: &str =
-            " — this provider doesn't publish a model catalog; type model ids from its docs";
+    fn cloudflare_says_its_refusal_in_an_errors_list_and_every_entry_is_read() {
+        // The v4 envelope carries a list, like FastAPI's `detail`; several
+        // entries join the same way. Only the one-entry body was observed;
+        // the join is the `detail[]` rule, applied to the same shape.
         assert_eq!(
-            catalog_refusal(404, r#"{"detail":"Not Found"}"#, None),
-            format!("provider answered 404: Not Found{NEXT}")
+            quote_error(
+                r#"{"result":null,"success":false,"errors":[{"code":7003,"message":"one"},{"code":7000,"message":"two"}],"messages":[]}"#
+            ),
+            "one; two"
         );
+        // An empty list says nothing; the body is the most there is.
+        let empty = r#"{"result":null,"success":false,"errors":[],"messages":[]}"#;
+        assert_eq!(quote_error(empty), empty);
+    }
+
+    #[test]
+    fn a_catalog_404_keeps_its_next_step_and_a_web_page_is_named_not_quoted() {
+        let json = Some("application/json");
         assert_eq!(
-            catalog_refusal(404, "404 page not found", None),
-            format!("provider answered 404: 404 page not found{NEXT}")
+            catalog_refusal(404, json, r#"{"detail":"Not Found"}"#, None),
+            format!("provider answered 404: Not Found{NO_CATALOG}")
         );
         // A website's error page says nothing three hundred characters of its
-        // markup could: the status and the next step stand alone.
-        let page = r#"<!DOCTYPE html><html lang="en" translate="no" class="__variable_b297e4 __variable_f9c3d4"><head><meta charSet="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><link rel="stylesheet" href="/_next/static/css/73e3925f5ec64f50.css" data-precedence="next"/>"#;
+        // markup could: the status and the next step stand alone. Apache's
+        // stock page, its doctype carrying a public identifier, is the one
+        // the first prefix test let through; with no Content-Type to go on,
+        // the markup still decides.
+        let apache = "<!DOCTYPE HTML PUBLIC \"-//IETF//DTD HTML 2.0//EN\">\n<html><head>\n<title>404 Not Found</title>";
         assert_eq!(
-            catalog_refusal(404, page, None),
-            format!("provider answered 404 with an HTML page{NEXT}")
+            catalog_refusal(404, None, apache, None),
+            format!("provider answered 404 with an HTML page{NO_CATALOG}")
+        );
+        for page in [
+            "<!doctype html>",
+            "<!DOCTYPE html >",
+            "\n  <HTML><body>Unauthorized</body></HTML>",
+        ] {
+            assert_eq!(
+                catalog_refusal(401, None, page, None),
+                "provider answered 401 with an HTML page",
+                "{page}"
+            );
+        }
+        // A page that opens with something other than its doctype (a BOM, a
+        // comment) is still named by the type its server gave it.
+        assert_eq!(
+            catalog_refusal(
+                403,
+                Some("Text/HTML; charset=utf-8"),
+                "<!-- edge --><p>Forbidden</p>",
+                None
+            ),
+            "provider answered 403 with an HTML page"
+        );
+        // An empty body has nothing to quote, and is no page whatever its type.
+        assert_eq!(
+            catalog_refusal(404, Some("text/html"), "", None),
+            format!("provider answered 404{NO_CATALOG}")
         );
         assert_eq!(
-            catalog_refusal(401, "<html><body>Unauthorized</body></html>", None),
-            "provider answered 401 with an HTML page"
+            catalog_refusal(502, None, "  \n", None),
+            "provider answered 502"
         );
-        // An empty body has nothing to quote.
-        assert_eq!(
-            catalog_refusal(404, "", None),
-            format!("provider answered 404{NEXT}")
-        );
-        assert_eq!(catalog_refusal(502, "  \n", None), "provider answered 502");
     }
 
     #[test]
     fn a_catalog_refusal_never_quotes_back_the_key_it_was_sent() {
         let key = "sk-talaria-not-a-real-key-0123456789";
         // OpenAI masks the key itself; its own words, mask included, stand.
+        // Captured 2026-12-04 (UTC): GET https://api.openai.com/v1/models
+        // with this bearer, 401 application/json.
         let openai = "{\n  \"error\": {\n    \"message\": \"Incorrect API key provided: sk-talar************************6789. You can find your API key at https://platform.openai.com/account/api-keys.\",\n    \"type\": \"invalid_request_error\",\n    \"param\": null,\n    \"code\": \"invalid_api_key\"\n  }\n}";
         assert_eq!(
-            catalog_refusal(401, openai, Some(key)),
+            catalog_refusal(401, Some("application/json"), openai, Some(key)),
             "provider answered 401: Incorrect API key provided: sk-talar************************6789. You can find your API key at https://platform.openai.com/account/api-keys."
         );
 
@@ -1228,6 +1594,7 @@ mod tests {
         assert_eq!(
             catalog_refusal(
                 401,
+                None,
                 &format!(r#"{{"error":{{"message":"bad key {key}"}}}}"#),
                 Some(key)
             ),
@@ -1236,12 +1603,13 @@ mod tests {
         // Cut at the quote's 300th character, a key would leave its prefix
         // behind if it were struck only after the clip.
         let padded = format!("{}{key} rejected", "x".repeat(290));
-        let note = catalog_refusal(401, &padded, Some(key));
+        let note = catalog_refusal(401, None, &padded, Some(key));
         assert!(!note.contains("sk-talaria"), "{note}");
         // A key JSON escapes on the wire comes back out unescaped.
         let slashed = "abc/def/ghi/jkl/mno";
         let note = catalog_refusal(
             401,
+            None,
             r#"{"error":{"message":"bad key abc\/def\/ghi\/jkl\/mno"}}"#,
             Some(slashed),
         );
@@ -1253,7 +1621,7 @@ mod tests {
         );
         // Too short to tell from a word, and too short to be worth hiding.
         assert_eq!(
-            catalog_refusal(401, "test failed", Some("test")),
+            catalog_refusal(401, None, "test failed", Some("test")),
             "provider answered 401: test failed"
         );
     }
