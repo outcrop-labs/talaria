@@ -644,7 +644,9 @@ pub async fn cost_overview(pg: &PgPool) -> Result<CostOverview, sqlx::Error> {
                     coalesce(sum(cost) filter (where cost_basis = 'derived'), 0)::float8 as derived, \
                     coalesce(sum(prompt_tokens + completion_tokens + cache_write_tokens + cache_read_tokens) \
                              filter (where cost is null and source = '{DECISION_SOURCE}' \
-                                     and starts_with(coalesce(endpoint, ''), '{DECISION_PREFIX}')), 0)::bigint as decisions \
+                                     and starts_with(coalesce(endpoint, ''), '{DECISION_PREFIX}') \
+                                     and not exists (select 1 from llm_endpoints e \
+                                                      where e.name = priced.endpoint)), 0)::bigint as decisions \
              from priced where created_at > now() - make_interval(days => $1) \
                and endpoint_class = 'cloud'"
         );
