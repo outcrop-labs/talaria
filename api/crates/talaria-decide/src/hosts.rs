@@ -58,26 +58,35 @@ pub const BORROW_GONE: &str = "The key this host borrows from Language models is
 // ── Borrowing ────────────────────────────────────────────────────────────────
 
 /// MAY THIS ENDPOINT LEND ITS KEY TO THIS HOST? Under the preset's rule: a
-/// provider slug or base-URL host it names, or — for a host at an operator's
-/// URL — an endpoint whose base URL is at that same ORIGIN: scheme, host and
-/// port. Nothing else, so a key never reaches a host its endpoint does not
-/// already call: not another service on the same machine (TEI on :8080 next
-/// to a LiteLLM proxy on :4000), and not plain http when the endpoint calls
-/// over https.
+/// provider slug it names (only for an endpoint with no base URL of its own,
+/// whose calls go to that provider's native base), or an endpoint whose base
+/// URL is at this host's own ORIGIN — scheme, host and port — where the host
+/// is the preset's fixed base or the operator's URL. Nothing else, and never a
+/// hostname alone, so a key never reaches a host its endpoint does not already
+/// call: not another service on the same machine (TEI on :8080 next to a
+/// LiteLLM proxy on :4000), and not plain http when the endpoint calls over
+/// https. A provider added on Language models as a custom endpoint — DeepInfra
+/// at `https://api.deepinfra.com/v1/openai` — lends to the decision host at
+/// that origin (`https://api.deepinfra.com`) this way.
 pub fn may_lend(meta: &DecideProviderMeta, host: &Host, ep: &LlmEndpoint) -> bool {
     let rule = Borrow {
         provider_slugs: meta.borrow_slugs,
-        hosts: meta.borrow_hosts,
+        hosts: &[],
     };
     if lends_under(ep, &rule) {
         return true;
     }
-    meta.borrow_by_url
-        && host
-            .url
-            .as_deref()
+    meta.borrow_by_origin
+        && host_base(meta, host)
             .and_then(url_origin)
             .is_some_and(|o| endpoint_origin(ep) == Some(o))
+}
+
+/// Where a host's requests go: its preset's fixed base, else the operator's
+/// URL.
+pub fn host_base<'a>(meta: &'a DecideProviderMeta, host: &'a Host) -> Option<&'a str> {
+    meta.base
+        .or_else(|| host.url.as_deref().filter(|u| !u.trim().is_empty()))
 }
 
 /// Is this endpoint OpenRouter — by its provider slug, as the relay reads it,
@@ -352,6 +361,22 @@ pub fn resolve_route(base: &str, route: &str) -> Option<String> {
     Some(join(origin, route))
 }
 
+/// WHERE A HOST'S REQUEST FOR ONE MODEL GOES — pure. The route the host's
+/// catalog states for that model (OpenRouter's `endpoints` entry that names
+/// decisions), resolved against the host's origin and ignored at any other;
+/// otherwise the host's own route under its base.
+pub fn request_url(
+    base: &str,
+    host: &Host,
+    meta: &DecideProviderMeta,
+    wire: &str,
+    stated: Option<&str>,
+) -> String {
+    stated
+        .and_then(|route| resolve_route(base, route))
+        .unwrap_or_else(|| join(base, &route_of(host, meta, wire)))
+}
+
 /// THE DOCUMENTED `top_logprobs` CEILINGS, by the host a chat request goes
 /// to. Each one prevents a documented refusal, so it applies to every pick,
 /// legacy rows included: Hugging Face's router and Fireworks (its deployment
@@ -448,9 +473,7 @@ pub async fn target(state: &AppState, s: &DecideState, pick: &Pick) -> Result<Ta
         (Some(_), Some(m)) => crate::catalog::cached_route(&state.pg, &pick.host, m).await,
         _ => None,
     };
-    let url = stated
-        .and_then(|route| resolve_route(&base, &route))
-        .unwrap_or_else(|| join(&base, &route_of(host, meta, wire)));
+    let url = request_url(&base, host, meta, wire, stated.as_deref());
     let (key, lender) = host_key(state, s, &pick.host, host, meta, &url).await?;
     let (endpoint, provider_prefs) = lender_rules(wire, lender);
     if key.is_none() && meta.key == KeyNeed::Required {
@@ -904,11 +927,344 @@ mod tests {
         ] {
             assert_eq!(resolve_route(base, route), None, "{base} + {route}");
         }
-        // No preset in this build states routes in its catalog; the field is
-        // read only where one does.
+        // Only OpenRouter's catalog states routes; the field is read only
+        // where one does.
         for p in crate::config::DECIDE_PROVIDERS {
-            assert_eq!(catalog_route_field(p), None, "{}", p.id);
+            let want = (p.id == "openrouter").then_some("endpoints");
+            assert_eq!(catalog_route_field(p), want, "{}", p.id);
         }
+    }
+
+    // ── The router presets ───────────────────────────────────────────────────
+
+    #[test]
+    fn every_router_preset_routes_to_its_documented_address() {
+        // EVERY preset this registry gained, each at the address its own
+        // documentation gives — and at an operator's URL for the ones that
+        // run wherever they are put.
+        for (id, url, want) in [
+            ("openrouter", None, "https://openrouter.ai/api/v1/systemone"),
+            ("requesty", None, "https://router.requesty.ai/v1/systemone"),
+            ("deepinfra", None, "https://api.deepinfra.com/v1/systemone"),
+            (
+                "fireworks",
+                None,
+                "https://api.fireworks.ai/inference/v1/systemone",
+            ),
+            ("baseten", None, "https://inference.baseten.co/v1/systemone"),
+            ("perplexity", None, "https://api.perplexity.ai/v1/decisions"),
+            (
+                "ollama",
+                Some("http://localhost:11434/"),
+                "http://localhost:11434/v1/systemone",
+            ),
+            (
+                "ollama",
+                Some("https://ollama.com"),
+                "https://ollama.com/v1/systemone",
+            ),
+            (
+                "lmstudio",
+                Some("http://localhost:1234"),
+                "http://localhost:1234/v1/systemone",
+            ),
+            (
+                "vllm",
+                Some("http://10.0.0.5:8000"),
+                "http://10.0.0.5:8000/v1/systemone",
+            ),
+        ] {
+            let meta = meta_of(id).unwrap();
+            let h = host(id, url);
+            let base = host_base(meta, &h).expect("a base");
+            assert_eq!(
+                request_url(base, &h, meta, meta.wire, None),
+                want,
+                "{id} at {url:?}"
+            );
+            assert_eq!(meta.wire, WIRE_SYSTEMONE, "{id} takes the System One body");
+        }
+        // A configurable preset with no URL has nowhere to send anything.
+        for id in ["ollama", "lmstudio", "vllm"] {
+            assert_eq!(host_base(meta_of(id).unwrap(), &host(id, None)), None);
+        }
+        // The fallback-only and docs-sourced hosts' addresses are the ones
+        // their pages give, read out of the pages committed as evidence.
+        let page = crate::sources::tests::fixture_text;
+        assert!(
+            page("tests/fixtures/docs/fireworks-post-systemone.txt")
+                .contains("POST https://api.fireworks.ai/inference/v1/systemone")
+        );
+        assert!(
+            page("tests/fixtures/docs/baseten-decision-models.txt")
+                .contains("https://inference.baseten.co/v1/systemone")
+        );
+        let pplx = page("tests/fixtures/docs/perplexity-decisions-post.txt");
+        assert!(pplx.contains("  - url: https://api.perplexity.ai\n"));
+        assert!(pplx.contains("````yaml post /v1/decisions"));
+    }
+
+    #[test]
+    fn openrouter_routes_each_model_to_the_decisions_entry_its_catalog_names() {
+        let meta = meta_of("openrouter").unwrap();
+        let h = host("openrouter", None);
+        let base = host_base(meta, &h).unwrap();
+        // What the catalog read caches for each model — the route dispatch
+        // reads back (`catalog::cached_route`).
+        let listing = crate::catalog::read(
+            &meta.catalog.expect("a catalog"),
+            &crate::sources::tests::fixture("tests/fixtures/catalog/openrouter.json"),
+        );
+        let route = |id: &str| {
+            listing
+                .rows
+                .iter()
+                .find(|m| m["id"] == id)
+                .and_then(|m| m["route"].as_str())
+        };
+        // Jev, and models that list extractions beside decisions.
+        for id in [
+            "typesafe/jev-1.14",
+            "liquid/d1.2",
+            "~perplexity/pplx-decider-latest:free",
+        ] {
+            assert_eq!(
+                request_url(base, &h, meta, meta.wire, route(id)),
+                "https://openrouter.ai/api/alpha/decisions",
+                "{id}"
+            );
+        }
+        // A model the catalog does not route — not offered, or typed — goes
+        // to the route OpenRouter documents for System One models.
+        assert_eq!(route("cloudflare/clairic"), None);
+        assert_eq!(
+            request_url(base, &h, meta, meta.wire, None),
+            "https://openrouter.ai/api/v1/systemone"
+        );
+        // A route at another origin never moves the key there.
+        assert_eq!(
+            request_url(
+                base,
+                &h,
+                meta,
+                meta.wire,
+                Some("https://elsewhere.example/api/alpha/decisions")
+            ),
+            "https://openrouter.ai/api/v1/systemone"
+        );
+    }
+
+    #[test]
+    fn a_router_preset_borrows_from_its_language_models_row_by_origin_and_never_by_hostname() {
+        // Each provider as the Language models page adds it
+        // (`ui/src/lib/models.ts`): OpenRouter by its slug with no base URL of
+        // its own; DeepInfra, Fireworks and Perplexity as CUSTOM endpoints
+        // with a base URL; the rest as custom endpoints an operator points.
+        let all = [
+            ep("or", "openrouter", "openrouter", None, &[]),
+            ep(
+                "di",
+                "deepinfra",
+                "custom",
+                Some("https://api.deepinfra.com/v1/openai"),
+                &[],
+            ),
+            ep(
+                "fw",
+                "fireworks",
+                "custom",
+                Some("https://api.fireworks.ai/inference/v1"),
+                &[],
+            ),
+            ep(
+                "px",
+                "perplexity",
+                "custom",
+                Some("https://api.perplexity.ai"),
+                &[],
+            ),
+            ep(
+                "rq",
+                "requesty",
+                "custom",
+                Some("https://router.requesty.ai/v1"),
+                &[],
+            ),
+            ep(
+                "bt",
+                "baseten",
+                "custom",
+                Some("https://inference.baseten.co/v1"),
+                &[],
+            ),
+            ep(
+                "ol",
+                "ollama",
+                "custom",
+                Some("http://localhost:11434/v1"),
+                &[],
+            ),
+            ep(
+                "lm",
+                "lmstudio",
+                "custom",
+                Some("http://localhost:1234/v1"),
+                &[],
+            ),
+            ep(
+                "vl",
+                "vllm",
+                "custom",
+                Some("http://localhost:8000/v1"),
+                &[],
+            ),
+        ];
+        for (preset, url, lender) in [
+            ("openrouter", None, "or"),
+            ("deepinfra", None, "di"),
+            ("fireworks", None, "fw"),
+            ("perplexity", None, "px"),
+            ("requesty", None, "rq"),
+            ("baseten", None, "bt"),
+            ("ollama", Some("http://localhost:11434"), "ol"),
+            ("lmstudio", Some("http://localhost:1234"), "lm"),
+            ("vllm", Some("http://localhost:8000"), "vl"),
+        ] {
+            let meta = meta_of(preset).unwrap();
+            assert!(meta.borrows(), "{preset}");
+            let got: Vec<&str> = lenders(meta, &host(preset, url), &all)
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect();
+            assert_eq!(
+                got,
+                vec![lender],
+                "{preset}: its own row lends, and only it"
+            );
+        }
+        // THE ORIGIN, NOT THE HOSTNAME: plain http, another port, another
+        // host and a lookalike all lend nothing; the default port written
+        // out is the same origin.
+        let deepinfra = meta_of("deepinfra").unwrap();
+        let h = host("deepinfra", None);
+        let at = |base: &str| ep("x", "x", "custom", Some(base), &[]);
+        for (base, why) in [
+            ("http://api.deepinfra.com/v1/openai", "plain http"),
+            ("https://api.deepinfra.com:8443/v1/openai", "another port"),
+            ("https://deepinfra.com/v1/openai", "another host"),
+            (
+                "https://api.deepinfra.com.proxy.example/v1/openai",
+                "a lookalike",
+            ),
+        ] {
+            assert!(!may_lend(deepinfra, &h, &at(base)), "{why}");
+        }
+        assert!(may_lend(
+            deepinfra,
+            &h,
+            &at("https://api.deepinfra.com:443/v1/openai")
+        ));
+        // A custom endpoint whose slug claims a provider lends by where it
+        // calls, not by what it is called.
+        assert!(!may_lend(
+            deepinfra,
+            &h,
+            &ep(
+                "y",
+                "y",
+                "deepinfra",
+                Some("https://proxy.corp.example/v1"),
+                &[]
+            )
+        ));
+        // OpenRouter: by its slug with no base of its own, or by origin —
+        // never through a proxy, whatever the slug says.
+        let openrouter = meta_of("openrouter").unwrap();
+        let orh = host("openrouter", None);
+        for (provider, base, lends) in [
+            ("openrouter", None, true),
+            ("openrouter", Some("https://openrouter.ai/api/v1"), true),
+            ("custom", Some("https://openrouter.ai/api/v1"), true),
+            (
+                "openrouter",
+                Some("https://proxy.corp.example/api/v1"),
+                false,
+            ),
+            ("custom", Some("http://openrouter.ai/api/v1"), false),
+        ] {
+            assert_eq!(
+                may_lend(openrouter, &orh, &ep("e", "e", provider, base, &[])),
+                lends,
+                "{provider} at {base:?}"
+            );
+        }
+        // An operator-URL preset with no URL yet borrows from nobody.
+        assert!(!may_lend(
+            meta_of("ollama").unwrap(),
+            &host("ollama", None),
+            &all[6]
+        ));
+    }
+
+    #[test]
+    fn the_openrouter_preset_borrowing_an_openrouter_key_carries_its_no_train_preferences() {
+        // THE SAME PATH a borrowing System One host takes (`target`): the
+        // route from the catalog, the lender's rules by wire, and the body.
+        let meta = meta_of("openrouter").unwrap();
+        let mut lending = ep("or", "openrouter", "openrouter", None, &[]);
+        lending.request_defaults = json!({"provider": {"data_collection": "deny"}});
+        let h = Host {
+            key_from: Some(lending.id.clone()),
+            ..host("openrouter", None)
+        };
+        assert!(may_lend(meta, &h, &lending));
+        let listing = crate::catalog::read(
+            &meta.catalog.expect("a catalog"),
+            &crate::sources::tests::fixture("tests/fixtures/catalog/openrouter.json"),
+        );
+        let stated = listing
+            .rows
+            .iter()
+            .find(|m| m["id"] == "typesafe/jev-1.14")
+            .and_then(|m| m["route"].as_str());
+        let url = request_url(host_base(meta, &h).unwrap(), &h, meta, meta.wire, stated);
+        assert_eq!(url, "https://openrouter.ai/api/alpha/decisions");
+        // The lender as `host_key` builds it: the endpoint's defaults as the
+        // relay builds them (`endpoint_defaults` adds the live US pool to a
+        // no-train OpenRouter endpoint; the pool here stands in for it).
+        let lender = EndpointCall {
+            name: lending.name.clone(),
+            defaults: json!({"provider": {"data_collection": "deny", "only": ["us-a", "us-b"]}}),
+            openrouter: speaks_openrouter(&lending),
+            at_base: endpoint_base(&lending).is_some_and(|b| url_under(&url, b)),
+        };
+        assert!(lender.openrouter);
+        assert!(!lender.at_base, "the decisions route is not under /api/v1");
+        let (endpoint, provider_prefs) = lender_rules(meta.wire, Some(lender));
+        assert_eq!(endpoint, None, "System One takes no chat extras");
+        let t = Target {
+            host: "openrouter".into(),
+            preset: meta.id.into(),
+            label: meta.label.into(),
+            wire: meta.wire,
+            ceiling: logprob_ceiling(&url),
+            url,
+            key: Some("or-key".into()),
+            model: Some("typesafe/jev-1.14".into()),
+            timeout_ms: 4_000,
+            endpoint,
+            provider_prefs,
+        };
+        let ask = crate::Ask::new(json!({"ticket": "checkout is down"}))
+            .q("q", crate::Question::noul("Is this urgent?"));
+        let body = &crate::wire::outbound_for(&t, &ask).expect("a body")[0].body;
+        assert_eq!(
+            body["provider"],
+            json!({"data_collection": "deny", "only": ["us-a", "us-b"]})
+        );
+        assert_eq!(body["model"], json!("typesafe/jev-1.14"));
+        // A key of the host's own brings no endpoint's rules.
+        assert_eq!(lender_rules(meta.wire, None), (None, None));
     }
 
     #[test]

@@ -187,6 +187,13 @@ pub enum Container {
 
 /// A rule a catalog row must pass to be a decision model — for a host whose
 /// catalog lists other kinds too.
+///
+/// A MARKER THE CATALOG DOES NOT CARRY AT ALL SAYS NOTHING. Where no row has
+/// the member an `ArrayContains` or `FieldEq` reads, the catalog has not said
+/// "no" to any model — it has said nothing — so every row is listed and the
+/// reply says why (`catalog::read`'s caveat) rather than filtering a server
+/// to an empty list. Ollama's own OpenAPI documents no `capabilities` on a
+/// local server's tags; only ollama.com's were observed carrying them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogFilter {
     /// The array member `.0` contains the string `.1`.
@@ -195,6 +202,12 @@ pub enum CatalogFilter {
     FieldEq(&'static str, &'static str),
     /// The row's id starts with `.0`.
     IdPrefix(&'static str),
+    /// The row's route member (`CatalogRead::List::route_field`) names a
+    /// decisions route. OpenRouter lists a model under
+    /// `output_modalities=decisions` whose `endpoints` name only
+    /// `/api/alpha/extractions` (cloudflare/clairic, observed): that row has
+    /// no route a decision request can be sent to, so it is not offered.
+    RouteStated,
 }
 
 /// How a catalog reply is read.
@@ -209,6 +222,9 @@ pub enum CatalogRead {
         /// The member that names a per-model route, where the catalog states
         /// one.
         route_field: Option<&'static str>,
+        /// Members carried into each row's `facts` where the host states them
+        /// — the region a model runs in, whether it keeps data.
+        facts: &'static [&'static str],
     },
     /// TEI's `/info`: the one model the server was started with, and its
     /// classification head's labels.
@@ -240,13 +256,18 @@ pub struct DecideProviderMeta {
     /// A prefill for a configurable URL.
     pub default_url: Option<&'static str>,
     pub key: KeyNeed,
-    /// Which Language-models endpoints may lend this host their key: by
-    /// provider slug or base-URL host…
+    /// Which Language-models endpoints may lend this host their key. By
+    /// provider slug — and then only an endpoint with no base URL of its own,
+    /// whose calls go to that provider's native base (`lends_under`)…
     pub borrow_slugs: &'static [&'static str],
-    pub borrow_hosts: &'static [&'static str],
-    /// …or, for a host at an operator's URL, an endpoint whose base URL is on
-    /// the same host as that URL.
-    pub borrow_by_url: bool,
+    /// …or by ORIGIN: an endpoint whose base URL is at this host's own origin
+    /// (scheme, host and effective port) — the preset's fixed base, or the
+    /// operator's URL. Never by hostname alone: another port on the same
+    /// machine, or plain http beside https, lends nothing. This is how a
+    /// provider added on Language models as a custom endpoint (DeepInfra at
+    /// `/v1/openai`, Fireworks at `/inference/v1`, Perplexity) lends its key
+    /// to the decision host at the same origin.
+    pub borrow_by_origin: bool,
     /// The wire this preset speaks; `custom` declares its own.
     pub wire: &'static str,
     pub needs_wire: bool,
@@ -288,14 +309,14 @@ impl DecideProviderMeta {
 
     /// Can this preset borrow a key at all?
     pub fn borrows(&self) -> bool {
-        self.borrow_by_url || !self.borrow_slugs.is_empty() || !self.borrow_hosts.is_empty()
+        self.borrow_by_origin || !self.borrow_slugs.is_empty()
     }
 }
 
 /// The built-in host's id. Reserved: no added host can take it.
 pub const BUILTIN_HOST: &str = "providers";
 
-/// TypeSafe's base, the one fixed base this PR's presets carry.
+/// TypeSafe's base.
 pub const TYPESAFE_BASE: &str = "https://api.typesafe.ai";
 
 /// THE PRESETS, IN THE ADD-HOST LIST'S ORDER: Off first, then Cloud A–Z, then
@@ -314,8 +335,7 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         default_url: None,
         key: KeyNeed::None,
         borrow_slugs: &[],
-        borrow_hosts: &[],
-        borrow_by_url: false,
+        borrow_by_origin: false,
         wire: WIRE_SYSTEMONE,
         needs_wire: false,
         needs_model: false,
@@ -325,6 +345,224 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         fallback_source: None,
         logo: None,
         docs: "",
+        builtin: false,
+    },
+    // Baseten's Model APIs. Its decision models are the `decision-models/`
+    // slugs, documented on its decision-models page; `/v1/models` is its
+    // catalog, read with a key and documented with no reply, so the reader
+    // takes whichever list member it carries and keeps the `decision-models/`
+    // ids. Before a key, the documented slugs. DOCS-SOURCED: no Baseten reply
+    // was observed (`sources.rs`).
+    DecideProviderMeta {
+        id: "baseten",
+        label: "Baseten",
+        sub: "System One · catalog with a key",
+        country: "US",
+        hosting: Hosting::Cloud,
+        base: Some("https://inference.baseten.co"),
+        default_url: None,
+        key: KeyNeed::Required,
+        borrow_slugs: &[],
+        borrow_by_origin: true,
+        wire: WIRE_SYSTEMONE,
+        needs_wire: false,
+        needs_model: true,
+        path: "/v1/systemone",
+        catalog: Some(CatalogSpec {
+            url: CatalogUrl::Relative("/v1/models"),
+            auth: CatalogAuth::WithKey,
+            read: CatalogRead::List {
+                container: Container::Any,
+                id_field: None,
+                filter: Some(CatalogFilter::IdPrefix("decision-models/")),
+                route_field: None,
+                facts: &[],
+            },
+            fixture: "tests/fixtures/docs/baseten-decision-models.txt",
+        }),
+        fallback_models: &[
+            "decision-models/baseten-bison-latest",
+            "decision-models/baseten-groundhog-latest",
+            "decision-models/baseten-elephant-9b-latest",
+            "decision-models/baseten-mammoth-27b-latest",
+            "decision-models/baseten-joey-2b-latest",
+        ],
+        fallback_source: Some("https://docs.baseten.co/inference/model-apis/decision-models"),
+        logo: None,
+        docs: "https://docs.baseten.co/reference/inference-api/system-one",
+        builtin: false,
+    },
+    // DeepInfra. Its decision routes take the System One body (`/v1/systemone`
+    // and `/v1/decisions` answer the same), and its PUBLIC model list marks a
+    // decision model by `type` — not `reported_type`, which one decision row
+    // gives as "custom" — with `zdr` (zero data retention) per model. Its
+    // Language-models row is a custom endpoint at `/v1/openai`, which lends
+    // its key here by origin.
+    DecideProviderMeta {
+        id: "deepinfra",
+        label: "DeepInfra",
+        sub: "System One · public decision catalog",
+        country: "US",
+        hosting: Hosting::Cloud,
+        base: Some("https://api.deepinfra.com"),
+        default_url: None,
+        key: KeyNeed::Required,
+        borrow_slugs: &[],
+        borrow_by_origin: true,
+        wire: WIRE_SYSTEMONE,
+        needs_wire: false,
+        needs_model: true,
+        path: "/v1/systemone",
+        catalog: Some(CatalogSpec {
+            url: CatalogUrl::Relative("/models/list"),
+            auth: CatalogAuth::Public,
+            read: CatalogRead::List {
+                container: Container::BareArray,
+                id_field: Some("model_name"),
+                filter: Some(CatalogFilter::FieldEq("type", "decision")),
+                route_field: None,
+                facts: &["zdr"],
+            },
+            fixture: "tests/fixtures/catalog/deepinfra-models-list.json",
+        }),
+        fallback_models: &[],
+        fallback_source: None,
+        logo: None,
+        docs: "https://docs.deepinfra.com/integrations/clef",
+        builtin: false,
+    },
+    // Fireworks AI. System One under its `/inference` base. No catalog field
+    // marks a decision model (its `/inference/v1/models` needs a key and
+    // documents none), so the one public model its reference names is
+    // offered, and any other is typed. Its Language-models row is a custom
+    // endpoint at `/inference/v1`, which lends its key here by origin.
+    DecideProviderMeta {
+        id: "fireworks",
+        label: "Fireworks AI",
+        sub: "System One · documented model",
+        country: "US",
+        hosting: Hosting::Cloud,
+        base: Some("https://api.fireworks.ai/inference"),
+        default_url: None,
+        key: KeyNeed::Required,
+        borrow_slugs: &[],
+        borrow_by_origin: true,
+        wire: WIRE_SYSTEMONE,
+        needs_wire: false,
+        needs_model: true,
+        path: "/v1/systemone",
+        catalog: None,
+        fallback_models: &["accounts/fireworks/models/rune"],
+        fallback_source: Some("https://docs.fireworks.ai/api-reference/post-systemone"),
+        logo: None,
+        docs: "https://docs.fireworks.ai/api-reference/post-systemone",
+        builtin: false,
+    },
+    // OpenRouter's decision API. Its PUBLIC catalog lists the decision models
+    // (`output_modalities=decisions`), and each row names the routes that
+    // serve it in `endpoints`. The route is the entry that names decisions —
+    // never simply the first — and a row that names none (cloudflare/clairic
+    // lists only `/api/alpha/extractions`) is not offered. A model the cached
+    // catalog does not route goes to `/api/v1/systemone`, which OpenRouter
+    // documents for System One models such as Jev. A key is borrowed from an
+    // OpenRouter endpoint on Language models, and with it that endpoint's
+    // no-train preferences (`hosts::lender_rules`).
+    DecideProviderMeta {
+        id: "openrouter",
+        label: "OpenRouter",
+        sub: "System One · public decision catalog",
+        country: "US",
+        hosting: Hosting::Cloud,
+        base: Some("https://openrouter.ai"),
+        default_url: None,
+        key: KeyNeed::Required,
+        borrow_slugs: &["openrouter"],
+        borrow_by_origin: true,
+        wire: WIRE_SYSTEMONE,
+        needs_wire: false,
+        needs_model: true,
+        path: "/api/v1/systemone",
+        catalog: Some(CatalogSpec {
+            url: CatalogUrl::Relative("/api/v1/models?output_modalities=decisions"),
+            auth: CatalogAuth::Public,
+            read: CatalogRead::List {
+                container: Container::Data,
+                id_field: Some("id"),
+                filter: Some(CatalogFilter::RouteStated),
+                route_field: Some("endpoints"),
+                facts: &[],
+            },
+            fixture: "tests/fixtures/catalog/openrouter.json",
+        }),
+        fallback_models: &[],
+        fallback_source: None,
+        logo: Some("openrouter"),
+        docs: "https://openrouter.ai/docs/guides/community/jev.md",
+        builtin: false,
+    },
+    // Perplexity's decision models. The System One body, at `/v1/decisions`
+    // rather than `/v1/systemone`. Its reference names the models and no
+    // catalog marks them, so the versioned ids it names are offered. Its
+    // Language-models row is a custom endpoint at the same origin, which
+    // lends its key here.
+    DecideProviderMeta {
+        id: "perplexity",
+        label: "Perplexity",
+        sub: "System One body on /v1/decisions · documented models",
+        country: "US",
+        hosting: Hosting::Cloud,
+        base: Some("https://api.perplexity.ai"),
+        default_url: None,
+        key: KeyNeed::Required,
+        borrow_slugs: &[],
+        borrow_by_origin: true,
+        wire: WIRE_SYSTEMONE,
+        needs_wire: false,
+        needs_model: true,
+        path: "/v1/decisions",
+        catalog: None,
+        fallback_models: &["pplx-decider-v1.3", "pplx-decider-flash-v1.3"],
+        fallback_source: Some("https://docs.perplexity.ai/api-reference/decisions-post"),
+        logo: Some("perplexity"),
+        docs: "https://docs.perplexity.ai/api-reference/decisions-post",
+        builtin: false,
+    },
+    // Requesty's router. A PUBLIC decision catalog of its own
+    // (`/v1/models/decision`, which lists only decision models), each row
+    // with the region it runs in (`geolocation`) and whether the host keeps
+    // the data (`data_retention`), carried as facts — the judgment's
+    // jurisdiction is per model here, not per host.
+    DecideProviderMeta {
+        id: "requesty",
+        label: "Requesty",
+        sub: "System One · public decision catalog",
+        country: "per model (its geolocation)",
+        hosting: Hosting::Cloud,
+        base: Some("https://router.requesty.ai"),
+        default_url: None,
+        key: KeyNeed::Required,
+        borrow_slugs: &[],
+        borrow_by_origin: true,
+        wire: WIRE_SYSTEMONE,
+        needs_wire: false,
+        needs_model: true,
+        path: "/v1/systemone",
+        catalog: Some(CatalogSpec {
+            url: CatalogUrl::Relative("/v1/models/decision"),
+            auth: CatalogAuth::Public,
+            read: CatalogRead::List {
+                container: Container::Data,
+                id_field: Some("id"),
+                filter: None,
+                route_field: None,
+                facts: &["geolocation", "data_retention"],
+            },
+            fixture: "tests/fixtures/catalog/requesty-decision.json",
+        }),
+        fallback_models: &[],
+        fallback_source: None,
+        logo: None,
+        docs: "https://docs.requesty.ai/api-reference/endpoint/systemone-create.md",
         builtin: false,
     },
     // TypeSafe's own API. Its catalog wants a key, and is read by TypeSafe's
@@ -339,8 +577,7 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         default_url: None,
         key: KeyNeed::Required,
         borrow_slugs: &[],
-        borrow_hosts: &[],
-        borrow_by_url: false,
+        borrow_by_origin: false,
         wire: WIRE_SYSTEMONE,
         needs_wire: false,
         needs_model: true,
@@ -353,6 +590,7 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
                 id_field: Some("name"),
                 filter: None,
                 route_field: None,
+                facts: &[],
             },
             fixture: "tests/fixtures/typesafe-openapi.json",
         }),
@@ -360,6 +598,82 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         fallback_source: Some("https://api.typesafe.ai/openapi.json"),
         logo: None,
         docs: "https://api.typesafe.ai/openapi.json",
+        builtin: false,
+    },
+    // LM Studio's local server (0.4 and later). Its `/api/v1/models` lists
+    // every model with a `type` of "llm", "embedding" or "decision", keyed by
+    // `key`. DOCS-SOURCED: its documented example lists no decision model, and
+    // no reply was observed.
+    DecideProviderMeta {
+        id: "lmstudio",
+        label: "LM Studio",
+        sub: "System One · local server",
+        country: "your hardware",
+        hosting: Hosting::SelfHosted,
+        base: None,
+        default_url: Some("http://localhost:1234"),
+        key: KeyNeed::Optional,
+        borrow_slugs: &[],
+        borrow_by_origin: true,
+        wire: WIRE_SYSTEMONE,
+        needs_wire: false,
+        needs_model: true,
+        path: "/v1/systemone",
+        catalog: Some(CatalogSpec {
+            url: CatalogUrl::Relative("/api/v1/models"),
+            auth: CatalogAuth::Public,
+            read: CatalogRead::List {
+                container: Container::Models,
+                id_field: Some("key"),
+                filter: Some(CatalogFilter::FieldEq("type", "decision")),
+                route_field: None,
+                facts: &[],
+            },
+            fixture: "tests/fixtures/catalog/lmstudio-models.json",
+        }),
+        fallback_models: &[],
+        fallback_source: None,
+        logo: None,
+        docs: "https://lmstudio.ai/docs/developer/jev-compat/systemone",
+        builtin: false,
+    },
+    // Ollama, on your hardware or at ollama.com (0.35 and later locally).
+    // `/api/tags` lists the server's models; ollama.com's — the only reply
+    // observed — marks a decision model with "decision" in `capabilities`.
+    // Ollama's OpenAPI documents no `capabilities` on a local server's tags,
+    // and no local reply was captured: a list carrying no marker at all is
+    // listed whole, with a caveat saying so, rather than filtered to nothing.
+    DecideProviderMeta {
+        id: "ollama",
+        label: "Ollama",
+        sub: "System One · your hardware or ollama.com",
+        country: "your hardware, or Ollama's cloud",
+        hosting: Hosting::Inferred,
+        base: None,
+        default_url: Some("http://localhost:11434"),
+        key: KeyNeed::Optional,
+        borrow_slugs: &[],
+        borrow_by_origin: true,
+        wire: WIRE_SYSTEMONE,
+        needs_wire: false,
+        needs_model: true,
+        path: "/v1/systemone",
+        catalog: Some(CatalogSpec {
+            url: CatalogUrl::Relative("/api/tags"),
+            auth: CatalogAuth::Public,
+            read: CatalogRead::List {
+                container: Container::Models,
+                id_field: Some("name"),
+                filter: Some(CatalogFilter::ArrayContains("capabilities", "decision")),
+                route_field: None,
+                facts: &[],
+            },
+            fixture: "tests/fixtures/catalog/ollama-cloud-tags.json",
+        }),
+        fallback_models: &[],
+        fallback_source: None,
+        logo: Some("ollama"),
+        docs: "https://docs.ollama.com/capabilities/decision",
         builtin: false,
     },
     // A classifier behind Hugging Face's Text Embeddings Inference — the
@@ -376,8 +690,7 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         default_url: None,
         key: KeyNeed::Optional,
         borrow_slugs: &[],
-        borrow_hosts: &[],
-        borrow_by_url: true,
+        borrow_by_origin: true,
         wire: WIRE_PREDICT,
         needs_wire: false,
         needs_model: false,
@@ -394,6 +707,44 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         docs: "https://huggingface.github.io/text-embeddings-inference/openapi.json",
         builtin: false,
     },
+    // vLLM's OpenAI-compatible server, whose `/v1/systemone` answers on a
+    // generation model. `/v1/models` lists what the server was started with,
+    // in OpenAI's list format, and nothing marks a decision model — any
+    // model it serves can be asked. DOCS-SOURCED: vLLM documents the format
+    // as OpenAI's and shows no reply of its own.
+    DecideProviderMeta {
+        id: "vllm",
+        label: "vLLM",
+        sub: "System One · your server",
+        country: "wherever you run it",
+        hosting: Hosting::Inferred,
+        base: None,
+        default_url: Some("http://localhost:8000"),
+        key: KeyNeed::Optional,
+        borrow_slugs: &[],
+        borrow_by_origin: true,
+        wire: WIRE_SYSTEMONE,
+        needs_wire: false,
+        needs_model: true,
+        path: "/v1/systemone",
+        catalog: Some(CatalogSpec {
+            url: CatalogUrl::Relative("/v1/models"),
+            auth: CatalogAuth::Public,
+            read: CatalogRead::List {
+                container: Container::Data,
+                id_field: Some("id"),
+                filter: None,
+                route_field: None,
+                facts: &[],
+            },
+            fixture: "tests/fixtures/catalog/vllm-models.json",
+        }),
+        fallback_models: &[],
+        fallback_source: None,
+        logo: Some("vllm"),
+        docs: "https://docs.vllm.ai/en/latest/models/structured_decisions_models/",
+        builtin: false,
+    },
     // The entry that makes the registry open. What it can answer is the sheet
     // of the wire it is declared to speak, and its catalog is whichever
     // documented reader for that wire answers (`catalog::custom_specs`).
@@ -407,8 +758,7 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         default_url: None,
         key: KeyNeed::Optional,
         borrow_slugs: &[],
-        borrow_hosts: &[],
-        borrow_by_url: true,
+        borrow_by_origin: true,
         wire: WIRE_SYSTEMONE,
         needs_wire: true,
         needs_model: false,
@@ -434,8 +784,7 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         default_url: None,
         key: KeyNeed::None,
         borrow_slugs: &[],
-        borrow_hosts: &[],
-        borrow_by_url: false,
+        borrow_by_origin: false,
         wire: WIRE_CHAT,
         needs_wire: false,
         needs_model: true,
@@ -481,7 +830,10 @@ pub fn presets_public() -> Vec<Value> {
                     CatalogRead::List { .. } => "list",
                     CatalogRead::TeiInfo => "info",
                 };
-                json!({ "url": url, "auth": c.auth, "kind": kind })
+                // Whether the reader was pinned against a reply a host
+                // served, or only against the vendor's documentation of one.
+                let observed = crate::sources::source_of(c.fixture).is_some_and(|s| s.observed);
+                json!({ "url": url, "auth": c.auth, "kind": kind, "observed": observed })
             });
             let path = if p.path.is_empty() {
                 wire_path(p.wire)
@@ -1456,6 +1808,214 @@ mod tests {
     }
 
     #[test]
+    fn every_documented_id_is_named_on_the_page_it_cites_and_that_page_is_committed() {
+        // A FALLBACK LIST IS NOT OUR LIST: each id is one the cited page
+        // itself names, and the page is a fixture, so a re-capture that drops
+        // an id fails here.
+        for p in DECIDE_PROVIDERS
+            .iter()
+            .filter(|p| !p.fallback_models.is_empty())
+        {
+            let cited = p.fallback_source.expect("a page");
+            let row = crate::sources::SOURCES
+                .iter()
+                .find(|s| s.url == cited || s.url == format!("{cited}.md"))
+                .unwrap_or_else(|| panic!("{}: {cited} is not committed", p.id));
+            let page = crate::sources::tests::fixture_text(row.fixture);
+            for id in p.fallback_models {
+                assert!(
+                    page.contains(&format!("`{id}`")) || page.contains(&format!("\"{id}\"")),
+                    "{}: {id} is not named on {cited}",
+                    p.id
+                );
+            }
+        }
+    }
+
+    /// One router preset, as pinned: its hosting, its fixed base or the
+    /// prefill for the operator's URL, its route, its key and borrow rule, its
+    /// catalog (URL, auth, and whether a host's reply was observed), and its
+    /// documented ids.
+    struct Pinned {
+        id: &'static str,
+        hosting: Hosting,
+        base: Option<&'static str>,
+        default_url: Option<&'static str>,
+        path: &'static str,
+        key: KeyNeed,
+        slugs: &'static [&'static str],
+        catalog: Option<(&'static str, CatalogAuth, bool)>,
+        fallback: &'static [&'static str],
+    }
+
+    #[test]
+    fn every_router_preset_states_its_base_route_borrow_rule_and_catalog() {
+        // EVERY ONE OF THE NINE, field for field. A catalog that is only
+        // documented (no host's reply observed) says so: `observed` false.
+        let all = [
+            Pinned {
+                id: "openrouter",
+                hosting: Hosting::Cloud,
+                base: Some("https://openrouter.ai"),
+                default_url: None,
+                path: "/api/v1/systemone",
+                key: KeyNeed::Required,
+                slugs: &["openrouter"],
+                catalog: Some((
+                    "/api/v1/models?output_modalities=decisions",
+                    CatalogAuth::Public,
+                    true,
+                )),
+                fallback: &[],
+            },
+            Pinned {
+                id: "requesty",
+                hosting: Hosting::Cloud,
+                base: Some("https://router.requesty.ai"),
+                default_url: None,
+                path: "/v1/systemone",
+                key: KeyNeed::Required,
+                slugs: &[],
+                catalog: Some(("/v1/models/decision", CatalogAuth::Public, true)),
+                fallback: &[],
+            },
+            Pinned {
+                id: "deepinfra",
+                hosting: Hosting::Cloud,
+                base: Some("https://api.deepinfra.com"),
+                default_url: None,
+                path: "/v1/systemone",
+                key: KeyNeed::Required,
+                slugs: &[],
+                catalog: Some(("/models/list", CatalogAuth::Public, true)),
+                fallback: &[],
+            },
+            Pinned {
+                id: "fireworks",
+                hosting: Hosting::Cloud,
+                base: Some("https://api.fireworks.ai/inference"),
+                default_url: None,
+                path: "/v1/systemone",
+                key: KeyNeed::Required,
+                slugs: &[],
+                catalog: None,
+                fallback: &["accounts/fireworks/models/rune"],
+            },
+            Pinned {
+                id: "baseten",
+                hosting: Hosting::Cloud,
+                base: Some("https://inference.baseten.co"),
+                default_url: None,
+                path: "/v1/systemone",
+                key: KeyNeed::Required,
+                slugs: &[],
+                catalog: Some(("/v1/models", CatalogAuth::WithKey, false)),
+                fallback: &[
+                    "decision-models/baseten-bison-latest",
+                    "decision-models/baseten-groundhog-latest",
+                    "decision-models/baseten-elephant-9b-latest",
+                    "decision-models/baseten-mammoth-27b-latest",
+                    "decision-models/baseten-joey-2b-latest",
+                ],
+            },
+            Pinned {
+                id: "perplexity",
+                hosting: Hosting::Cloud,
+                base: Some("https://api.perplexity.ai"),
+                default_url: None,
+                path: "/v1/decisions",
+                key: KeyNeed::Required,
+                slugs: &[],
+                catalog: None,
+                fallback: &["pplx-decider-v1.3", "pplx-decider-flash-v1.3"],
+            },
+            Pinned {
+                id: "ollama",
+                hosting: Hosting::Inferred,
+                base: None,
+                default_url: Some("http://localhost:11434"),
+                path: "/v1/systemone",
+                key: KeyNeed::Optional,
+                slugs: &[],
+                catalog: Some(("/api/tags", CatalogAuth::Public, true)),
+                fallback: &[],
+            },
+            Pinned {
+                id: "lmstudio",
+                hosting: Hosting::SelfHosted,
+                base: None,
+                default_url: Some("http://localhost:1234"),
+                path: "/v1/systemone",
+                key: KeyNeed::Optional,
+                slugs: &[],
+                catalog: Some(("/api/v1/models", CatalogAuth::Public, false)),
+                fallback: &[],
+            },
+            Pinned {
+                id: "vllm",
+                hosting: Hosting::Inferred,
+                base: None,
+                default_url: Some("http://localhost:8000"),
+                path: "/v1/systemone",
+                key: KeyNeed::Optional,
+                slugs: &[],
+                catalog: Some(("/v1/models", CatalogAuth::Public, false)),
+                fallback: &[],
+            },
+        ];
+        let public = presets_public();
+        for want in &all {
+            let p = meta_of(want.id).unwrap_or_else(|| panic!("{} is a preset", want.id));
+            assert_eq!(p.hosting, want.hosting, "{}", want.id);
+            assert_eq!(p.base, want.base, "{}", want.id);
+            assert_eq!(p.default_url, want.default_url, "{}", want.id);
+            assert_eq!(p.needs_url(), want.base.is_none(), "{}", want.id);
+            assert_eq!(p.path, want.path, "{}", want.id);
+            assert_eq!(p.wire, WIRE_SYSTEMONE, "{}", want.id);
+            assert!(!p.needs_wire && p.needs_model && !p.builtin, "{}", want.id);
+            assert_eq!(p.key, want.key, "{}", want.id);
+            // Borrowing: the named slugs, and by origin — never a hostname.
+            assert_eq!(p.borrow_slugs, want.slugs, "{}", want.id);
+            assert!(p.borrow_by_origin, "{}", want.id);
+            let got = p.catalog.map(|c| {
+                let url = match c.url {
+                    CatalogUrl::Relative(u) | CatalogUrl::Absolute(u) => u,
+                };
+                let observed = crate::sources::source_of(c.fixture)
+                    .unwrap_or_else(|| panic!("{}: {} has no source row", want.id, c.fixture))
+                    .observed;
+                (url, c.auth, observed)
+            });
+            assert_eq!(got, want.catalog, "{}", want.id);
+            assert_eq!(p.fallback_models, want.fallback, "{}", want.id);
+            // The admin GET says the same, docs-sourced catalogs included.
+            let shown = public.iter().find(|v| v["id"] == want.id).expect("listed");
+            assert_eq!(shown["path"], json!(want.path), "{}", want.id);
+            assert_eq!(shown["borrows"], json!(true), "{}", want.id);
+            assert_eq!(
+                shown["catalog"]["observed"],
+                want.catalog.map_or(Value::Null, |c| json!(c.2)),
+                "{}",
+                want.id
+            );
+        }
+        // Only OpenRouter's catalog states a route per model, and only
+        // OpenRouter's keeps a row by it.
+        for p in DECIDE_PROVIDERS {
+            let (route, by_route) = match p.catalog.map(|c| c.read) {
+                Some(CatalogRead::List {
+                    route_field,
+                    filter,
+                    ..
+                }) => (route_field, filter == Some(CatalogFilter::RouteStated)),
+                _ => (None, false),
+            };
+            assert_eq!(route.is_some(), p.id == "openrouter", "{}", p.id);
+            assert_eq!(by_route, p.id == "openrouter", "{}", p.id);
+        }
+    }
+
+    #[test]
     fn every_dispatchable_preset_speaks_a_known_wire_that_serves_something() {
         for p in DECIDE_PROVIDERS.iter().filter(|p| p.id != "off") {
             assert!(ALL_WIRES.contains(&p.wire), "{} speaks {}", p.id, p.wire);
@@ -1465,7 +2025,23 @@ mod tests {
         assert!(meta_of("").is_none());
         assert!(meta_of("jev").is_none(), "v1 ids are not presets");
         assert!(meta_of("typesafe").is_some());
-        assert_eq!(addable_presets(), vec!["typesafe", "tei", "custom"]);
+        assert_eq!(
+            addable_presets(),
+            vec![
+                "baseten",
+                "deepinfra",
+                "fireworks",
+                "openrouter",
+                "perplexity",
+                "requesty",
+                "typesafe",
+                "lmstudio",
+                "ollama",
+                "tei",
+                "vllm",
+                "custom"
+            ]
+        );
     }
 
     #[test]

@@ -1112,3 +1112,179 @@ async fn a_test_whose_client_goes_away_still_keeps_its_result() {
     assert_eq!(kept["state"], json!("done"), "{kept}");
     assert_eq!(kept["ok"], json!(true), "{kept}");
 }
+
+#[tokio::test]
+#[ignore = "needs a live dev database and redis (source ui/.env)"]
+async fn every_router_preset_is_added_through_the_route_borrowing_the_key_at_its_own_origin() {
+    let _serial = SERIAL.lock().await;
+    let state = live_app_state().await;
+    let pg = state.pg.clone();
+    let saved = snapshot(&pg).await;
+    cleanup(&pg).await;
+    talaria_settings::set_setting(
+        &pg,
+        "decide_config",
+        &json!({"v": 2, "hosts": {}, "use": null}),
+    )
+    .await
+    .unwrap();
+    let cookie = minted_admin(&state).await;
+    let si = stand_in().await;
+
+    // Each cloud provider as the Language models page adds it — DeepInfra,
+    // Fireworks and Perplexity as custom endpoints with a base URL. NOTHING IS
+    // SENT TO THESE ADDRESSES: adding a host and reading the page dial
+    // nothing, and no host here is picked or tested.
+    let key = "lent-key-for-the-router-presets-0123456789";
+    let mut lenders = Vec::new();
+    for (preset, provider, base) in [
+        ("openrouter", "openrouter", "https://openrouter.ai/api/v1"),
+        ("requesty", "custom", "https://router.requesty.ai/v1"),
+        ("deepinfra", "custom", "https://api.deepinfra.com/v1/openai"),
+        (
+            "fireworks",
+            "custom",
+            "https://api.fireworks.ai/inference/v1",
+        ),
+        ("baseten", "custom", "https://inference.baseten.co/v1"),
+        ("perplexity", "custom", "https://api.perplexity.ai"),
+    ] {
+        let (id, _) = endpoint(&state, provider, base, &[], key, json!({})).await;
+        lenders.push((preset, id));
+    }
+    let mut added = Vec::new();
+    for (preset, ep) in &lenders {
+        let id = add_host(
+            &state,
+            &cookie,
+            json!({"preset": preset, "label": label(), "keyFrom": ep}),
+        )
+        .await;
+        added.push((preset.to_string(), id));
+    }
+    // The three that run where they are put, at the stand-in, each borrowing
+    // the key of an endpoint at that same origin.
+    let (local, _) = endpoint(
+        &state,
+        "custom",
+        &format!("{}/v1", si.base),
+        &[],
+        key,
+        json!({}),
+    )
+    .await;
+    for preset in ["ollama", "lmstudio", "vllm"] {
+        let id = add_host(
+            &state,
+            &cookie,
+            json!({"preset": preset, "label": label(), "url": si.base, "keyFrom": local}),
+        )
+        .await;
+        added.push((preset.to_string(), id));
+    }
+    let mut views = Vec::new();
+    for (preset, id) in &added {
+        views.push((preset.clone(), host_view(&state, &cookie, id).await));
+    }
+    // Perplexity's endpoint is at another origin than DeepInfra's host.
+    let (refused_status, refused) = admin(
+        &state,
+        &cookie,
+        "POST",
+        "/api/admin/decide/hosts",
+        Some(json!({"preset": "deepinfra", "label": label(), "keyFrom": lenders[5].1})),
+    )
+    .await;
+    // The vLLM host's catalog at the stand-in, which answers every GET 404:
+    // the note quotes the body and keeps the next step.
+    let vllm = added
+        .iter()
+        .find(|(p, _)| p == "vllm")
+        .map(|(_, id)| id.clone())
+        .expect("the vLLM host");
+    let (models_status, models) = admin(
+        &state,
+        &cookie,
+        "GET",
+        &format!("/api/admin/decide/hosts/{vllm}/models?refresh=1"),
+        None,
+    )
+    .await;
+    // The catalog cache write is spawned: let it land before the row goes back.
+    for _ in 0..50 {
+        let cached = talaria_settings::try_get_setting(&pg, "decide_catalog")
+            .await
+            .unwrap()
+            .unwrap_or(Value::Null);
+        if cached.get(vllm.as_str()).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    restore(&pg, saved).await;
+    cleanup(&pg).await;
+
+    assert_eq!(views.len(), 9, "every router preset");
+    for (preset, v) in &views {
+        assert_eq!(v["preset"], json!(preset), "{v}");
+        assert_eq!(
+            v["status"]["word"],
+            json!("Key from Language models"),
+            "{preset}: {v}"
+        );
+        assert_eq!(v["keyFrom"]["lends"], json!(true), "{preset}: {v}");
+        assert_eq!(v["hasKey"], json!(false), "{preset}: no key of its own");
+    }
+    let route = |p: &str| {
+        views
+            .iter()
+            .find(|(q, _)| q == p)
+            .map(|(_, v)| v["route"].clone())
+            .unwrap_or(Value::Null)
+    };
+    for (preset, want) in [
+        (
+            "openrouter",
+            "https://openrouter.ai/api/v1/systemone".to_string(),
+        ),
+        (
+            "requesty",
+            "https://router.requesty.ai/v1/systemone".to_string(),
+        ),
+        (
+            "deepinfra",
+            "https://api.deepinfra.com/v1/systemone".to_string(),
+        ),
+        (
+            "fireworks",
+            "https://api.fireworks.ai/inference/v1/systemone".to_string(),
+        ),
+        (
+            "baseten",
+            "https://inference.baseten.co/v1/systemone".to_string(),
+        ),
+        (
+            "perplexity",
+            "https://api.perplexity.ai/v1/decisions".to_string(),
+        ),
+        ("ollama", format!("{}/v1/systemone", si.base)),
+        ("lmstudio", format!("{}/v1/systemone", si.base)),
+        ("vllm", format!("{}/v1/systemone", si.base)),
+    ] {
+        assert_eq!(route(preset), json!(want), "{preset}");
+    }
+    assert_eq!(refused_status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(
+        refused.to_string().contains("does not point at this host"),
+        "{refused}"
+    );
+    assert_eq!(models_status, StatusCode::OK, "{models}");
+    let note = models["note"].as_str().expect("a note");
+    assert!(note.starts_with("The provider refused (404): "), "{note}");
+    assert!(
+        note.ends_with(
+            "this host publishes no model catalog at that path; type model ids from its docs."
+        ),
+        "{note}"
+    );
+}

@@ -476,6 +476,72 @@ mod tests {
     }
 
     #[test]
+    fn a_router_preset_borrows_from_its_language_models_row_by_origin_and_from_no_other() {
+        // DeepInfra, Fireworks and Perplexity are added on Language models as
+        // CUSTOM endpoints with a base URL (ui/src/lib/models.ts), OpenRouter
+        // by its slug with none: each lends its key to the decision preset at
+        // its own origin, and every other endpoint is refused with the
+        // sentence.
+        let eps = [
+            ep("di", "custom", Some("https://api.deepinfra.com/v1/openai")),
+            ep(
+                "fw",
+                "custom",
+                Some("https://api.fireworks.ai/inference/v1"),
+            ),
+            ep("px", "custom", Some("https://api.perplexity.ai")),
+            ep("or", "openrouter", None),
+        ];
+        for (preset, lender) in [
+            ("deepinfra", "di"),
+            ("fireworks", "fw"),
+            ("perplexity", "px"),
+            ("openrouter", "or"),
+        ] {
+            let meta = meta_of(preset).unwrap();
+            for e in &eps {
+                let made = new_host(
+                    meta,
+                    "H".into(),
+                    None,
+                    None,
+                    None,
+                    false,
+                    Some(e.id.clone()),
+                    &eps,
+                );
+                if e.id == lender {
+                    let host = made.unwrap_or_else(|err| panic!("{preset}: {err}"));
+                    assert_eq!(host.key_from.as_deref(), Some(lender));
+                } else {
+                    let err = made.expect_err(preset);
+                    assert!(
+                        err.contains("does not point at this host"),
+                        "{preset}: {err}"
+                    );
+                }
+            }
+        }
+        // A fixed-base preset takes no URL, so a borrow cannot be steered by
+        // one.
+        let deepinfra = meta_of("deepinfra").unwrap();
+        assert!(
+            new_host(
+                deepinfra,
+                "D".into(),
+                Some("https://evil.example".into()),
+                None,
+                None,
+                false,
+                Some("di".into()),
+                &eps
+            )
+            .expect_err("fixed")
+            .contains("fixed")
+        );
+    }
+
+    #[test]
     fn a_path_id_is_a_slug_or_the_built_in_host_and_nothing_else() {
         for ok in ["typesafe", "lab-ollama", BUILTIN_HOST] {
             assert_eq!(path_host(ok), Some(ok));

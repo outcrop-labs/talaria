@@ -1,0 +1,1006 @@
+> ## Documentation Index
+> Fetch the complete documentation index at: https://docs.perplexity.ai/llms.txt
+> Use this file to discover all available pages before exploring further.
+
+# Answer questions
+
+> Evaluate one or more named questions against the content in `state`. Mix `noul`, `choice`, `score`, and `locate` questions in one request; the response returns one answer per question under the same name, plus the model name and token usage. Set `model` to `pplx-decider-v1.3`, `pplx-decider-flash-v1.3`, `pplx-decider-v1.2` or `pplx-decider-flash-v1.2`, or to the alias `pplx-decider-latest` or `pplx-decider-flash-latest`; a missing or unknown model returns `400`. Set `mode` to `web_grounding` to fetch a URL-only state and search the web before the model answers. Each search or successful URL fetch is billed. Send the key as `Authorization: Bearer <key>`; an `x-api-key` header is not read and returns `401`.
+
+
+
+## OpenAPI
+
+````yaml post /v1/decisions
+openapi: 3.1.0
+info:
+  title: Perplexity AI API
+  description: Perplexity AI API
+  version: 1.0.0
+servers:
+  - url: https://api.perplexity.ai
+    description: Perplexity AI API
+security: []
+paths:
+  /v1/decisions:
+    post:
+      summary: Answer questions
+      description: >-
+        Evaluate one or more named questions against the content in `state`. Mix
+        `noul`, `choice`, `score`, and `locate` questions in one request; the
+        response returns one answer per question under the same name, plus the
+        model name and token usage. Set `model` to `pplx-decider-v1.3`,
+        `pplx-decider-flash-v1.3`, `pplx-decider-v1.2` or
+        `pplx-decider-flash-v1.2`, or to the alias `pplx-decider-latest` or
+        `pplx-decider-flash-latest`; a missing or unknown model returns `400`.
+        Set `mode` to `web_grounding` to fetch a URL-only state and search the
+        web before the model answers. Each search or successful URL fetch is
+        billed. Send the key as `Authorization: Bearer <key>`; an `x-api-key`
+        header is not read and returns `401`.
+      operationId: decisions_v1_decisions_post
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecisionsRequest'
+            examples:
+              mixed-questions:
+                summary: Three question types about one product review
+                value:
+                  model: pplx-decider-latest
+                  state:
+                    title: Battery died after two weeks
+                    review: >-
+                      The headphones sound great, but the battery stopped
+                      charging after two weeks.
+                  questions:
+                    defect:
+                      type: noul
+                      instructions: Does the review report a product defect?
+                    sentiment:
+                      type: choice
+                      instructions: What is the overall sentiment of the review?
+                      criteria:
+                        positive: Mostly satisfied
+                        mixed: Praise and complaints in one review
+                        negative: Mostly dissatisfied
+                    severity:
+                      type: score
+                      instructions: How severe is the reported problem?
+                      criteria:
+                        - Cosmetic
+                        - Inconvenient
+                        - Product unusable
+      responses:
+        '200':
+          headers:
+            x-request-id:
+              $ref: '#/components/headers/x-request-id'
+            x-ratelimit-limit:
+              $ref: '#/components/headers/x-ratelimit-limit'
+            x-ratelimit-remaining:
+              $ref: '#/components/headers/x-ratelimit-remaining'
+            x-ratelimit-used:
+              $ref: '#/components/headers/x-ratelimit-used'
+            x-ratelimit-reset:
+              $ref: '#/components/headers/x-ratelimit-reset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionsResponse'
+              examples:
+                answers:
+                  summary: One answer per question, typed like its question
+                  value:
+                    model: pplx-decider-latest
+                    answers:
+                      defect:
+                        type: noul
+                        noul: 0.9424522889347015
+                      sentiment:
+                        type: choice
+                        choice: mixed
+                        confidence: 0.9255246944002182
+                        probabilities:
+                          positive: 0.020649883775315993
+                          mixed: 0.9503497962668123
+                          negative: 0.02900031995787183
+                      severity:
+                        type: score
+                        score: 1.7838686319784252
+                        confidence: 0.7838686319784252
+                        legend:
+                          '0': Cosmetic
+                          '1': Inconvenient
+                          '2': Product unusable
+                        probabilities:
+                          '0': 0.008423954913615923
+                          '1': 0.199283458194343
+                          '2': 0.7922925868920411
+                    usage:
+                      input_tokens: 367
+                      output_tokens: 3
+          description: One answer per question, under the question's name.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+        '502':
+          $ref: '#/components/responses/BadGateway'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '504':
+          $ref: '#/components/responses/GatewayTimeout'
+      security:
+        - HTTPBearer: []
+components:
+  schemas:
+    DecisionsRequest:
+      type: object
+      title: DecisionsRequest
+      properties:
+        model:
+          type: string
+          title: Model
+          description: >-
+            The decision model: `pplx-decider-v1.3` (27B, $0.02 per million
+            input tokens), `pplx-decider-flash-v1.3` (4B, $0.01 per million
+            input tokens), `pplx-decider-v1.2` (27B, $0.02 per million input
+            tokens) or `pplx-decider-flash-v1.2` (4B, $0.01 per million input
+            tokens). The aliases `pplx-decider-latest` and
+            `perplexity/pplx-decider-latest` select `pplx-decider-v1.3`, and
+            `pplx-decider-flash-latest` and
+            `perplexity/pplx-decider-flash-latest` select
+            `pplx-decider-flash-v1.3`; an alias can move to a newer model over
+            time. `pplx-decider-v1-27b` (27B, $0.02 per million input tokens)
+            remains accepted, and `pplx-decider-v1.1-27b` is an alias of it.
+            Only the v1.3 models, by name or through the `-latest` aliases,
+            serve `locate` questions. A missing or unknown model returns `400`.
+          example: pplx-decider-latest
+        state:
+          anyOf:
+            - type: string
+            - type: object
+              additionalProperties: true
+            - type: array
+              items: {}
+          title: State
+          description: >-
+            The content every question in the request refers to: a string, an
+            object, or an array. Images can appear anywhere in `state` as
+            OpenAI-style `image_url` parts with base64 PNG, JPEG, or WebP data
+            URLs and are read in place. Up to 8 images per question. With `mode:
+            "web_grounding"`, a single page URL is fetched and replaced with its
+            text before web search.
+          example: >-
+            The headphones sound great, but the battery stopped charging after
+            two weeks.
+        questions:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/Question'
+          minProperties: 1
+          title: Questions
+          description: >-
+            Questions keyed by a non-empty name you choose. The response uses
+            the same names. At least one question. With `mode` `web_grounding`,
+            at most 100; more returns `400` with `param` `questions`.
+          example:
+            defect:
+              type: noul
+              instructions: Does the review report a product defect?
+        mode:
+          type: string
+          enum:
+            - web_grounding
+          title: Mode
+          description: >-
+            Set to `web_grounding` to search the web before the model answers.
+            For a URL-only state, the API first fetches the page and replaces
+            the URL with its text. It then runs one Fast Search per question, up
+            to 100 questions, and adds the top results to `state`. The response
+            lists search evidence in `search_results` and fetched page text in
+            `fetched_results`. If no search returns a result, the model answers
+            from `state`, including any fetched text. Each search costs $0.001
+            and each successful URL fetch costs $0.0005; fetched text and search
+            evidence count as input tokens. Any other mode value, including an
+            empty string or `null`, returns `400`. See [Web
+            grounding](/docs/decisions/decisions#web-grounding).
+        max_staleness:
+          type: integer
+          minimum: 0
+          title: Max Staleness
+          description: >-
+            Accepted but currently ignored: it does not check the age of a
+            fetched page or trigger a crawl. A non-negative integer is accepted,
+            so existing requests that send it keep working.
+          example: 86400
+          format: int64
+      required:
+        - model
+        - state
+        - questions
+      description: >-
+        The content to evaluate and the named questions to ask about it. `mode`
+        is optional; `max_staleness` is accepted and ignored. An unknown
+        top-level field returns `400`. The `state` plus any one question must
+        stay under 256K input tokens; questions that do not fit together are
+        answered in groups, and each group counts the `state` again. The body
+        must stay under 32 MiB.
+      additionalProperties: false
+    DecisionsResponse:
+      type: object
+      title: DecisionsResponse
+      properties:
+        model:
+          type: string
+          title: Model
+          description: The model name you sent, echoed back.
+          example: pplx-decider-latest
+        answers:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/Answer'
+          minProperties: 1
+          title: Answers
+          description: One answer per question, under the question's name.
+          example:
+            defect:
+              type: noul
+              noul: 0.9424522889347015
+        usage:
+          allOf:
+            - $ref: '#/components/schemas/Usage'
+          description: Token counts for this request.
+          example:
+            input_tokens: 367
+            output_tokens: 3
+        search_results:
+          type: array
+          maxItems: 100
+          items:
+            $ref: '#/components/schemas/DecisionSearchResult'
+          title: Search Results
+          description: >-
+            Only with `mode` `web_grounding`: the web results added to `state`
+            as evidence, one per URL, ordered by rank: the top result of each
+            query, then the second of each, and so on. `[]` when no search
+            evidence was added. Absent without `mode`. `usage.input_tokens`
+            includes them.
+        fetched_results:
+          type: array
+          maxItems: 1
+          items:
+            $ref: '#/components/schemas/DecisionFetchedResult'
+          title: Fetched Results
+          description: >-
+            The page text that replaced a URL-only state before web search,
+            returned with `mode: "web_grounding"`. Absent when no usable page
+            text was fetched. `usage.input_tokens` includes the fetched text.
+      required:
+        - model
+        - answers
+        - usage
+      description: >-
+        Answers keyed by question name, plus the model that answered and token
+        usage.
+    Question:
+      oneOf:
+        - $ref: '#/components/schemas/NoulQuestion'
+        - $ref: '#/components/schemas/ChoiceQuestion'
+        - $ref: '#/components/schemas/ScoreQuestion'
+        - $ref: '#/components/schemas/LocateQuestion'
+      discriminator:
+        propertyName: type
+        mapping:
+          choice: '#/components/schemas/ChoiceQuestion'
+          noul: '#/components/schemas/NoulQuestion'
+          score: '#/components/schemas/ScoreQuestion'
+          locate: '#/components/schemas/LocateQuestion'
+      description: A named question about `state`. Discriminated by `type`.
+    Answer:
+      oneOf:
+        - $ref: '#/components/schemas/NoulAnswer'
+        - $ref: '#/components/schemas/ScoreAnswer'
+        - $ref: '#/components/schemas/ChoiceAnswer'
+        - $ref: '#/components/schemas/LocateAnswer'
+      discriminator:
+        propertyName: type
+        mapping:
+          choice: '#/components/schemas/ChoiceAnswer'
+          noul: '#/components/schemas/NoulAnswer'
+          score: '#/components/schemas/ScoreAnswer'
+          locate: '#/components/schemas/LocateAnswer'
+      description: One answer. Its `type` matches the question's `type`.
+    Usage:
+      type: object
+      title: Usage
+      properties:
+        input_tokens:
+          type: integer
+          title: Input Tokens
+          description: Input tokens processed for the request.
+          example: 367
+        output_tokens:
+          type: integer
+          title: Output Tokens
+          description: Output tokens generated for the answers.
+          example: 3
+        tool_calls_details:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/DecisionToolCallDetails'
+          title: Tool Calls Details
+          description: >-
+            Only with `mode: "web_grounding"`: billable grounding operations
+            keyed by tool name. `search_web.invocation` counts the distinct
+            searches that returned, including searches with no results.
+            `fetch_url.invocation` counts the URL fetches that returned,
+            including fetches with no page text. Failed, timed-out, and
+            unstarted operations are not counted, and a tool with no billable
+            operations is omitted. The object is omitted when no tool has a
+            billable operation, and without `mode`. Counts are not charges.
+          example:
+            search_web:
+              invocation: 1
+      required:
+        - input_tokens
+        - output_tokens
+      description: >-
+        Token counts for the request and, with `mode: "web_grounding"`, billable
+        grounding operations. Input tokens are billed per million at the rate of
+        the selected model: $0.02 for `pplx-decider-v1.3` and
+        `pplx-decider-v1.2`, and $0.01 for `pplx-decider-flash-v1.3` and
+        `pplx-decider-flash-v1.2`. Output tokens are free.
+    DecisionSearchResult:
+      type: object
+      title: DecisionSearchResult
+      properties:
+        title:
+          type: string
+          title: Title
+          description: The page title, up to 300 characters.
+        url:
+          type: string
+          title: URL
+          description: The page URL, normalized. Each URL appears once in `search_results`.
+        snippet:
+          type: string
+          title: Snippet
+          description: >-
+            Page text, up to 2,000 characters per snippet. When several searches
+            return the same URL, their snippets are joined by a `---` line.
+        date:
+          type: string
+          title: Date
+          description: Publication date, `YYYY-MM-DD`. Absent when unknown.
+        last_updated:
+          type: string
+          title: Last Updated
+          description: Last update date, `YYYY-MM-DD`. Absent when unknown.
+      required:
+        - title
+        - url
+        - snippet
+      description: >-
+        One web result added to `state` as evidence. Same fields as a Search API
+        (`/search`) result.
+    DecisionFetchedResult:
+      type: object
+      title: DecisionFetchedResult
+      properties:
+        title:
+          type: string
+          title: Title
+          description: The fetched page title, up to 300 characters.
+        url:
+          type: string
+          format: uri
+          title: URL
+          description: The fetched page URL, normalized.
+        snippet:
+          type: string
+          maxLength: 40000
+          title: Snippet
+          description: >-
+            The page text that replaced the URL in state, up to 40,000
+            characters.
+      required:
+        - title
+        - url
+        - snippet
+      description: One fetched page used to replace URL-only state text before web search.
+    ErrorResponse:
+      type: object
+      title: ErrorResponse
+      properties:
+        error:
+          $ref: '#/components/schemas/Error'
+      required:
+        - error
+      description: The body of an error response.
+    NoulQuestion:
+      type: object
+      title: NoulQuestion
+      properties:
+        type:
+          type: string
+          enum:
+            - noul
+          title: Type
+          description: Always `noul`.
+          example: noul
+        instructions:
+          anyOf:
+            - type: string
+            - type: object
+              additionalProperties: true
+            - type: array
+              items: {}
+            - type: 'null'
+          title: Instructions
+          description: >-
+            The question to answer or the statement to check. Required unless
+            `criteria` is set.
+          example: Does the review report a product defect?
+        criteria:
+          allOf:
+            - $ref: '#/components/schemas/NoulCriteria'
+          description: >-
+            Optional definitions of yes and no. Required unless `instructions`
+            is set.
+          example:
+            'true': Something is broken or not working.
+            'false': Normal wear or personal preference.
+      required:
+        - type
+      description: >-
+        A yes/no question, or a statement to check, answered with the
+        probability of yes or true.
+    ChoiceQuestion:
+      type: object
+      title: ChoiceQuestion
+      properties:
+        type:
+          type: string
+          enum:
+            - choice
+          title: Type
+          description: Always `choice`.
+          example: choice
+        instructions:
+          anyOf:
+            - type: string
+            - type: object
+              additionalProperties: true
+            - type: array
+              items: {}
+            - type: 'null'
+          title: Instructions
+          description: What to decide when choosing between the options.
+          example: What is the overall sentiment of the review?
+        criteria:
+          type: object
+          additionalProperties:
+            anyOf:
+              - type: string
+              - type: object
+                additionalProperties: true
+              - type: array
+                items: {}
+              - type: 'null'
+          title: Criteria
+          description: >-
+            Option names mapped to a description of when each applies. Use
+            `null` to let the name speak for itself. 1 to 255 options.
+          example:
+            positive: Mostly satisfied
+            mixed: Praise and complaints in one review
+            negative: Mostly dissatisfied
+          minProperties: 1
+          maxProperties: 255
+      required:
+        - criteria
+        - type
+      description: A question that picks one of the options you define.
+    ScoreQuestion:
+      type: object
+      title: ScoreQuestion
+      properties:
+        type:
+          type: string
+          enum:
+            - score
+          title: Type
+          description: Always `score`.
+          example: score
+        instructions:
+          anyOf:
+            - type: string
+            - type: object
+              additionalProperties: true
+            - type: array
+              items: {}
+            - type: 'null'
+          title: Instructions
+          description: What to rate.
+          example: How severe is the reported problem?
+        criteria:
+          type: array
+          minItems: 1
+          items:
+            anyOf:
+              - type: string
+              - type: object
+                additionalProperties: true
+              - type: array
+                items: {}
+          title: Criteria
+          description: >-
+            Ordered level descriptions. The index in this array is the level's
+            score, starting at 0. 1 to 10 levels; use at least two.
+          example:
+            - Cosmetic
+            - Inconvenient
+            - Product unusable
+          maxItems: 10
+      required:
+        - criteria
+        - type
+      description: A question that rates the content on an ordered rubric.
+    LocateQuestion:
+      type: object
+      title: LocateQuestion
+      properties:
+        type:
+          type: string
+          enum:
+            - locate
+          title: Type
+          description: Always `locate`.
+          example: locate
+        instructions:
+          type: string
+          minLength: 1
+          title: Instructions
+          description: >-
+            What to find in `state`: a short label such as `email address` or an
+            instruction such as `Extract the city where the job is located.`
+            Whitespace-only text returns `400`.
+          example: Extract every product name mentioned in the review.
+      required:
+        - instructions
+        - type
+      description: >-
+        A question that returns the spans of `state` that match `instructions`.
+        It ignores `criteria` and any other member besides `type` and
+        `instructions`. It needs a v1.3 model: `pplx-decider-v1.3`,
+        `pplx-decider-flash-v1.3`, or the `-latest` aliases that select them;
+        any other model returns `400`. A request with a `locate` question needs
+        a string `state`, no images, and at most 128 questions; with
+        `web_grounding`, a page URL `state` returns `400` with `param` `state`.
+        Other question types can be sent in the same request. Locate was trained
+        on inputs of up to 8k tokens and evaluated on inputs of up to 32k
+        tokens; longer inputs are accepted, but span quality on them is not
+        measured.
+    NoulAnswer:
+      type: object
+      title: NoulAnswer
+      properties:
+        type:
+          type: string
+          enum:
+            - noul
+          title: Type
+          description: Always `noul`.
+          example: noul
+        noul:
+          type: number
+          title: Noul
+          description: >-
+            Probability of yes or true, from 0 to 1. Values near 0.5 mean the
+            model is unsure.
+          example: 0.9424522889347015
+      required:
+        - noul
+        - type
+      description: >-
+        Answer to a `noul` question: the probability that the answer is yes or
+        the statement is true.
+    ScoreAnswer:
+      type: object
+      title: ScoreAnswer
+      properties:
+        type:
+          type: string
+          enum:
+            - score
+          title: Type
+          description: Always `score`.
+          example: score
+        score:
+          type: number
+          title: Score
+          description: >-
+            Probability-weighted average of the level indices. Can fall between
+            two levels.
+          example: 1.7838686319784252
+        confidence:
+          type: number
+          title: Confidence
+          description: >-
+            Computed from `probabilities` as `1 - spread / baseline`, with a
+            floor of 0. `spread` is the sum of `p_i × |i - top|`, where `top` is
+            the most likely level; `baseline` is the unweighted average of `|i -
+            top|` over all levels. 1 for a single level.
+          example: 0.7838686319784252
+        legend:
+          type: object
+          additionalProperties:
+            anyOf:
+              - type: string
+              - type: object
+                additionalProperties: true
+              - type: array
+                items: {}
+          title: Legend
+          description: >-
+            Level index, as a string, mapped back to the `criteria` entry it
+            stands for.
+          example:
+            '0': Cosmetic
+            '1': Inconvenient
+            '2': Product unusable
+        probabilities:
+          type: object
+          additionalProperties:
+            type: number
+          title: Probabilities
+          description: >-
+            Probability of each level, keyed like `legend`. Values sum to
+            approximately 1.
+          example:
+            '0': 0.008423954913615923
+            '1': 0.199283458194343
+            '2': 0.7922925868920411
+      required:
+        - score
+        - confidence
+        - legend
+        - probabilities
+        - type
+      description: >-
+        Answer to a `score` question: the expected score, the rubric, a
+        confidence value, and the probability of each level.
+    ChoiceAnswer:
+      type: object
+      title: ChoiceAnswer
+      properties:
+        type:
+          type: string
+          enum:
+            - choice
+          title: Type
+          description: Always `choice`.
+          example: choice
+        choice:
+          type: string
+          title: Choice
+          description: The option with the highest probability.
+          example: mixed
+        confidence:
+          type: number
+          title: Confidence
+          description: >-
+            Computed from `probabilities` as `(p_top - 1/n) / (1 - 1/n)`, where
+            `p_top` is the highest probability and `n` is the number of options.
+            0 when every option is equally likely; 1 when one option has all the
+            probability or there is only one option.
+          example: 0.9255246944002182
+        probabilities:
+          type: object
+          additionalProperties:
+            type: number
+          title: Probabilities
+          description: >-
+            Probability of each option, keyed by option name. Values are between
+            0 and 1 and sum to approximately 1.
+          example:
+            positive: 0.020649883775315993
+            mixed: 0.9503497962668123
+            negative: 0.02900031995787183
+      required:
+        - choice
+        - confidence
+        - probabilities
+        - type
+      description: >-
+        Answer to a `choice` question: the selected option, a confidence value,
+        and the probability of each option.
+    LocateAnswer:
+      type: object
+      title: LocateAnswer
+      properties:
+        type:
+          type: string
+          enum:
+            - locate
+          title: Type
+          description: Always `locate`.
+          example: locate
+        spans:
+          type: array
+          items:
+            $ref: '#/components/schemas/LocateSpan'
+          title: Spans
+          description: >-
+            The spans that match the question, as verbatim substrings of
+            `state`. `[]` when nothing matches.
+      required:
+        - spans
+        - type
+      description: 'Answer to a `locate` question: the matching spans of `state`.'
+    DecisionToolCallDetails:
+      type: object
+      title: DecisionToolCallDetails
+      properties:
+        invocation:
+          type: integer
+          format: int64
+          minimum: 1
+          title: Invocation
+          description: Billable operations for this tool, after deduplication.
+      required:
+        - invocation
+      description: Billable operations for one grounding tool.
+    Error:
+      type: object
+      title: Error
+      properties:
+        message:
+          type: string
+          description: What went wrong.
+          example: Noul question must have criteria or instructions
+        type:
+          type: string
+          description: >-
+            The error category, for example `invalid_request_error`,
+            `invalid_request`, `invalid_api_key`, or `too_many_requests`.
+          example: invalid_request
+        code:
+          description: >-
+            A status code as a string or a number, or `null`. Do not branch on
+            it; use the HTTP status.
+          anyOf:
+            - type: string
+            - type: integer
+            - type: 'null'
+        param:
+          type:
+            - string
+            - 'null'
+          description: Present on some errors; `null` when present.
+      required:
+        - message
+        - type
+      description: Details of the error.
+    NoulCriteria:
+      type:
+        - object
+        - 'null'
+      title: NoulCriteria
+      properties:
+        'true':
+          anyOf:
+            - type: string
+            - type: object
+              additionalProperties: true
+            - type: array
+              items: {}
+            - type: 'null'
+          title: 'True'
+          description: What a yes answer means for this question.
+          example: The review describes something broken or not working.
+        'false':
+          anyOf:
+            - type: string
+            - type: object
+              additionalProperties: true
+            - type: array
+              items: {}
+            - type: 'null'
+          title: 'False'
+          description: What a no answer means for this question.
+          example: The review describes normal wear or personal preference.
+      description: Optional definitions of what counts as yes and what counts as no.
+    LocateSpan:
+      type: object
+      title: LocateSpan
+      properties:
+        start:
+          type: integer
+          minimum: 0
+          title: Start
+          description: >-
+            Offset of the first character of the span in `state`, in Unicode
+            characters.
+        end:
+          type: integer
+          minimum: 0
+          title: End
+          description: >-
+            Offset after the last character of the span in `state`, in Unicode
+            characters (exclusive).
+        text:
+          type: string
+          title: Text
+          description: The text of `state` from `start` to `end`.
+        score:
+          type: number
+          title: Score
+          description: The model's score for the span. Higher means more certainty.
+        search_result:
+          type: integer
+          minimum: 0
+          title: Search Result
+          description: >-
+            With `web_grounding`, present when the span was found in search
+            evidence: the index of that result in `search_results`. `start`,
+            `end`, and `text` then refer to that result's `snippet`.
+      required:
+        - start
+        - end
+        - text
+        - score
+      description: One span of `state`.
+  headers:
+    x-request-id:
+      description: A UUID that identifies the request. Quote it in support requests.
+      schema:
+        type: string
+        format: uuid
+      example: 7a1504a6-a884-48e6-af6e-0c3140aeb6db
+    x-ratelimit-limit:
+      schema:
+        type: integer
+      description: Requests allowed per second for your organization.
+    x-ratelimit-remaining:
+      schema:
+        type: integer
+      description: Requests left in the current second.
+    x-ratelimit-used:
+      schema:
+        type: integer
+      description: Requests used in the current second.
+    x-ratelimit-reset:
+      schema:
+        type: integer
+      description: When the window resets, in Unix seconds.
+    Retry-After:
+      schema:
+        type: integer
+      description: Seconds to wait before retrying.
+  responses:
+    BadRequest:
+      description: >-
+        The request is invalid: the body is not valid JSON, `model` is missing
+        or unknown, a top-level field is unknown, a field has the wrong type or
+        is `null` where not allowed, `mode` is not `web_grounding`, a request
+        limit is exceeded (for input tokens, the `state` plus a single question
+        is over the limit), a `locate` question gets non-text `state`, or an
+        image is not a supported data URL. Read `error.message` for the reason
+        and `error.type` for the category; `error.code` is a string, a number,
+        or `null` depending on the error, so do not branch on it. Fix the
+        request before retrying.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: >-
+                Invalid model 'pplx-decidr-latest'. Permitted models can be
+                found in the documentation at
+                https://docs.perplexity.ai/docs/getting-started/models.
+              type: invalid_request_error
+              param: null
+              code: null
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/x-request-id'
+    Unauthorized:
+      description: >-
+        The API key is missing or invalid, or it was sent in `x-api-key`, which
+        is not read. Send `Authorization: Bearer <PERPLEXITY_API_KEY>` with an
+        active key. No request id header.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: >-
+                Invalid API key provided. You can find your API key at
+                https://console.perplexity.ai.
+              type: invalid_api_key
+              code: 401
+    NotFound:
+      description: Wrong path, including a trailing slash. Empty body, no request id.
+    MethodNotAllowed:
+      description: Wrong method. Empty body.
+      headers:
+        Allow:
+          description: Always `POST`.
+          schema:
+            type: string
+          example: POST
+        x-request-id:
+          $ref: '#/components/headers/x-request-id'
+    PayloadTooLarge:
+      description: >-
+        The request body is over 32 MiB. Send less `state`, or split the content
+        across requests.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: null
+              message: request body exceeds the maximum allowed size of 33554432 bytes
+              param: null
+              type: invalid_request_error
+      headers:
+        x-request-id:
+          $ref: '#/components/headers/x-request-id'
+    TooManyRequests:
+      description: >-
+        Over the request or token limit. Each organization can send 10 requests
+        per second, shared across all models, and each model has per-minute and
+        per-hour token limits in rolling windows. The response carries
+        `Retry-After` in seconds and no `x-ratelimit-*` headers. Wait
+        `Retry-After` seconds, then retry.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: null
+              message: Request rate limit exceeded, please try again later.
+              param: null
+              type: too_many_requests
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+        x-request-id:
+          $ref: '#/components/headers/x-request-id'
+    InternalServerError:
+      description: The service failed. Retry with backoff.
+    BadGateway:
+      description: The model service was unreachable. Retry with backoff.
+    ServiceUnavailable:
+      description: The model service is temporarily unavailable. Retry with backoff.
+    GatewayTimeout:
+      description: >-
+        The model did not answer in time, after about a minute. An image over
+        2,048 tiles of 32 x 32 pixels also ends here instead of returning `400`.
+        The body may be HTML rather than JSON, and there is no request id
+        header, so check the status before you parse the body. Retry with
+        backoff, send less input, or resize images.
+  securitySchemes:
+    HTTPBearer:
+      type: http
+      scheme: bearer
+
+````
