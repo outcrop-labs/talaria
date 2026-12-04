@@ -954,7 +954,10 @@ fn decisions_input(state: &Value) -> Value {
 /// question's position when it names that question, else the answer that
 /// does, else an unnamed one at its position. A reply that drops one answer
 /// from the middle still pairs every other answer with its own question, and
-/// never with its neighbour's.
+/// never with its neighbour's. That last fallback holds only while the
+/// positions line up — one answer for every question asked: a reply both
+/// short and unnamed cannot say which question it dropped, so its unnamed
+/// answers pair with none rather than with a neighbour.
 fn decisions_paired<'a>(
     reply: &'a Value,
     ask: &'a Ask,
@@ -962,16 +965,18 @@ fn decisions_paired<'a>(
     let Some(answers) = reply.get("answers").and_then(Value::as_array) else {
         return Vec::new();
     };
+    let aligned = answers.len() == ask.questions.len();
     ask.questions
         .iter()
         .enumerate()
         .filter_map(|(i, (id, q))| {
             let names = |a: &&Value| a.get("name").and_then(Value::as_str) == Some(id.as_str());
+            let unnamed = |a: &&Value| aligned && a.get("name").is_none_or(Value::is_null);
             let at = answers.get(i);
             let a = at
                 .filter(names)
                 .or_else(|| answers.iter().find(names))
-                .or_else(|| at.filter(|a| a.get("name").is_none_or(Value::is_null)))?;
+                .or_else(|| at.filter(unnamed))?;
             Some((id, q, a))
         })
         .collect()
@@ -2932,6 +2937,15 @@ mod tests {
         };
         let unnamed = json!({"answers": [strip(damaged.clone()), strip(queue.clone()), strip(urgency.clone())]});
         assert_eq!(decisions_answers(&unnamed, &ask).len(), 3);
+        // Short AND unnamed: which question was dropped cannot be told, so no
+        // unnamed answer is placed — never a neighbour's answer read as its
+        // own. A named answer in the same reply still is.
+        let other_noul = json!({"type": "predicate", "name": null, "probability": 0.2});
+        let short = json!({"answers": [other_noul, strip(urgency.clone())]});
+        assert!(decisions_answers(&short, &ask).is_empty());
+        let short = json!({"answers": [strip(damaged.clone()), urgency.clone()]});
+        let got = decisions_answers(&short, &ask);
+        assert_eq!(got.keys().collect::<Vec<_>>(), vec!["urgency"]);
         // An answer that names a question we did not ask is nobody's.
         let stray =
             json!({"answers": [{"type": "predicate", "name": "other", "probability": 0.9}]});
