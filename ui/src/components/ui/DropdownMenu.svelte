@@ -24,7 +24,7 @@
 </script>
 
 <script lang="ts">
-  import { outsidePointer } from '@/lib/outside-click'
+  import { escapeClosesPanel, outsidePointer } from '@/lib/outside-click'
   import type { Snippet } from 'svelte'
   import { cn } from '@/lib/cn'
   import { portal } from '@/lib/portal'
@@ -126,10 +126,6 @@
     if (outsidePointer(e, ref, panelEl)) close()
   }
 
-  function onDocKeydown(e: KeyboardEvent) {
-    if (open && e.key === 'Escape') close()
-  }
-
   // Reposition-on-scroll is guesswork; closing matches the context menu.
   function onDocScroll(e: Event) {
     if (!open) return
@@ -153,7 +149,8 @@
   {/if}
 {/snippet}
 
-<svelte:document onmousedown={onDocMousedown} onkeydown={onDocKeydown} onscrollcapture={onDocScroll} />
+<svelte:window onkeydowncapture={(e) => escapeClosesPanel(e, open, close)} />
+<svelte:document onmousedown={onDocMousedown} onscrollcapture={onDocScroll} />
 
 <div bind:this={ref} class={cn('relative', className)}>
   <!-- The trigger click is the menu's — never the row/card underneath. -->

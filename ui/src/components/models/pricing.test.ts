@@ -430,8 +430,10 @@ describe('usage under a provider that is gone', () => {
   })
 
   it('says what is under each one, and names usage with no provider', () => {
-    expect(removedLedgerLine({ endpoint: 'x', unpriced: 2, priced: 1, fuzzy: 0 })).toBe('2 unpriced · 1 priced by an admin')
-    expect(removedLedgerLine({ endpoint: 'x', unpriced: 0, priced: 0, fuzzy: 3 })).toBe('3 priced by a close match')
+    // The unpriced count is the row's chip, never the hint too.
+    expect(removedLedgerLine({ endpoint: 'x', unpriced: 2, priced: 1, fuzzy: 0 })).toBe('1 priced by an admin')
+    expect(removedLedgerLine({ endpoint: 'x', unpriced: 0, priced: 1, fuzzy: 3 })).toBe('1 priced by an admin · 3 priced by a close match')
+    expect(removedLedgerLine({ endpoint: 'x', unpriced: 1, priced: 0, fuzzy: 0 })).toBe('')
     expect(removedLabel('')).toBe('No provider recorded')
     expect(removedLabel('old-or')).toBe('old-or')
   })
