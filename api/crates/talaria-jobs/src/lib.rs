@@ -639,9 +639,9 @@ pub async fn register_all(state: &AppState, run: Arc<RunDeps>, rt: RealtimeDeps,
                 } else {
                     talaria_decide::Measured::NotAsked
                 };
-                let judged = measured.clone().answer();
                 if let Some(def) = def
-                    && let Some(j) = talaria_decide::sites::acts_on(def, &gate, judged.clone())
+                    && let Some(j) =
+                        talaria_decide::sites::acts_on(def, &gate, measured.clone().answer())
                     && let Some(p) = j.answer.probability()
                 {
                     // No baseline: the harness did not run, so there is no
