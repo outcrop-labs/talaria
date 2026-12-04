@@ -30,6 +30,9 @@
   let baseUrl = $state('')
   let busy = $state(false)
   let error = $state<string | null>(null)
+  // The GitHub host just added: its row opens its connection, the step the
+  // add dialog names as next.
+  let connectId = $state<string | null>(null)
 
   // Closing drops the draft, so the dialog always opens empty.
   const close = () => {
@@ -58,6 +61,7 @@
     error = null
     try {
       await postJson('/api/workbench/git-hosts', { id: id.trim(), kind, name: name.trim(), baseUrl: baseUrl.trim() })
+      connectId = kind === 'github' ? id.trim() : null
       close()
     } catch (e) {
       error = errorMessage(e)
@@ -79,7 +83,7 @@
         <EmptyState variant="compact" title="No git host yet" hint="Agents cannot start a coding job until you add a host at the top of the page." />
       {/snippet}
       {#snippet children(d)}
-        {#each d.hosts as h (h.id)}<AdminGitHostRow host={h} />{/each}
+        {#each d.hosts as h (h.id)}<AdminGitHostRow host={h} connectFirst={h.id === connectId} />{/each}
       {/snippet}
     </QueryState>
   </SettingsGroup>

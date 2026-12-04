@@ -231,6 +231,8 @@ const KEYWORDS: Readonly<Record<string, readonly string[]>> = {
  *  address. A row's keywords land on the row, which is its page's first tab;
  *  these land on the tab itself. */
 const TAB_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
+  // Where GitHub is connected: an admin looking for it types "github", not "git hosts".
+  '/admin/git': ['github', 'forgejo', 'gitea', 'private key', 'connect'],
   '/admin/github': ['github', 'permissions', 'token', 'workflows', 'repositories', 'developer', 'installation'],
 }
 
