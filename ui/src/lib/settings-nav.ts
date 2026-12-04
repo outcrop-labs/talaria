@@ -221,7 +221,7 @@ const KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   // The routers whose decision catalogs Decision models finds ("openrouter
   // decisions") are named here too: a bare router name is someone adding that
   // provider, so it lands here first and on Decision models second.
-  '/models': ['llm', 'providers', 'endpoints', 'keys', 'openrouter', 'requesty', 'deepinfra'],
+  '/models': ['llm', 'providers', 'endpoints', 'keys', 'openrouter', 'requesty', 'deepinfra', 'openai', 'vercel'],
   // The page is called Tools. The protocol's name is how people who know it look for it.
   '/mcp': ['mcp', 'model context protocol', 'servers', 'connectors', 'integrations'],
   '/templates': ['tickets', 'plans'],
@@ -270,6 +270,8 @@ const TAB_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
     'openrouter decisions',
     'requesty decisions',
     'deepinfra decisions',
+    'openai decisions',
+    'vercel decisions',
   ],
   // The reranker and the embedding model moved here from Knowledge search.
   '/models/retrieval': ['rerank', 'reranker', 'embeddings', 'embedding model'],

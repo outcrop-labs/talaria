@@ -4,8 +4,9 @@
 // `label` defaults to the preset's and becomes the host's id as a slug (a
 // taken slug gets `-2`, `-3`…); a label another host already has is a 400.
 // `url` is required for a preset with no fixed base and refused for one with
-// one; `wire` is a custom endpoint's own declaration (systemone, chat or
-// predict) and `path` its decide route when it is not the wire's. A key is
+// one; `wire` is a custom endpoint's own declaration — systemone, decisions
+// (OpenAI's Decisions shape), chat or predict — and `path` its decide route
+// when it is not the wire's. A key is
 // either sealed here (`apiKey`, never shown again) or borrowed from an
 // endpoint on Language models by its id (`keyFrom`) — only one whose provider
 // or base URL falls under the preset's borrow rule, so a key never reaches a
@@ -312,6 +313,24 @@ mod tests {
                 assert_eq!(host.url.as_deref(), Some("http://10.0.0.5:8080"));
             }
         }
+        // A custom endpoint declaring each wire this build speaks, OpenAI's
+        // Decisions shape among them.
+        let custom = meta_of("custom").unwrap();
+        for wire in ALL_WIRES {
+            let host = new_host(
+                custom,
+                "C".into(),
+                Some("http://10.0.0.5:8080".into()),
+                Some(wire.to_string()),
+                None,
+                false,
+                None,
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("{wire}: {e}"));
+            assert_eq!(host.wire.as_deref(), Some(wire));
+        }
+        assert!(ALL_WIRES.contains(&"decisions"));
     }
 
     #[test]
@@ -491,12 +510,18 @@ mod tests {
             ),
             ep("px", "custom", Some("https://api.perplexity.ai")),
             ep("or", "openrouter", None),
+            // OpenAI by its own provider; Vercel AI Gateway, which has no
+            // provider on Language models, as a custom endpoint at its base.
+            ep("oa", "openai", None),
+            ep("vc", "custom", Some("https://ai-gateway.vercel.sh/v1")),
         ];
         for (preset, lender) in [
             ("deepinfra", "di"),
             ("fireworks", "fw"),
             ("perplexity", "px"),
             ("openrouter", "or"),
+            ("openai", "oa"),
+            ("vercel", "vc"),
         ] {
             let meta = meta_of(preset).unwrap();
             for e in &eps {

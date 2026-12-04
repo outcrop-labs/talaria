@@ -164,8 +164,12 @@ export const PRIMITIVE_LABEL: Record<string, string> = {
   score: 'How much',
 }
 
+// A wire is named for its shape, never its route: `decisions` is OpenAI's
+// Decisions shape wherever it is posted (Perplexity's /v1/decisions takes the
+// System One body and is `systemone`).
 const WIRE_LABEL: Record<string, string> = {
   systemone: 'System One',
+  decisions: 'OpenAI Decisions',
   chat: 'Chat',
   predict: 'Classifier',
 }
@@ -380,8 +384,13 @@ export function modelFacts(row: CatalogModel): string[] {
   const f = row.facts ?? {}
   const out: string[] = []
   if (f.zdr === true) out.push('Zero data retention')
+  // Vercel's catalog states these as words ("all", "some", "none"), which are
+  // quoted as it states them and never read for more.
+  else if (typeof f.zdr === 'string') out.push(`Zero data retention: ${f.zdr}`)
+  if (typeof f.no_training === 'string') out.push(`No prompt training: ${f.no_training}`)
   if (typeof f.geolocation === 'string') out.push(`Runs in ${f.geolocation}`)
   else if (Array.isArray(f.geolocation) && f.geolocation.length > 0) out.push(`Runs in ${f.geolocation.join(', ')}`)
+  if (Array.isArray(f.regions) && f.regions.length > 0) out.push(`Runs in ${f.regions.join(', ')}`)
   if (f.data_retention !== undefined && f.data_retention !== null) out.push(`Data retention: ${String(f.data_retention)}`)
   if (f.logprobs === 'listed') out.push('Provider lists logprobs')
   if (f.noLogprobs === true) out.push('The endpoint refused logprobs')

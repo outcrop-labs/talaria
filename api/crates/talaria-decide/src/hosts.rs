@@ -809,7 +809,7 @@ pub async fn release_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{TYPESAFE_BASE, WIRE_PREDICT, WIRE_SYSTEMONE};
+    use crate::config::{TYPESAFE_BASE, WIRE_DECISIONS, WIRE_PREDICT, WIRE_SYSTEMONE};
 
     fn ep(
         id: &str,
@@ -975,6 +975,8 @@ mod tests {
             ),
             ("baseten", None, "https://inference.baseten.co/v1/systemone"),
             ("perplexity", None, "https://api.perplexity.ai/v1/decisions"),
+            ("openai", None, "https://api.openai.com/v1/decisions"),
+            ("vercel", None, "https://ai-gateway.vercel.sh/v1/decisions"),
             (
                 "ollama",
                 Some("http://localhost:11434/"),
@@ -1004,7 +1006,14 @@ mod tests {
                 want,
                 "{id} at {url:?}"
             );
-            assert_eq!(meta.wire, WIRE_SYSTEMONE, "{id} takes the System One body");
+            // The body is the shape the host's own documentation gives —
+            // Perplexity's `/v1/decisions` included, which takes System One's.
+            let shape = if ["openai", "vercel"].contains(&id) {
+                WIRE_DECISIONS
+            } else {
+                WIRE_SYSTEMONE
+            };
+            assert_eq!(meta.wire, shape, "{id}");
         }
         // A configurable preset with no URL has nowhere to send anything.
         for id in ["ollama", "lmstudio", "vllm"] {
@@ -1024,6 +1033,14 @@ mod tests {
         let pplx = page("tests/fixtures/docs/perplexity-decisions-post.txt");
         assert!(pplx.contains("  - url: https://api.perplexity.ai\n"));
         assert!(pplx.contains("````yaml post /v1/decisions"));
+        // OpenAI's and Vercel's, read out of theirs.
+        assert!(
+            page("tests/fixtures/docs/openai-decisions-create.txt")
+                .contains("curl https://api.openai.com/v1/decisions")
+        );
+        let vercel = page("tests/fixtures/docs/vercel-openai-decisions.txt");
+        assert!(vercel.contains("https://ai-gateway.vercel.sh/v1\n"));
+        assert!(vercel.contains("POST /decisions\n"));
     }
 
     #[test]
@@ -1140,6 +1157,17 @@ mod tests {
                 Some("http://localhost:8000/v1"),
                 &[],
             ),
+            // OpenAI by its own provider, with no base URL of its own; Vercel
+            // AI Gateway, which Language models has no provider for, as a
+            // custom endpoint at its OpenAI-compatible base.
+            ep("oa", "openai", "openai", None, &[]),
+            ep(
+                "vc",
+                "vercel",
+                "custom",
+                Some("https://ai-gateway.vercel.sh/v1"),
+                &[],
+            ),
         ];
         for (preset, url, lender) in [
             ("openrouter", None, "or"),
@@ -1148,6 +1176,8 @@ mod tests {
             ("perplexity", None, "px"),
             ("requesty", None, "rq"),
             ("baseten", None, "bt"),
+            ("openai", None, "oa"),
+            ("vercel", None, "vc"),
             ("ollama", Some("http://localhost:11434"), "ol"),
             ("lmstudio", Some("http://localhost:1234"), "lm"),
             ("vllm", Some("http://localhost:8000"), "vl"),
@@ -1226,6 +1256,42 @@ mod tests {
             &host("ollama", None),
             &all[6]
         ));
+        // OpenAI: by its slug with no base of its own, or by origin — a
+        // custom endpoint at api.openai.com lends too — and never through a
+        // proxy whatever the slug says, nor over plain http.
+        let openai = meta_of("openai").unwrap();
+        let oah = host("openai", None);
+        for (provider, base, lends) in [
+            ("openai", None, true),
+            ("openai", Some("https://api.openai.com/v1"), true),
+            ("custom", Some("https://api.openai.com/v1"), true),
+            ("openai", Some("https://proxy.corp.example/v1"), false),
+            ("custom", Some("http://api.openai.com/v1"), false),
+            ("openrouter", None, false),
+        ] {
+            assert_eq!(
+                may_lend(openai, &oah, &ep("e", "e", provider, base, &[])),
+                lends,
+                "{provider} at {base:?}"
+            );
+        }
+        // Vercel: only by origin. A slug names no Vercel provider, and the
+        // gateway's other hosts (vercel.com) are not this origin.
+        let vercel = meta_of("vercel").unwrap();
+        let vch = host("vercel", None);
+        for (provider, base, lends) in [
+            ("custom", Some("https://ai-gateway.vercel.sh/v1"), true),
+            ("custom", Some("https://ai-gateway.vercel.sh"), true),
+            ("vercel", None, false),
+            ("custom", Some("https://vercel.com/v1"), false),
+            ("custom", Some("http://ai-gateway.vercel.sh/v1"), false),
+        ] {
+            assert_eq!(
+                may_lend(vercel, &vch, &ep("e", "e", provider, base, &[])),
+                lends,
+                "{provider} at {base:?}"
+            );
+        }
     }
 
     #[test]

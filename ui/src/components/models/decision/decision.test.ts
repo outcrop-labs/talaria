@@ -40,6 +40,7 @@ import {
   teiLine,
   testRows,
   tileLine,
+  wireLabel,
   wirePath,
   type CatalogModel,
   type DecideHost,
@@ -80,9 +81,11 @@ const preset = (over: Partial<Preset> & Pick<Preset, 'id'>): Preset => ({
 // In the api's pinned order: Off, Cloud A–Z, Self-hosted A–Z, Custom, built in.
 const PRESETS: Preset[] = [
   preset({ id: 'off', label: 'Off', hosting: 'inferred', base: null, key: 'none', borrows: false, primitives: [], fansOut: false, calibration: 'none', catalog: null }),
+  preset({ id: 'openai', label: 'OpenAI', logo: 'openai', wire: 'decisions', path: '/v1/decisions', catalog: null, fallbackModels: ['gpt-6-luna'], fallbackSource: 'https://developers.openai.com/api/reference/resources/decisions/methods/create' }),
   preset({ id: 'openrouter', label: 'OpenRouter', logo: 'openrouter', catalog: { url: '/api/v1/models', auth: 'public', kind: 'list', observed: true } }),
   preset({ id: 'requesty', label: 'Requesty', country: 'per model (its geolocation)' }),
   preset({ id: 'typesafe', label: 'TypeSafe', borrows: false, catalog: { url: '/v1/models', auth: 'withKey', kind: 'list', observed: true }, fallbackModels: ['jev-latest', 'jev-preview'] }),
+  preset({ id: 'vercel', label: 'Vercel AI Gateway', country: 'per model (its regions)', wire: 'decisions', path: '/v1/decisions' }),
   preset({ id: 'lmstudio', label: 'LM Studio', hosting: 'selfHosted', country: 'your hardware', base: null, needsUrl: true, key: 'optional', defaultUrl: 'http://localhost:1234', catalog: { url: '/api/v1/models', auth: 'public', kind: 'list', observed: false } }),
   preset({ id: 'ollama', label: 'Ollama', hosting: 'inferred', country: "your hardware, or Ollama's cloud", base: null, needsUrl: true, key: 'optional', logo: 'ollama' }),
   preset({ id: 'tei', label: 'Self-hosted classifier (TEI)', hosting: 'inferred', country: 'your hardware', base: null, needsUrl: true, key: 'optional', needsModel: false, wire: 'predict', path: '/predict', catalog: { url: '/info', auth: 'public', kind: 'info', observed: true }, primitives: ['noul', 'choice'], fansOut: false, calibration: 'classifier' }),
@@ -121,11 +124,12 @@ const refused = { answered: false as const, kind: 'refused', status: 400, messag
 
 describe('the presets a host is added from', () => {
   it("keeps the api's order and drops Off and the built-in host — nothing is reordered or recommended", () => {
-    expect(addablePresets(PRESETS).map((p) => p.id)).toEqual(['openrouter', 'requesty', 'typesafe', 'lmstudio', 'ollama', 'tei', 'custom'])
+    expect(addablePresets(PRESETS).map((p) => p.id)).toEqual(['openai', 'openrouter', 'requesty', 'typesafe', 'vercel', 'lmstudio', 'ollama', 'tei', 'custom'])
   })
 
   it("reads a custom wire's usual path off the presets that speak it", () => {
     expect(wirePath(PRESETS, 'systemone')).toBe('/v1/systemone')
+    expect(wirePath(PRESETS, 'decisions')).toBe('/v1/decisions')
     expect(wirePath(PRESETS, 'predict')).toBe('/predict')
     expect(wirePath(PRESETS, 'chat')).toBe('/chat/completions')
     expect(wirePath(PRESETS, 'grpc')).toBe('')
@@ -276,6 +280,9 @@ describe("a host's sheet and facts", () => {
     expect(hostSheet(OR, P('openrouter'), PRESETS)).toEqual({ primitives: ['noul', 'choice', 'score'], fansOut: true, calibration: 'native' })
     expect(hostSheet(CUSTOM, P('custom'), PRESETS)).toEqual({ primitives: ['noul', 'choice'], fansOut: false, calibration: 'classifier' })
     expect(hostSheet({ ...CUSTOM, wire: 'chat' }, P('custom'), PRESETS)?.calibration).toBe('logprobs')
+    // A custom endpoint declaring OpenAI's Decisions shape answers what that
+    // wire answers, read off the presets that speak it.
+    expect(hostSheet({ ...CUSTOM, wire: 'decisions' }, P('custom'), PRESETS)).toEqual({ primitives: ['noul', 'choice', 'score'], fansOut: true, calibration: 'native' })
     expect(hostSheet({ ...CUSTOM, wire: null }, P('custom'), PRESETS)).toBeNull()
     expect(hostSheet(OR, undefined, PRESETS)).toBeNull()
   })
@@ -293,11 +300,19 @@ describe("a host's sheet and facts", () => {
       ['Source', 'https://openrouter.ai/docs'],
     ])
     expect(hostFacts({ ...CUSTOM, wire: null }, P('custom'), null)[0]).toEqual({ label: 'Speaks', value: 'Choose which wire this endpoint speaks' })
+    // Each wire by its shape's name — OpenAI's Decisions shape among them, on
+    // a preset that speaks it and on a custom endpoint that declares it.
+    expect(wireLabel('decisions')).toBe('OpenAI Decisions')
+    expect(hostFacts(host({ id: 'v', preset: 'vercel' }), P('vercel'), null)[0]).toEqual({ label: 'Speaks', value: 'OpenAI Decisions' })
+    expect(hostFacts({ ...CUSTOM, wire: 'decisions' }, P('custom'), null)[0]).toEqual({ label: 'Speaks', value: 'OpenAI Decisions' })
+    expect(['systemone', 'decisions', 'chat', 'predict'].map(wireLabel)).toEqual(['System One', 'OpenAI Decisions', 'Chat', 'Classifier'])
   })
 
   it('says how each preset finds its decision models, and marks a docs-sourced reader', () => {
     expect(catalogWords(P('openrouter'))).toBe('Public catalog')
     expect(catalogWords(P('typesafe'))).toBe('Catalog read with a key')
+    expect(catalogWords(P('openai'))).toBe('A documented list; this host publishes no decision catalog')
+    expect(catalogWords(P('vercel'))).toBe('Public catalog')
     expect(catalogWords(P('lmstudio'))).toBe('Public catalog, docs-sourced')
     expect(catalogWords(P('tei'))).toBe('The served model (/info)')
     expect(catalogWords({ ...P('typesafe'), catalog: null })).toBe('A documented list; this host publishes no decision catalog')
@@ -319,6 +334,15 @@ describe("a catalog row's facts", () => {
     expect(modelFacts(row({ noLogprobs: true }))).toEqual(['The endpoint refused logprobs'])
     expect(modelFacts(row({ labels: ['NEGATIVE', 'POSITIVE'] }))).toEqual(['Labels NEGATIVE, POSITIVE'])
     expect(modelFacts(row({}, '2026-09-15'))).toEqual(['Released 2026-09-15'])
+    // Vercel's words for a model's retention, training and regions, as its
+    // catalog states them — a null region says nothing.
+    expect(modelFacts(row({ regions: ['us'], zdr: 'all', no_training: 'all' }))).toEqual([
+      'Zero data retention: all',
+      'No prompt training: all',
+      'Runs in us',
+    ])
+    expect(modelFacts(row({ regions: null, zdr: 'none', no_training: 'none' }))).toEqual(['Zero data retention: none', 'No prompt training: none'])
+    expect(modelFacts(row({ regions: ['eu', 'us'] }))).toEqual(['Runs in eu, us'])
   })
 
   it("reads TEI's one model, its labels, and whether the classifier wire reads them", () => {
