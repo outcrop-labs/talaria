@@ -1899,7 +1899,12 @@ mod tests {
                         format!("provider answered {status} with an HTML page{headline}{next}"),
                         "{request}"
                     );
-                    assert!(!quote_error(body).contains("<head"), "{request}");
+                    // A page with a headline is quoted by it; a head cut
+                    // off before one (Together's, Hugging Face's captures)
+                    // keeps its bytes, as before.
+                    if let Some(h) = html_heading(body) {
+                        assert_eq!(quote_error(body), h, "{request}");
+                    }
                 }
             }
             // A server that names no Content-Type gets the same reading: no
