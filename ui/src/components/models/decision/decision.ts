@@ -1,4 +1,4 @@
-// The decision model as Admin → Agents shows it: the wire shapes of
+// The decision model as Models › Decision models shows it: the wire shapes of
 // /api/admin/decide, and what each site's row and detail say about them.
 import type { Fact } from '@/components/admin/facts'
 

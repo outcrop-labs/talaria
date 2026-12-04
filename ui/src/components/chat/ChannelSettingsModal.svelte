@@ -11,6 +11,7 @@
   import { fade, listStagger, slide } from '@/lib/motion'
   import UserPicker from '@/components/app/UserPicker.svelte'
   import { getJson } from '@/lib/fetch-json'
+  import { useSession } from '@/lib/session'
   import {
     addChannelAgent,
     addChannelMember,
@@ -52,12 +53,16 @@
   let error = $state<string | null>(null)
   // WHETHER AGENTS HERE MAY SPEAK UNADDRESSED. Two gates, both of which have
   // to be open: this room's switch, and the workspace-wide decision-model site
-  // (Settings → Decision model → Unprompted agent replies), which is off on
-  // every install. This one is on by default so that turning the capability on
-  // is a single deliberate act rather than one switch followed by an invisible
-  // second step — and so a room where it is wrong can opt out without taking
-  // it away from every other room.
+  // (Models › Decision models › Where it decides › Unprompted agent replies),
+  // which is off on every install. This one is on by default so that turning
+  // the capability on is a single deliberate act rather than one switch
+  // followed by an invisible second step — and so a room where it is wrong can
+  // opt out without taking it away from every other room.
   let savingInitiative = $state(false)
+  // The second gate's page is admins-only, so only an admin gets the link to
+  // it; everyone else is told where it is.
+  const session = useSession()
+  const isAdmin = $derived(session.data?.role === 'admin')
   const setInitiative = async (on: boolean) => {
     savingInitiative = true
     error = null
@@ -197,9 +202,10 @@
           />
           <p class="mt-1 pl-6 text-[11px] text-muted">
             When a message here is clearly for one of these agents, it may answer even if nobody
-            named it — at most one agent per message. Needs a decision model configured and the
-            Unprompted agent replies switch on in Settings; until then an agent still only speaks
-            when @mentioned.
+            named it — at most one agent per message. Needs a decision model
+            ({#if isAdmin}<a href="/models/decision?site=channel-speech" class="text-accent hover:underline">Models › Decision models</a>{:else}Models › Decision models{/if})
+            with Unprompted agent replies switched on under Where it decides; until then an agent
+            still only speaks when @mentioned.
           </p>
         </div>
       {/if}

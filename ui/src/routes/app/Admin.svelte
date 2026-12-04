@@ -7,6 +7,7 @@
   import Button from '@/components/ui/Button.svelte'
   import EmptyState from '@/components/ui/EmptyState.svelte'
   import QueryError from '@/components/ui/QueryError.svelte'
+  import NoticeRow from '@/components/admin/NoticeRow.svelte'
   import RetrievalPanel from '@/components/admin/RetrievalPanel.svelte'
   import AgentWebSearchPanel from '@/components/admin/AgentWebSearchPanel.svelte'
   import SearchEndpointPanel from '@/components/admin/SearchEndpointPanel.svelte'
@@ -28,7 +29,6 @@
   import AdminInstanceDomainPanel from './AdminInstanceDomainPanel.svelte'
   import AdminInvitesPanel from './AdminInvitesPanel.svelte'
   import AdminCodingAccountsPanel from './AdminCodingAccountsPanel.svelte'
-  import AdminDecidePanel from './AdminDecidePanel.svelte'
   import AdminJudgePanel from './AdminJudgePanel.svelte'
   import AdminMemberDefaultsPanel from './AdminMemberDefaultsPanel.svelte'
   import AdminOrgGooglePanel from './AdminOrgGooglePanel.svelte'
@@ -102,11 +102,15 @@
         <AdminGoogleMcpPanel />
       {/if}
       {#if tab === 'agents'}
-        <!-- The decision-model port leads the tab because the panels under it
-             are among the things that will run on it: the judge's verdict and
-             the guardrail checks are both judgments, and an operator reads
-             "what decides" before "what it decides about". -->
-        <AdminDecidePanel />
+        <!-- FOR ONE RELEASE ONLY: the decision model led this tab through
+             v0.15.1, and an operator who looks for it here is told where it
+             went. It ships in the first release after v0.15.1; remove it in
+             the release after that one. -->
+        <SettingsGroup>
+          <NoticeRow status="idle">
+            Decision models are now on <a href="/models/decision" class="text-accent hover:underline">Models › Decision models</a>.
+          </NoticeRow>
+        </SettingsGroup>
         <AdminJudgePanel />
         <AdminCodingAccountsPanel />
         <AdminGuardrailsPanel />

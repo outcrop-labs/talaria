@@ -1,9 +1,11 @@
 # Admin: Models
 
-The Models page is where the org's model stack lives: providers you add, which model runs
-which job, whether each model is actually good at that job, and what members may pick on
-their own. Four tabs — **Models · Roles · Fitness · Access** — and the header's
-**Add provider** is where everything starts.
+The Models page is where the org's model stack lives: providers you add, the decision model
+Talaria's own judgments can run on, which model runs which job, whether each model is actually
+good at that job, and what members may pick on their own. Five tabs — **Language models ·
+Decision models · Roles · Fitness · Access** — and the header's **Add provider** on Language
+models is where everything starts. Language models was called **Providers**; settings search
+still finds it by that name.
 
 Open: **Manage → Models**. Admins only.
 
@@ -85,6 +87,29 @@ once, and an agent already over its ceiling is refused on its next call. Check t
 - **Remove provider** — cascades: every agent on it gets new versions and a re-render, and each
   running one restarts onto them (offline for about a minute). An agent someone stopped stays
   stopped and picks the change up when it next starts.
+
+## Decision models
+
+**Decision models** holds the decision model: the model that answers Talaria's own typed
+questions — yes or no, pick one, how much — with a probability, instead of writing prose that
+code has to read back. It is off until you choose one, and Talaria recommends none.
+
+- **Decision model** — the provider (a hosted decision API, a classifier on your own hardware, a
+  model you already added on Language models, or an endpoint of your own), its key, its model and
+  its timeout. Changes apply at once; the key has its own **Save key**. **Test** asks it one
+  question and says how fast it answered and whether the answer carried a real confidence. The
+  facts under it say which question shapes it answers, whether it takes several per request, and
+  where its confidence comes from. When it runs outside your hardware, the page says that ticket
+  and message text leaves your instance.
+- **Where it decides** — every place Talaria can ask it, each with its own switch, threshold and
+  what its own traffic measured. A decision that is off keeps its existing code while the model is
+  asked the same question with nobody listening, so you can turn one on when its agreement says
+  so. **Details** opens a decision with its recent cases, and
+  `/models/decision?site=<id>` links straight to one: a channel's settings link to
+  **Unprompted agent replies** this way.
+
+The decision model used to lead **Agent policy → Oversight** (`/admin/agents`), which says where
+it went for one release.
 
 ## Roles: which model runs what
 

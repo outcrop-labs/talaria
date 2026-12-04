@@ -1,11 +1,19 @@
 // Shared constants/helpers for the Models page (Models.svelte + its panels).
 import type { AffectedAgent } from '@/lib/models'
 
-// The model-backend registry: providers + the models each offers. Agents'
-// tiers pick from these catalogs; the class (local/cloud) drives the cost split.
+// Every model this instance runs. The model classes come first, then the views
+// across them. Language models are the providers and the models each offers:
+// agents' tiers pick from these catalogs, and the class (local/cloud) drives
+// the cost split.
 export const MODEL_TABS = [
-  // The page is Models, so its first tab says what it lists. The id is the URL's and stays.
-  { id: 'models', label: 'Providers' },
+  // The page is Models, so its first tab says which kind it lists. The id is
+  // the URL's and stays: /models has always been this tab. It was "Providers"
+  // until the other classes joined, and search still finds it by that word
+  // (lib/settings-nav.ts).
+  { id: 'models', label: 'Language models' },
+  // The model that answers Talaria's own typed questions, and the census of
+  // where it is asked (/api/admin/decide). `?site=<id>` opens one site.
+  { id: 'decision', label: 'Decision models' },
   // Roles also carries Talaria's own workers (Muse, Distiller, …) — the old
   // Platform tab folded in, since it answered the same question ("which model
   // runs this") over the same picker in a different layout.

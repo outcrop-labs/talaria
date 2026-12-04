@@ -11,6 +11,7 @@
   import { fly } from '@/lib/motion'
   import { useSession } from '@/lib/session'
   import { useEndpoints } from '@/lib/models'
+  import DecisionPanel from '@/components/models/decision/DecisionPanel.svelte'
   import ModelsAddProviderModal from './ModelsAddProviderModal.svelte'
   import ModelsEndpointCard from './ModelsEndpointCard.svelte'
   import ModelsEndpointModal from './ModelsEndpointModal.svelte'
@@ -48,7 +49,7 @@
 {:else}
   <SettingsPage
     title="Models"
-    blurb="The model providers your agents can use."
+    blurb="Every model this instance runs, and the settings that steer them."
     tabs={MODEL_TABS}
     {tab}
     onTab={setTab}
@@ -60,6 +61,9 @@
               Add provider
             </Button>
           {/if}
+          <!-- Decision models' primary is Add host, and it lands here with
+               the host registry. Until a host can be added there is no
+               button: a header action that opens nothing is worse than none. -->
         {/snippet}
 
       <!-- Tab-pane grammar: rise in on switch, no exit. On MOUNT the pane is a
@@ -112,6 +116,9 @@
           </div>
         {/if}
       {/if}
+      <!-- Its sections keep the spacing they had on Agent policy, as the
+           Language models groups and Fitness do. -->
+      {#if tab === 'decision'}<div class="space-y-8"><DecisionPanel /></div>{/if}
       {#if tab === 'roles'}<ModelsRolesPanel />{/if}
       {#if tab === 'fitness'}<ModelsFitnessPanel />{/if}
       {#if tab === 'access'}<ModelsMemberAccessPanel />{/if}

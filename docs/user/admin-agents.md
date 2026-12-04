@@ -278,6 +278,9 @@ it produced are kept*. It cannot be undone.
 
 ## Agent policy (Admin → Agents)
 
+The decision model that led this tab is now on **Models → Decision models**
+([Admin: Models](./admin-models.md#decision-models)).
+
 Three panels in the Admin area's **Agents** tab govern every agent at once:
 
 | Panel | Controls |
