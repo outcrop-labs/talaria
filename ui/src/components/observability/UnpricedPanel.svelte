@@ -85,7 +85,7 @@
                 <p>
                   {m.reason.text}{#if m.reason.checkedAt}, checked {relativeTime(m.reason.checkedAt)}{/if}
                 </p>
-                <p class="tabular-nums">{formatTokens(m.tokens)} tokens ({tokensLine(m)}) in {m.generations.toLocaleString('en-US')} calls</p>
+                <p class="tabular-nums">{formatTokens(m.tokens)} tokens ({tokensLine(m)}) in {m.generations.toLocaleString('en-US')} {m.generations === 1 ? 'call' : 'calls'}</p>
                 {#if m.suggestion}
                   <p>
                     Suggested: the rate of <span class="font-mono text-xs">{m.suggestion.matchedId}</span>, {suggestionLabel(m.suggestion)}

@@ -37,9 +37,10 @@
 //
 // PRICED, NOT CAPPED. The ledger prices the row by the precedence every row
 // gets (talaria-gateway `usage.rs`, the priced view): $0 on a host you run,
-// the provider's own charge (OpenRouter puts one on every decision reply),
-// and, for a pick on Your language models, that endpoint's prices exactly as
-// for its chat calls. No LLM budget counts a decision row (the owner's call:
+// the provider's own charge (OpenRouter's `usage.cost` on every decision
+// reply, Vercel AI Gateway's `provider_metadata.gateway.cost`), and, for a
+// pick on Your language models, that endpoint's prices exactly as for its
+// chat calls. No LLM budget counts a decision row (the owner's call:
 // metered, not capped).
 
 use serde_json::Value;
@@ -192,6 +193,19 @@ pub fn books(reply: &Value, refused: bool) -> bool {
             .and_then(|u| u.get("cost"))
             .and_then(Value::as_f64)
             .is_some_and(|c| c.is_finite() && c > 0.0)
+        || gateway_charge(reply).is_some_and(|c| c > 0.0)
+}
+
+/// THE CHARGE VERCEL AI GATEWAY PUTS ON A REPLY — its OpenAI Decisions docs
+/// show the request's cost in USD as a string under
+/// `provider_metadata.gateway.cost`, where OpenRouter puts `usage.cost`.
+fn gateway_charge(reply: &Value) -> Option<f64> {
+    let n = match reply.pointer("/provider_metadata/gateway/cost")? {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }?;
+    (n.is_finite() && n >= 0.0).then_some(n)
 }
 
 /// THE ROW ONE REQUEST BOOKS — pure. From the target, the site that asked,
@@ -234,7 +248,7 @@ pub fn row(
         provider: t.preset.clone(),
         model,
         counts: normalize_usage(reply.get("usage").filter(|u| !u.is_null())).unwrap_or_default(),
-        cost_usd: spend.cost_usd,
+        cost_usd: spend.cost_usd.or_else(|| gateway_charge(reply)),
         variant: id_like(spend.variant.as_deref(), true, VARIANT_MAX, &never),
         generation_id: id_like(spend.generation_id.as_deref(), false, ID_MAX, &never),
         latency_ms,
@@ -516,6 +530,50 @@ mod tests {
             &json!({"error": {"code": 502}, "usage": {"cost": 0}}),
             true
         ));
+    }
+
+    #[test]
+    fn a_vercel_decision_books_the_charge_its_gateway_reports() {
+        // Vercel's documented reply: usage in the Decisions shape, and the
+        // request's charge as a USD string under provider_metadata.gateway.
+        let reply = fixture("tests/fixtures/answers/vercel-decisions-200.json");
+        let t = target("vercel", "decide:vercel", "cloud");
+        let r = row(
+            &t,
+            Some("ticket-relevance"),
+            &reply,
+            None,
+            90,
+            &Said::default(),
+        );
+        assert_eq!(r.cost_usd, Some(0.0000096));
+        assert_eq!(
+            (r.counts.prompt_tokens, r.counts.completion_tokens),
+            (96, 0)
+        );
+        assert_eq!(r.model.as_deref(), Some("openai/gpt-6-luna-decisions"));
+        // OpenAI's documented reply names no charge: nothing is made up.
+        let openai = fixture("tests/fixtures/answers/openai-decisions-200.json");
+        let t = target("openai", "decide:openai", "cloud");
+        assert_eq!(
+            row(&t, None, &openai, None, 90, &Said::default()).cost_usd,
+            None
+        );
+        // A refusal that carries a charge was billed; a charge that is not a
+        // number is no charge.
+        assert!(books(
+            &json!({"error": {}, "provider_metadata": {"gateway": {"cost": "0.0001"}}}),
+            true
+        ));
+        assert!(!books(
+            &json!({"error": {}, "provider_metadata": {"gateway": {"cost": "n/a"}}}),
+            true
+        ));
+        let odd = json!({"provider_metadata": {"gateway": {"cost": "-1"}}});
+        assert_eq!(
+            row(&t, None, &odd, None, 1, &Said::default()).cost_usd,
+            None
+        );
     }
 
     #[test]

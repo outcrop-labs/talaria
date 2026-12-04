@@ -67,9 +67,9 @@ pub fn unpriced_reason(
         return reason(
             "decision_host",
             "A decision host's calls. They are priced by the charge the host puts on its own reply \
-             (OpenRouter puts one on every decision), or at $0 on a host you run (LM Studio, or a \
-             host at a private address); this host's replies carried none, and no price can be set \
-             for a decision host's model."
+             (OpenRouter and Vercel AI Gateway put one on every decision), or at $0 on a host you \
+             run (LM Studio, or a host at a private address); this host's replies carried none, and \
+             no price can be set for a decision host's model."
                 .into(),
         );
     }
