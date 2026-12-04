@@ -63,11 +63,13 @@ pub fn probe_key(pick: &Pick) -> String {
     )
 }
 
-/// The three questions, by primitive, over the one state they share.
+/// The three questions, by primitive, over the one state they share —
+/// booked in the token ledger as the Test's (`meter::TEST`), never a site's.
 pub fn probe_ask(primitives: &[&str]) -> Ask {
     let mut ask = Ask::new(json!({
         "message": "I was charged twice for this month's subscription and my card is now over its limit. I need the duplicate charge refunded today.",
-    }));
+    }))
+    .site(crate::meter::TEST);
     for p in primitives {
         ask = match *p {
             "noul" => ask.q(
@@ -106,7 +108,9 @@ pub fn probe_ask(primitives: &[&str]) -> Ask {
     ask
 }
 
-/// One primitive's outcome as the result shows it.
+/// One primitive's outcome as the result shows it. `latencyMs` is the time
+/// of the request that answered it; `fanned` is how many answers that one
+/// request gave, so a time shared by several says so where it is shown.
 fn answered(j: &Judgment) -> Value {
     let answer = match &j.answer {
         Answer::Noul(p) => json!(p),
@@ -119,6 +123,7 @@ fn answered(j: &Judgment) -> Value {
         "answer": answer,
         "certainty": j.certainty(),
         "latencyMs": j.latency_ms,
+        "fanned": j.fanned,
         "model": j.model,
     })
 }
@@ -404,6 +409,8 @@ mod tests {
         // The choice's right answer is an option it offers; the score has the
         // three levels the result reports on.
         let ask = probe_ask(&["choice", "score"]);
+        // Booked as the Test's, never as a site's.
+        assert_eq!(ask.site, Some(crate::meter::TEST));
         let Question::Choice { options, .. } = &ask.questions["choice"] else {
             panic!("a choice")
         };
@@ -440,6 +447,10 @@ mod tests {
         );
         assert_eq!(v["outcomes"]["noul"]["answer"], json!(0.97));
         assert_eq!(v["outcomes"]["noul"]["calibrated"], json!(true));
+        // The answering request's time, and how many answers it gave — so a
+        // time one request shared says so where it is shown.
+        assert_eq!(v["outcomes"]["noul"]["latencyMs"], json!(120));
+        assert_eq!(v["outcomes"]["noul"]["fanned"], json!(3));
         assert_eq!(v["outcomes"]["choice"]["answer"], json!("billing"));
         assert_eq!(v["outcomes"]["choice"]["calibrated"], json!(false));
         assert_eq!(v["outcomes"]["score"]["kind"], json!("declined"));

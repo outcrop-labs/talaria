@@ -356,7 +356,7 @@ pub async fn workflows_for_task_judged(
     }
 
     let subject = ticket_subject(t);
-    let mut ask = talaria_decide::Ask::new(subject);
+    let mut ask = talaria_decide::Ask::new(subject).site("workflow-match");
     for (w, desc) in &candidates {
         ask = ask.q(
             w.id.clone(),

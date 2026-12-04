@@ -51,7 +51,7 @@ spend today, the host (CPU and the fullest mount), the audit pulse, and any aler
 | :--- | :--- |
 | **Compute** | Self-hosted usage: tokens today and over 30 days, generations, which backends served them |
 | **Host** | The machine: CPU and load, memory, swap, disk per mount (fullest first), and the processes using them. Refreshes every few seconds. A container deploy shows the host, not the container, once the host mounts are in place |
-| **Cost** | Tokens per day (last 14), spend by agent (30 days), the self-hosted vs cloud split, and — for admins — the unpriced models, each linking to its provider on **Models → Language models**, where it is priced ([When usage has no price](./admin-models.md#when-usage-has-no-price)) |
+| **Cost** | Tokens per day (last 14), spend by agent (30 days), the self-hosted vs cloud split, **Decisions** (every request the decision model was sent, by decision, host and model), and — for admins — the unpriced models, each linking to its provider on **Models → Language models**, where it is priced ([When usage has no price](./admin-models.md#when-usage-has-no-price)) |
 | **Audit** | The record, filterable by kind |
 | **Alerts** | What needs a person: agents down, gateway trouble, unpriced ledger, stuck work, a filling disk or a box out of memory |
 
@@ -71,7 +71,8 @@ How long the audit keeps its record is **Data & security → Security → Schedu
 Audit log** (days; 0 = keep forever).
 
 Cost comes from the token ledger: every chat turn and channel reply lands in it once agents
-start talking. Cache and reasoning tokens are accounted separately (cache writes bill at
+start talking, and so does every request the decision model is sent, as its own group,
+**Decisions**, which no LLM budget counts ([What decision calls cost](./admin-models.md#what-decision-calls-cost)). Cache and reasoning tokens are accounted separately (cache writes bill at
 1.25× input and reads at 0.1× unless the provider publishes its own cache rates — reasoning
 rides inside output). Dollars are the provider's own charge when it reports one, then its
 published price, then a price an admin set; a model nothing prices is listed under **Cost →

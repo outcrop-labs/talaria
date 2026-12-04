@@ -62,8 +62,9 @@ why it has no price:
 | **source didn't answer** | The catalog could not be read. The row quotes the error it gave |
 | **not looked up yet** | The check runs every 6 hours and soon after new usage |
 | **endpoint removed** / **no endpoint recorded** | The usage was booked under an endpoint that no longer exists, or under none, so no endpoint's published price applies |
+| **decision host** | Calls a decision host made (see [What decision calls cost](#what-decision-calls-cost)). Only the charge on the host's own reply prices them, and this host's replies carried none. The row names the host and offers no fix: no price can be set for a decision host's model, and the **Unpriced cloud usage** alert leaves these tokens out |
 
-Each unpriced model offers three fixes:
+Each unpriced model, except a decision host's, offers three fixes:
 
 - **Set price** — dollars per 1M input and output tokens, plus cache write and cache read if you
   know them. Without cache rates, cache tokens bill at the input rate × 1.25 and × 0.1.
@@ -96,8 +97,9 @@ A manual rate of $0 in and $0 out is refused: say *Included in a plan* instead, 
 never reads as a silent zero. The 30-day spend tile also says how much of its total is estimated
 from published prices rather than charged by the provider.
 
-**Dollar budgets count all of this.** Budgets read the same prices, so a price that appears, from
-the catalog or from you, also counts toward every USD ceiling whose window holds those calls.
+**Dollar budgets count all of this,** except decision calls, which no budget counts. Budgets read
+the same prices, so a price that appears, from the catalog or from you, also counts toward every
+USD ceiling whose window holds those calls.
 After upgrading from a release that left OpenRouter agent turns at $0, that history re-prices at
 once, and an agent already over its ceiling is refused on its next call. Check the ceilings under
 **Models → Access & limits → LLM budgets** when you upgrade.
@@ -137,7 +139,11 @@ Test cut off by a restart reads *Interrupted*. A refusal is the host's own words
 "TypeSafe refused (403): Must supply an API key! Check your request and try again." **Raw reply**
 shows what came back. What a Test shows is only what the server kept: changing a host's URL,
 wire, path or key forgets its Tests, and its models read *Not tested* again. A pick saved before
-hosts (an `endpoint:model` on Your language models) is tested as it was saved.
+hosts (an `endpoint:model` on Your language models) is tested as it was saved. Each answer shows
+the time of the request that answered it: a chat model is asked one question per request, so
+each answer has its own; a host that answered all three in one request shows that request's time
+on each, "812 ms, one request for 3 answers". A Test's requests are calls like any other: they
+are recorded under **Observability → Cost → Decisions** as *Test*.
 
 ### Hosts
 
@@ -203,6 +209,22 @@ decision model* on **Retrieval models**.
 
 The decision model used to lead **Agent policy → Oversight** (`/admin/agents`), which says where
 it went for one release.
+
+### What decision calls cost
+
+Every request the decision model is sent is recorded in the token ledger and shown under
+**Observability → Cost → Decisions**, by the decision that asked (or *Test*), the host and the
+model: a decision acting, one measuring with nobody listening, and a Test alike. A host that
+answers several questions at once is sent one request for them all, and that is one count; a
+chat model asked three questions is sent three. Nothing of what was judged is recorded, only who
+asked, where, the usage the reply reported, its charge and its time.
+
+A decision call is priced like any call: $0 on a host you run, the charge the host puts on its
+own reply (OpenRouter puts one on every decision), and, for a model on **Your language models**,
+that provider's prices and yours exactly as for its chat calls. A decision host whose replies
+carry no charge stays unpriced, and no price can be set for it.
+
+**No LLM budget counts decision calls,** and none refuses one: they are recorded, not capped.
 
 ## Retrieval models
 
@@ -282,7 +304,9 @@ brains are set per agent and unaffected.
 A call is refused with `429 budget_exceeded` once the spend recorded in the window reaches a
 limit, and calls resume as older spend ages out. The refusal names this tab. A dollar limit
 ignores calls nothing prices (see [When usage has no price](#when-usage-has-no-price)); a token
-limit counts everything. Every limit is off until you set it. Each box saves when you leave it.
+limit counts every token. Every limit is off until you set it. Each box saves when you leave it.
+Decision calls are recorded under **Observability → Cost** as Decisions and are not counted
+against these budgets, as the section says ([What decision calls cost](#what-decision-calls-cost)).
 
 LLM budgets were set on **Data & security → Security** (the *Limits* section) through v0.15.1;
 for one release, that tab says where they went and what they are set to.

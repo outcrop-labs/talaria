@@ -95,6 +95,7 @@ pub async fn judge_action(
         // decide. Without it an instruction like "yes, do it" has no referent.
         "card_asks": item_question,
     }))
+    .site(SITE)
     .q(
         "action",
         Question::choice(

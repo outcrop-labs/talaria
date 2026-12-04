@@ -276,6 +276,10 @@ pub async fn spend_since(
     // sqlx can't interpolate the interval literal as a bind for `now() - $1`
     // with unit attached — build `make_interval(hours => $1)` instead, which
     // stays a bound parameter.
+    //
+    // DECISION ROWS ARE NOT SPEND A BUDGET COUNTS (see `DECISION_SOURCE`):
+    // left out here and in `spend_clears_at`, the budget's whole read, so no
+    // scope — the organization, an agent, a key, an app — ever sums them.
     let sql = format!(
         "with priced as ({priced}) \
          select coalesce(sum(prompt_tokens + completion_tokens + cache_write_tokens + cache_read_tokens), 0)::bigint as tokens, \
@@ -283,11 +287,13 @@ pub async fn spend_since(
                 coalesce(sum(prompt_tokens + completion_tokens + cache_write_tokens + cache_read_tokens) filter (where cost is null), 0)::bigint as unpriced \
          from priced \
          where created_at > now() - make_interval(hours => $1) \
+           and source <> '{DECISION_SOURCE}' \
            and ($2::text is null or agent_model = $2 \
                 or ($3::text is not null and left(agent_model, length($3)) = $3))"
     );
-    // AssertSqlSafe: the only interpolation is the PRICED const above — no
-    // caller text reaches this string, and every runtime value stays a bind.
+    // AssertSqlSafe: the only interpolations are the PRICED const above and
+    // DECISION_SOURCE — no caller text reaches this string, and every
+    // runtime value stays a bind.
     let row: Option<(i64, f64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(hours)
         .bind(agent_model)
@@ -340,6 +346,7 @@ pub async fn spend_clears_at(
                   end as amount \
            from priced \
            where created_at > now() - make_interval(hours => $1) \
+             and source <> '{DECISION_SOURCE}' \
              and ($2::text is null or agent_model = $2 \
                   or ($3::text is not null and left(agent_model, length($3)) = $3)) \
          ), \
@@ -355,8 +362,8 @@ pub async fn spend_clears_at(
          order by created_at \
          limit 1"
     );
-    // AssertSqlSafe: the only interpolation is the PRICED const — every
-    // runtime value is a bind.
+    // AssertSqlSafe: the only interpolations are the PRICED const and
+    // DECISION_SOURCE — every runtime value is a bind.
     sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(hours)
         .bind(agent_model)
@@ -395,6 +402,12 @@ pub struct CostTotals {
     pub estimated_share: serde_json::Number,
     pub split: CostSplit,
     pub unpriced_cloud_tokens: i64,
+    /// Of `unpriced_cloud_tokens`, those an added decision host booked
+    /// (`endpoint` `decide:<host id>`). Only the charge on a host's own reply
+    /// prices those — no price an admin sets reaches them — so the unpriced
+    /// alert, whose fix is a price, leaves them out; the cost page shows them
+    /// with the Decisions group.
+    pub unpriced_decision_tokens: i64,
     /// Cloud tokens priced at $0 because an admin marked the model included
     /// in a plan — counted as priced, and labelled where spend is shown.
     pub included_cloud_tokens: i64,
@@ -472,6 +485,59 @@ pub struct CostPerDay {
     cloud: i32,
 }
 
+/// One line of the Decisions group: what one site (or the Test) spent on one
+/// host's model over the window.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostDecision {
+    /// The site that asked — a decide site id — or `test` for an admin's Test.
+    pub feature: String,
+    /// The decision host's id; the built-in host's (`providers`) for a pick on
+    /// Your language models.
+    pub host: String,
+    /// The Language-models endpoint a built-in-host call was made on; None
+    /// for an added host.
+    pub endpoint: Option<String>,
+    /// The host's preset.
+    pub provider: String,
+    pub llm_model: Option<String>,
+    pub endpoint_class: Option<String>,
+    /// HTTP requests. A request that answered several questions at once is
+    /// one; a chat host asked three questions made three.
+    pub calls: i64,
+    /// Every input kind, cache included.
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    /// Null when nothing on the line is priced — shown as unpriced, never $0.
+    pub cost: Option<serde_json::Number>,
+    pub unpriced_tokens: i64,
+    /// The one basis every priced row on the line shares (`local`,
+    /// `provider`, …), when they all share one.
+    pub basis: Option<String>,
+    /// Median request time, over the rows that recorded one.
+    pub median_ms: Option<i64>,
+    /// The host's name and the site's, filled by the route from the decision
+    /// registry (this crate cannot read it). None for a host since removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature_label: Option<String>,
+}
+
+/// THE DECISIONS GROUP — every decision request in the window, kept out of
+/// the per-agent table (a decision is not an agent's turn) and summed here.
+/// Its dollars are in the windows' totals like any other spend.
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostDecisions {
+    pub calls: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost: f64,
+    pub unpriced_tokens: i64,
+    pub rows: Vec<CostDecision>,
+}
+
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CostOverview {
@@ -479,16 +545,43 @@ pub struct CostOverview {
     pub per_model: Vec<CostPerModel>,
     pub per_agent: Vec<CostPerAgent>,
     pub per_day: Vec<CostPerDay>,
+    pub decisions: CostDecisions,
+}
+
+/// The Decisions group's totals, from its lines — pure.
+pub fn decisions_of(rows: Vec<CostDecision>) -> CostDecisions {
+    let mut out = CostDecisions::default();
+    for r in &rows {
+        out.calls += r.calls;
+        out.input_tokens += r.input_tokens;
+        out.output_tokens += r.output_tokens;
+        out.cost += r.cost.as_ref().and_then(|c| c.as_f64()).unwrap_or(0.0);
+        out.unpriced_tokens += r.unpriced_tokens;
+    }
+    out.rows = rows;
+    out
+}
+
+/// Which host a decision row's ledger text names: `decide:<id>` is an added
+/// host's; any other text is a Language-models endpoint, called by the
+/// built-in host (`providers`) — pure.
+pub fn decision_host_of(endpoint: &str) -> (String, Option<String>) {
+    match endpoint.strip_prefix(DECISION_PREFIX) {
+        Some(id) => (id.to_string(), None),
+        None => ("providers".to_string(), Some(endpoint.to_string())),
+    }
 }
 
 /// The token ledger overview: totals, per-model,
-/// per-agent, per-day — the Observability cost page's whole read. The nine
-/// aggregates are independent and run concurrently
-/// (alerts + /cost call it on every load).
+/// per-agent, per-day and the Decisions group — the Observability cost page's
+/// whole read. The ten aggregates are independent and run concurrently
+/// (alerts + /cost call it on every load). Decision rows count in every
+/// total; the per-agent table leaves them to their own group.
 pub async fn cost_overview(pg: &PgPool) -> Result<CostOverview, sqlx::Error> {
     let priced = priced();
     // AssertSqlSafe everywhere below: each string interpolates only the
-    // PRICED const — intervals go in as make_interval binds, never text.
+    // PRICED const and the DECISION_* consts — intervals go in as
+    // make_interval binds, never text.
     let window = |days: i32| {
         let sql = format!(
             "with priced as ({priced}) \
@@ -531,11 +624,14 @@ pub async fn cost_overview(pg: &PgPool) -> Result<CostOverview, sqlx::Error> {
                              filter (where cost is null), 0)::bigint as tokens, \
                     coalesce(sum(prompt_tokens + completion_tokens + cache_write_tokens + cache_read_tokens) \
                              filter (where cost_basis = 'included'), 0)::bigint as included, \
-                    coalesce(sum(cost) filter (where cost_basis = 'derived'), 0)::float8 as derived \
+                    coalesce(sum(cost) filter (where cost_basis = 'derived'), 0)::float8 as derived, \
+                    coalesce(sum(prompt_tokens + completion_tokens + cache_write_tokens + cache_read_tokens) \
+                             filter (where cost is null and source = '{DECISION_SOURCE}' \
+                                     and starts_with(coalesce(endpoint, ''), '{DECISION_PREFIX}')), 0)::bigint as decisions \
              from priced where created_at > now() - make_interval(days => $1) \
                and endpoint_class = 'cloud'"
         );
-        let row: (i64, i64, f64) = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        let row: (i64, i64, f64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(30)
             .fetch_one(pg)
             .await?;
@@ -622,6 +718,7 @@ pub async fn cost_overview(pg: &PgPool) -> Result<CostOverview, sqlx::Error> {
                     end as \"localShare\", \
                     coalesce(sum(prompt_tokens + completion_tokens + cache_write_tokens + cache_read_tokens) filter (where cost_basis = 'included'), 0)::bigint as included \
              from priced where created_at > now() - make_interval(days => $1) \
+               and source <> '{DECISION_SOURCE}' \
              group by agent_model \
              order by sum(prompt_tokens + completion_tokens + cache_write_tokens + cache_read_tokens) desc"
         );
@@ -687,7 +784,92 @@ pub async fn cost_overview(pg: &PgPool) -> Result<CostOverview, sqlx::Error> {
         )
     };
 
-    let (today, week, month, est, split, unpriced, per_model, per_agent, per_day) = tokio::join!(
+    // (agentModel, endpoint, provider, llmModel, class, calls, input, output,
+    //  cost, unpriced, basis, medianMs)
+    type DecisionRow = (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        Option<f64>,
+        i64,
+        Option<String>,
+        Option<i32>,
+    );
+    let decisions = async {
+        let sql = format!(
+            "with priced as ({priced}) \
+             select agent_model, coalesce(endpoint, ''), coalesce(cost_provider, ''), \
+                    llm_model, endpoint_class, \
+                    count(*)::bigint as calls, \
+                    coalesce(sum(prompt_tokens + cache_write_tokens + cache_read_tokens), 0)::bigint as input, \
+                    coalesce(sum(completion_tokens), 0)::bigint as output, \
+                    sum(cost)::float8 as cost, \
+                    coalesce(sum(prompt_tokens + completion_tokens + cache_write_tokens + cache_read_tokens) \
+                             filter (where cost is null), 0)::bigint as unpriced, \
+                    case when count(cost_basis) = count(*) and count(distinct cost_basis) = 1 \
+                         then max(cost_basis) end as basis, \
+                    percentile_disc(0.5) within group (order by latency_ms) \
+                      filter (where latency_ms is not null) as median \
+             from priced where created_at > now() - make_interval(days => $1) \
+               and source = '{DECISION_SOURCE}' \
+             group by 1, 2, 3, 4, 5 \
+             order by sum(prompt_tokens + completion_tokens + cache_write_tokens + cache_read_tokens) desc, \
+                      count(*) desc, 1, 2"
+        );
+        let rows: Vec<DecisionRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(30)
+            .fetch_all(pg)
+            .await?;
+        Ok::<_, sqlx::Error>(decisions_of(
+            rows.into_iter()
+                .map(
+                    |(
+                        agent_model,
+                        endpoint,
+                        provider,
+                        llm_model,
+                        endpoint_class,
+                        calls,
+                        input_tokens,
+                        output_tokens,
+                        cost,
+                        unpriced_tokens,
+                        basis,
+                        median,
+                    )| {
+                        let (host, endpoint) = decision_host_of(&endpoint);
+                        CostDecision {
+                            feature: agent_model
+                                .strip_prefix(DECISION_PREFIX)
+                                .unwrap_or(&agent_model)
+                                .to_string(),
+                            host,
+                            endpoint,
+                            provider,
+                            llm_model,
+                            endpoint_class,
+                            calls,
+                            input_tokens,
+                            output_tokens,
+                            cost: cost.map(js_num),
+                            unpriced_tokens,
+                            basis,
+                            median_ms: median.map(i64::from),
+                            host_label: None,
+                            feature_label: None,
+                        }
+                    },
+                )
+                .collect(),
+        ))
+    };
+
+    let (today, week, month, est, split, unpriced, per_model, per_agent, per_day, decisions) = tokio::join!(
         window(1),
         window(7),
         window(30),
@@ -696,11 +878,21 @@ pub async fn cost_overview(pg: &PgPool) -> Result<CostOverview, sqlx::Error> {
         unpriced,
         per_model,
         per_agent,
-        per_day
+        per_day,
+        decisions
     );
     let (today, week, month) = (today?, week?, month?);
-    let (est, split, (unpriced, included, derived), per_model, per_agent, per_day) =
-        (est?, split?, unpriced?, per_model?, per_agent?, per_day?);
+    let (
+        est,
+        split,
+        (unpriced, included, derived, unpriced_decisions),
+        per_model,
+        per_agent,
+        per_day,
+        decisions,
+    ) = (
+        est?, split?, unpriced?, per_model?, per_agent?, per_day?, decisions?,
+    );
     let activity: (i32, f64, Option<String>, Option<String>, Option<f64>) = sqlx::query_as(
         "select count(*)::int, coalesce(sum(cost_usd), 0)::float8, max(source), \
          to_char(max(fetched_at) at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), \
@@ -750,6 +942,7 @@ pub async fn cost_overview(pg: &PgPool) -> Result<CostOverview, sqlx::Error> {
                 other: split.2,
             },
             unpriced_cloud_tokens: unpriced,
+            unpriced_decision_tokens: unpriced_decisions,
             included_cloud_tokens: included,
             derived_cost: js_num(derived),
             provider_reported,
@@ -757,6 +950,7 @@ pub async fn cost_overview(pg: &PgPool) -> Result<CostOverview, sqlx::Error> {
         per_model,
         per_agent,
         per_day,
+        decisions,
     })
 }
 
@@ -1062,6 +1256,105 @@ pub const RELAY_SOURCE: &str = "gateway";
 /// transport never recorded. A call under a key the transport DID record
 /// carries that flow's source instead — see "Attribution" below.
 pub const UNATTENDED_SOURCE: &str = "unattended";
+
+// ── Decision calls ───────────────────────────────────────────────────────────
+//
+// THE DECISION PORT BOOKS HERE TOO, one row per HTTP request it makes
+// (talaria-decide `meter.rs`): a site's call, a shadow comparison and an
+// admin's Test alike. Those requests go straight to the decision host and
+// never through the relay, so the relay's writer never sees them; this is
+// their writer, into the same ledger and the same priced view.
+//
+// RECORDED, NEVER CAPPED. `spend_since` and `spend_clears_at` — the whole of
+// what a budget reads — leave decision rows out, so no LLM budget counts a
+// decision call and none can refuse one (the owner's call, 2026-12-03:
+// decisions are metered, not capped). The cost page shows them as their own
+// group, "Decisions".
+//
+// WHAT A ROW NEVER HOLDS: the state that was judged, a question, a key or any
+// ticket or message text. Its fields are the ones below and nothing else.
+
+/// The `source` of every decision row.
+pub const DECISION_SOURCE: &str = "decision";
+
+/// The prefix of a decision row's `agent_model` (`decide:<site>`, or
+/// `decide:test` for an admin's Test) AND of its `endpoint` when an added
+/// decision host made the call (`decide:<host id>`). A pick on Your language
+/// models books under the Language-models endpoint's own name instead, so
+/// that endpoint's prices and an admin's pricing of it apply exactly as they
+/// do to its chat calls.
+pub const DECISION_PREFIX: &str = "decide:";
+
+/// One decision request, as the ledger books it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionUsage {
+    /// `decide:<site>` — who asked.
+    pub caller: String,
+    /// `decide:<host id>`, or the Language-models endpoint's name.
+    pub endpoint: String,
+    /// `local` (priced at $0) or `cloud`.
+    pub class: &'static str,
+    /// The host's preset — `openrouter`, `typesafe`, `providers` …
+    pub provider: String,
+    /// The model the reply named, else the one asked for.
+    pub model: Option<String>,
+    pub counts: TokenCounts,
+    /// The charge the reply itself carried (`usage.cost`), when it did.
+    pub cost_usd: Option<f64>,
+    /// The serving provider the reply named (`provider`).
+    pub variant: Option<String>,
+    pub generation_id: Option<String>,
+    /// This request's own time.
+    pub latency_ms: u64,
+}
+
+/// Book one decision request. The insert is the row as given — the priced
+/// view decides its dollars at read time, by the same precedence as every
+/// other row: $0 on a local host, the provider's own charge, an admin's
+/// included or manual price on a Language-models endpoint, a published one,
+/// or unpriced.
+pub async fn record_decision_usage(pg: &PgPool, u: &DecisionUsage) -> Result<(), sqlx::Error> {
+    let cost = u.cost_usd.filter(|c| c.is_finite() && *c >= 0.0);
+    let latency = i32::try_from(u.latency_ms).unwrap_or(i32::MAX);
+    sqlx::query(
+        "insert into usage_events (agent_model, source, prompt_tokens, completion_tokens, \
+                                  cache_write_tokens, cache_read_tokens, reasoning_tokens, \
+                                  estimated, endpoint_class, llm_model, endpoint, \
+                                  provider_cost, cost_source, cost_provider, cost_variant, \
+                                  cost_fetched_at, generation_id, latency_ms) \
+         values ($1, $2, $3, $4, $5, $6, $7, false, $8, $9, $10, $11, \
+                 case when $11::numeric is null then null else 'provider' end, \
+                 $12, $13, case when $11::numeric is null then null else now() end, $14, $15)",
+    )
+    .bind(&u.caller)
+    .bind(DECISION_SOURCE)
+    .bind(k(u.counts.prompt_tokens))
+    .bind(k(u.counts.completion_tokens))
+    .bind(k(u.counts.cache_write_tokens))
+    .bind(k(u.counts.cache_read_tokens))
+    .bind(k(u.counts.reasoning_tokens))
+    .bind(u.class)
+    .bind(u.model.as_deref())
+    .bind(&u.endpoint)
+    .bind(cost)
+    .bind(&u.provider)
+    .bind(u.variant.as_deref().filter(|v| !v.is_empty()))
+    .bind(u.generation_id.as_deref())
+    .bind(latency)
+    .execute(pg)
+    .await?;
+    // A call on a Language-models endpoint with no charge of its own is
+    // priced from that endpoint's published rate, which the oracle may not
+    // have looked up yet. A decision host has no catalog price to look up.
+    if u.class == "cloud"
+        && cost.is_none()
+        && !u.endpoint.starts_with(DECISION_PREFIX)
+        && let Some(model) = u.model.as_deref()
+    {
+        nudge_if_unpriced(pg, &u.endpoint, model);
+    }
+    Ok(())
+}
 
 /// One relay-metered row under `source`. `record_gateway_usage_with_spend`
 /// is this with the operator-key source and no affinity key; the relay picks
@@ -1428,6 +1721,56 @@ mod tests {
     }
 
     #[test]
+    fn a_decision_rows_endpoint_names_an_added_host_or_the_language_model_it_called() {
+        assert_eq!(
+            decision_host_of("decide:openrouter-2"),
+            ("openrouter-2".to_string(), None)
+        );
+        // Any other text is a Language-models endpoint, called by the
+        // built-in host — its pricing is that endpoint's.
+        assert_eq!(
+            decision_host_of("openrouter"),
+            ("providers".to_string(), Some("openrouter".to_string()))
+        );
+    }
+
+    fn decision_line(calls: i64, tokens: i64, cost: Option<f64>, unpriced: i64) -> CostDecision {
+        CostDecision {
+            feature: "ticket-relevance".into(),
+            host: "openrouter".into(),
+            endpoint: None,
+            provider: "openrouter".into(),
+            llm_model: Some("typesafe/jev-1.13".into()),
+            endpoint_class: Some("cloud".into()),
+            calls,
+            input_tokens: tokens,
+            output_tokens: 1,
+            cost: cost.map(js_num),
+            unpriced_tokens: unpriced,
+            basis: None,
+            median_ms: None,
+            host_label: None,
+            feature_label: None,
+        }
+    }
+
+    #[test]
+    fn the_decisions_group_sums_its_lines_and_an_unpriced_line_adds_no_dollars() {
+        let d = decisions_of(vec![
+            decision_line(3, 400, Some(0.25), 0),
+            decision_line(2, 100, None, 102),
+        ]);
+        assert_eq!(d.calls, 5);
+        assert_eq!((d.input_tokens, d.output_tokens), (500, 2));
+        assert_eq!(d.cost, 0.25, "an unpriced line is not $0 — it is left out");
+        assert_eq!(d.unpriced_tokens, 102);
+        assert_eq!(d.rows.len(), 2);
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["rows"][1]["cost"], Value::Null, "shown as unpriced");
+        assert!(v["rows"][0].get("hostLabel").is_none());
+    }
+
+    #[test]
     fn estimate_is_chars_over_four_ceil() {
         assert_eq!(estimate_tokens(0), 0);
         assert_eq!(estimate_tokens(1), 1);
@@ -1754,6 +2097,111 @@ mod live_db {
             .await
             .expect("the org-wide window");
         assert!(all.tokens >= 101);
+        cleanup(&pg, &a).await;
+    }
+
+    /// One decision request booked as the decision port books it, under
+    /// `caller`, on a cloud decision host whose reply carried its charge.
+    async fn book_decision(pg: &PgPool, caller: &str, prompt: i64) {
+        record_decision_usage(
+            pg,
+            &DecisionUsage {
+                caller: caller.to_string(),
+                endpoint: format!("{DECISION_PREFIX}live-meter-host"),
+                class: "cloud",
+                provider: "openrouter".into(),
+                model: Some("typesafe/jev-1.13-20260917".into()),
+                counts: TokenCounts {
+                    prompt_tokens: prompt,
+                    completion_tokens: 1,
+                    ..TokenCounts::default()
+                },
+                cost_usd: Some(0.5),
+                variant: Some("TypeSafe".into()),
+                generation_id: Some("gen-dec-live".into()),
+                latency_ms: 812,
+            },
+        )
+        .await
+        .expect("the decision insert");
+    }
+
+    /// DECISIONS ARE METERED, NOT CAPPED: a decision row is in the ledger,
+    /// priced by its own charge, and in no budget — not the subject's, not
+    /// the organization's, and not the enforcement's. The rows go under the
+    /// test subject's own stamp, which no real decision row carries, so the
+    /// subject filter cannot be what leaves them out.
+    #[tokio::test]
+    #[ignore = "needs a migrated Postgres (DATABASE_URL)"]
+    async fn a_decision_row_is_in_the_ledger_and_in_no_budget() {
+        use crate::budget::{BudgetLimits, BudgetPolicy, check_budget_under};
+        let pg = pg().await;
+        let a = agent();
+        cleanup(&pg, &a).await;
+        let org_before = spend_since(&pg, 24, None).await.expect("the org window");
+        book_decision(&pg, &a, 900_000).await;
+
+        // In the ledger, priced by the reply's own charge, with its time.
+        let sql = format!(
+            "with priced as ({}) select source, cost::float8, cost_basis, latency_ms \
+               from priced where agent_model = $1",
+            priced_view()
+        );
+        let (source, cost, basis, latency): (String, Option<f64>, Option<String>, Option<i32>) =
+            sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(&a)
+                .fetch_one(&pg)
+                .await
+                .expect("the decision row");
+        assert_eq!(source, DECISION_SOURCE);
+        assert_eq!(cost, Some(0.5));
+        assert_eq!(basis.as_deref(), Some("provider"));
+        assert_eq!(latency, Some(812));
+
+        // In no budget read: the subject's window holds nothing…
+        let w = spend_since(&pg, 24, Some(&a)).await.expect("the window");
+        assert_eq!((w.tokens, w.cost), (0, 0.0));
+        assert_eq!(
+            spend_clears_at(&pg, 24, Some(&a), SpendUnit::Tokens, 1.0)
+                .await
+                .unwrap(),
+            None
+        );
+        // …and the organization's did not take its 900,001 tokens or its
+        // $0.50 (other tests' rows move it by far less, either way).
+        let org_after = spend_since(&pg, 24, None).await.expect("the org window");
+        assert!(org_after.tokens - org_before.tokens < 900_001);
+        assert!(org_after.cost - org_before.cost < 0.5);
+
+        // THE ENFORCEMENT: a 10-token cap on this subject, with 900,001
+        // decision tokens under its stamp, refuses nothing…
+        let policy = |hours: i64| BudgetPolicy {
+            window_hours: hours,
+            org: None,
+            per_agent: None,
+            agents: std::collections::HashMap::from([(
+                a.clone(),
+                BudgetLimits {
+                    tokens: Some(10.0),
+                    usd: Some(0.01),
+                },
+            )]),
+        };
+        assert!(
+            check_budget_under(&pg, &policy(24), &a, BudgetLimits::default())
+                .await
+                .is_none(),
+            "decision spend never reaches a cap"
+        );
+        // …and 11 tokens of an agent's own spend do: the check is live, and
+        // what it counts is only those. (Another window, so the spend cache
+        // the first check filled does not answer for this one.)
+        book(&pg, UNATTENDED_SOURCE, &a, None, 10).await;
+        let denial = check_budget_under(&pg, &policy(25), &a, BudgetLimits::default())
+            .await
+            .expect("11 tokens reach a 10-token cap");
+        assert_eq!(denial.unit, "tokens");
+        assert_eq!(denial.used, 11.0, "the decision row is not in it");
         cleanup(&pg, &a).await;
     }
 

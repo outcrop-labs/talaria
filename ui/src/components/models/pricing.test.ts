@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   REASON_CODES,
+  canFix,
   canRetry,
   emptyPriceForm,
   endpointLabel,
@@ -19,6 +20,7 @@ import {
   showsPricing,
   tokensLine,
   unpricedCount,
+  unpricedSource,
   usableRate,
   type PriceSetting,
   type UnpricedModel,
@@ -436,5 +438,28 @@ describe('usage under a provider that is gone', () => {
     expect(removedLedgerLine({ endpoint: 'x', unpriced: 1, priced: 0, fuzzy: 0 })).toBe('')
     expect(removedLabel('')).toBe('No provider recorded')
     expect(removedLabel('old-or')).toBe('old-or')
+  })
+
+  it("never files a decision host's calls as a removed provider, a provider's count or a fix", () => {
+    // `decide:<host id>` is no provider's name, gone or not: only the charge
+    // on the host's own reply prices those calls, so they offer no fix.
+    const decision: UnpricedModel = {
+      ...row('decide:requesty', 'gpt-6-luna'),
+      reason: { code: 'decision_host', text: 'A decision host\'s calls.' },
+      decisionHost: 'requesty',
+      decisionHostLabel: 'Requesty',
+    }
+    expect(canFix(decision)).toBe(false)
+    expect(canFix({ model: 'm' })).toBe(true)
+    expect(canFix({ model: '' })).toBe(false)
+    const overview: UnpricedOverview = { unpriced: [decision, row('old-or')], prices: [] }
+    expect(removedLedgers([], overview)).toEqual([{ endpoint: 'old-or', unpriced: 1, priced: 0, fuzzy: 0 }])
+    expect(unpricedCount('decide:requesty', overview)).toBe(0)
+    expect(pricingRows({ endpoint: 'decide:requesty', models: [], overview })).toEqual([])
+    // The row names the host as the Decision models tab does.
+    expect(unpricedSource(decision)).toBe('Requesty (decision host)')
+    expect(unpricedSource({ ...decision, decisionHostLabel: undefined })).toBe('requesty (decision host)')
+    expect(unpricedSource(row('openrouter'))).toBe('openrouter')
+    expect(reasonMeta('decision_host').label).toBe('decision host')
   })
 })

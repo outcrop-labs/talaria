@@ -604,7 +604,7 @@ pub async fn register_all(state: &AppState, run: Arc<RunDeps>, rt: RealtimeDeps,
                 // (`RELEVANT_MEANS` / `NOT_RELEVANT_MEANS`), because a
                 // comparison between two differently-worded questions
                 // measures the wording.
-                let ask = talaria_decide::Ask::new(subject).q(
+                let ask = talaria_decide::Ask::new(subject).site(SITE_TICKET).q(
                     "relevant",
                     talaria_decide::Question::noul_meaning(
                         talaria_harness_defs::defs::ticket_relevance::RELEVANCE_QUESTION,

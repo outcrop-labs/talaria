@@ -71,8 +71,16 @@ pub fn noul_agrees(answer: &Answer, baseline: &str) -> bool {
 /// shadow costs an unconfigured install one `get_state_hot` read and
 /// nothing else. No request, and no row: a silence is a measurement of a port
 /// that was on (see `Measured`).
+///
+/// The measurement is a real request, and the token ledger books it under the
+/// comparison's site (an ask that already names one keeps it).
 pub fn compare(state: &AppState, cmp: Compare, ask: Ask) {
     let state = state.clone();
+    let ask = if ask.site.is_some() {
+        ask
+    } else {
+        ask.site(cmp.site)
+    };
     tokio::spawn(async move {
         let http = talaria_retrieval_http::real_http();
         let judgment = measure(&state, &http, &ask)
@@ -341,9 +349,9 @@ pub struct SiteShadow {
     /// day it starts pointing somewhere new.
     pub models: Vec<ModelTally>,
     /// WHAT THIS SITE HAS COST, in billable input tokens, over the rows where
-    /// the provider reported them. These calls never reach the token ledger
-    /// (a decision is not a conversation), so this is the only place a site's
-    /// cost is visible at all.
+    /// the provider reported them — the census's own figure, per judgment.
+    /// The dollars are on Observability › Cost, where the token ledger books
+    /// every decision request once under its site (`meter.rs`).
     pub tokens_in: i64,
     /// Rows that carried a usage report, so the figure above has a
     /// denominator: a provider that reports nothing shows 0 of N here rather
@@ -624,10 +632,10 @@ mod tests {
         // And the agreement rate's denominator is `answered`, never
         // `answered + acted` — the panel divides by what it is given.
         assert_ne!(v[0]["answered"], v[0]["compared"]);
-        // COST, which nothing else in Talaria can answer for these calls: they
-        // never reach the token ledger, so this is the only place a site's
-        // spend is visible. `metered` is the denominator — a provider that
-        // reports no usage shows 0 of N rather than appearing free.
+        // COST, as the census counts it, per judgment (the token ledger
+        // books the dollars, per request). `metered` is the denominator — a
+        // provider that reports no usage shows 0 of N rather than appearing
+        // free.
         assert_eq!(v[0]["tokensIn"], serde_json::json!(1_480));
         assert_eq!(v[0]["metered"], serde_json::json!(7));
         // And the model breakdown, which is what stops an alias rollover from

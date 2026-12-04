@@ -8,7 +8,9 @@
 // doc: so a deleted endpoint's history can still be priced. Pricing is
 // doc: read-time: every past row of the model re-prices at once, and each
 // doc: answer says how (`repriced`). Precedence: the provider's own charge,
-// doc: then included, then a published price, then a manual rate.
+// doc: then included, then a published price, then a manual rate. A decision
+// doc: host's ledger text (`decide:<host id>`) is a 400: only the charge on
+// doc: the host's own reply prices its calls.
 
 use axum::Json;
 use axum::extract::State;

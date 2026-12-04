@@ -37,6 +37,7 @@ use talaria_gateway::provider::{
 };
 use talaria_gateway::registry::{LlmEndpoint, list_endpoints};
 use talaria_gateway::upstream::endpoint_defaults;
+use talaria_gateway::usage::DECISION_PREFIX;
 use talaria_state::AppState;
 
 use crate::NoAnswer;
@@ -441,6 +442,59 @@ pub struct Target {
     /// a System One request's own `provider` field, as the relay carries them
     /// into every chat call to that endpoint.
     pub provider_prefs: Option<Value>,
+    /// WHAT THE TOKEN LEDGER BOOKS THIS TARGET'S REQUESTS UNDER (`meter.rs`):
+    /// `decide:<host id>` for an added host, and the Language-models
+    /// endpoint's own name for a pick on Your language models — whose calls
+    /// are that endpoint's chat calls, priced as its chat calls are.
+    pub books_as: String,
+    /// Where it runs, as the ledger prices it: `local` ($0) or `cloud`. An
+    /// added host's preset says Cloud, or its URL decides (`infer_class`); a
+    /// Language-models endpoint's own class decides for the built-in host.
+    pub class: &'static str,
+}
+
+/// LOCAL OR CLOUD BY ADDRESS — the rule Language models infers an
+/// endpoint's class by (`inferClass`, ui/src/lib/models.ts), so a host and
+/// the provider at the same address are filed alike: localhost, a loopback
+/// or private IPv4 address, or a bare name with no dot is your own network;
+/// anything else is a cloud. Pure.
+pub fn infer_class(url: &str) -> &'static str {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = rest.split(['/', ':']).next().unwrap_or("");
+    let private_172 = host
+        .strip_prefix("172.")
+        .and_then(|r| r.split('.').next())
+        .and_then(|o| o.parse::<u8>().ok())
+        .is_some_and(|o| (16..=31).contains(&o));
+    let local = host == "localhost"
+        || host.starts_with("localhost.")
+        || host.starts_with("127.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || private_172
+        || !host.contains('.');
+    if local { "local" } else { "cloud" }
+}
+
+/// An added host's class: a Cloud preset is a cloud wherever it points;
+/// anything else is the class of the address its requests go to.
+pub fn host_class(hosting: crate::config::Hosting, url: &str) -> &'static str {
+    match hosting {
+        crate::config::Hosting::Cloud => "cloud",
+        _ => infer_class(url),
+    }
+}
+
+/// A Language-models endpoint's class, as the ledger books it.
+fn endpoint_class(ep: &LlmEndpoint) -> &'static str {
+    if ep.class == "local" {
+        "local"
+    } else {
+        "cloud"
+    }
 }
 
 /// WHERE THIS PICK'S REQUEST GOES. Every refusal is a sentence for the Test
@@ -493,6 +547,8 @@ pub async fn target(state: &AppState, s: &DecideState, pick: &Pick) -> Result<Ta
         label: host.label.clone(),
         wire,
         ceiling: logprob_ceiling(&url),
+        books_as: format!("{DECISION_PREFIX}{}", pick.host),
+        class: host_class(meta.hosting, &url),
         url,
         key,
         model,
@@ -628,6 +684,8 @@ async fn builtin_target(
         timeout_ms: s.timeout(),
         endpoint: None,
         provider_prefs: None,
+        books_as: ep.name.clone(),
+        class: endpoint_class(ep),
     })
 }
 
@@ -663,6 +721,8 @@ pub fn endpoint_form_target(
             at_base: true,
         }),
         provider_prefs: None,
+        books_as: ep.name.clone(),
+        class: endpoint_class(ep),
     })
 }
 
@@ -1276,6 +1336,8 @@ mod tests {
             timeout_ms: 4_000,
             endpoint,
             provider_prefs,
+            books_as: "decide:openrouter".into(),
+            class: "cloud",
         };
         let ask = crate::Ask::new(json!({"ticket": "checkout is down"}))
             .q("q", crate::Question::noul("Is this urgent?"));
@@ -1716,5 +1778,39 @@ mod tests {
         // A host with a key of its own is not left without one.
         s.keys.insert("lab".into(), "seal".into());
         assert_eq!(endpoint_use(&s, &list[0], &list).pick_host, None);
+    }
+
+    #[test]
+    fn a_host_is_local_or_cloud_by_the_rule_language_models_files_an_endpoint_by() {
+        // inferClass (ui/src/lib/models.ts): your own network is $0 in the
+        // ledger; anything else is a cloud a price must come from.
+        for local in [
+            "http://localhost:1234/v1/systemone",
+            "http://127.0.0.1:8080/predict",
+            "http://10.0.0.5/v1",
+            "http://192.168.1.20:1234",
+            "http://172.16.0.2/v1",
+            "http://172.31.255.1/v1",
+            "http://tei:8080/predict",
+        ] {
+            assert_eq!(infer_class(local), "local", "{local}");
+        }
+        for cloud in [
+            "https://openrouter.ai/api/alpha/decisions",
+            "https://lmstudio.example.com/api/v1",
+            "http://172.32.0.1/v1",
+            "http://8.8.8.8/v1",
+        ] {
+            assert_eq!(infer_class(cloud), "cloud", "{cloud}");
+        }
+        // A Cloud preset is a cloud wherever it points; a self-hosted preset
+        // at a public address is that address's class.
+        use crate::config::Hosting;
+        assert_eq!(host_class(Hosting::Cloud, "http://127.0.0.1:9"), "cloud");
+        assert_eq!(
+            host_class(Hosting::SelfHosted, "https://lmstudio.example.com"),
+            "cloud"
+        );
+        assert_eq!(host_class(Hosting::Inferred, "http://192.168.1.2"), "local");
     }
 }

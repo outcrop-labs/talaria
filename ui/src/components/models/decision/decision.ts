@@ -111,10 +111,21 @@ export interface CatalogReply {
  *  `fetchedAt`). */
 export type CachedCatalog = Omit<CatalogReply, 'fetchedAt'> & { at?: number }
 
-/** One primitive's outcome in a Test. */
+/** One primitive's outcome in a Test. `latencyMs` is the time of the request
+ *  that answered it, and `fanned` how many answers that one request gave: a
+ *  chat host asks one question per request, a System One host all of them in
+ *  one (absent from an api that predates it). */
 export type Outcome =
-  | { answered: true; calibrated: boolean; answer: unknown; certainty?: number; latencyMs?: number; model?: string | null }
+  | { answered: true; calibrated: boolean; answer: unknown; certainty?: number; latencyMs?: number; fanned?: number; model?: string | null }
   | { answered: false; kind: string; status?: number; message: string }
+
+/** An answer's time as the Test says it: its own request's, or — when one
+ *  request answered several — that request's, saying it was shared. */
+export function latencyWords(o: { latencyMs?: number; fanned?: number }): string | null {
+  if (o.latencyMs === undefined) return null
+  const ms = `${o.latencyMs.toLocaleString('en-US')} ms`
+  return (o.fanned ?? 1) > 1 ? `${ms}, one request for ${o.fanned} answers` : ms
+}
 
 /** One kept Test, as GET /api/admin/decide's `probes` reads it. The server
  *  owns it: `running` while the task runs, `interrupted` when the api

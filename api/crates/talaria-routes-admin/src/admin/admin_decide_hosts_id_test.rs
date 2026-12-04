@@ -3,7 +3,12 @@
 // charge someone wants refunded today: does it ask for money back, which team
 // takes it, how upset is the writer), answering {ok, model, latencyMs,
 // outcomes: {noul?, choice?, score?}, refusal?: {kind, status?, message}} — a
-// refusal in the host's own words, quoted with any key struck. On the built-in
+// refusal in the host's own words, quoted with any key struck. An answered
+// outcome's latencyMs is the time of the request that answered it, and its
+// fanned how many answers that one request gave (a chat host asks one per
+// request; a System One host all three in one). Each request the Test makes is
+// booked in the token ledger as a Test (Observability › Cost, Decisions),
+// counted against no budget. On the built-in
 // host (`providers`) `model` is required: with `endpoint`, the Language-models
 // endpoint and its model, whole; without one, a pick saved before hosts
 // (`endpoint:model` or a bare id), resolved as a decision call resolves it.

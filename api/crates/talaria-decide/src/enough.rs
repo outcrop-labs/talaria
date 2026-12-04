@@ -138,6 +138,7 @@ pub async fn judge_enough(
     measure_one(
         state,
         http,
+        SITE,
         state_of(question, scope_read, findings, round, rounds, mode),
         Question::noul_meaning(
             "Do the findings below already answer the `ask` well enough to write the report at the stated `depth`, with no further searching?",

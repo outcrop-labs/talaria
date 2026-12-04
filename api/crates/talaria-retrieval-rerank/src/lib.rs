@@ -632,7 +632,8 @@ async fn rerank_dispatch(
             let mut ask = talaria_decide::Ask::new(json!({
                 "query": query,
                 "candidates": candidates,
-            }));
+            }))
+            .site("rerank");
             for i in 0..texts.len() {
                 ask = ask.q(
                     i.to_string(),

@@ -80,7 +80,6 @@ pub(crate) async fn dispatch(
     ask: &Ask,
 ) -> Result<BTreeMap<String, Judgment>, NoAnswer> {
     let wire = t.wire;
-    let started = std::time::Instant::now();
     let (url, key, model, timeout) = (&t.url, &t.key, &t.model, t.timeout_ms);
     // Built, sealed and shaped for this target before anything is sent — see
     // `outbound` and `outbound_for`.
@@ -104,11 +103,6 @@ pub(crate) async fn dispatch(
         }
     }
 
-    // The provider's own account of the request — tokens billed and which
-    // model actually answered. A wire that reports nothing leaves it empty
-    // rather than zero.
-    let mut report = Reported::default();
-    let mut reads: BTreeMap<String, Read> = BTreeMap::new();
     // THE FIRST REFUSAL IS KEPT. The chat wire makes one call per question,
     // and a config that is wrong is wrong for all of them — so when nothing
     // comes back, the reason reported is the endpoint's own words from the
@@ -119,7 +113,15 @@ pub(crate) async fn dispatch(
     // Questions the model answered with a refusal of its own — documented,
     // and not a fault. Reported only when nothing else came back.
     let mut declined: Option<String> = None;
+    // Each answer, with the request it came from (an index into `spent`).
+    let mut reads: BTreeMap<String, (Read, usize)> = BTreeMap::new();
+    // EACH REQUEST'S OWN ACCOUNT — the provider's report of what it billed
+    // and which model answered, and how long it took. Per request, never
+    // summed over the ask: a chat host asked three questions makes three
+    // requests, and each answer is the cost and the time of its own.
+    let mut spent: Vec<(Reported, u64)> = Vec::new();
     for req in &requests {
+        let sent = std::time::Instant::now();
         let reply = match send(http, "POST", url, Some(&req.body), key.as_deref(), timeout).await {
             Ok(v) => v,
             Err(e) => {
@@ -135,20 +137,29 @@ pub(crate) async fn dispatch(
                 {
                     talaria_gateway::params::remember_param(&state.pg, &ep.name, m, &param);
                 }
+                // NO REPLY, NOTHING BOOKED: unreachable, timed out, or a
+                // non-2xx whose body carries no usage on any host observed.
                 refused = refused.or(Some(e));
                 continue;
             }
         };
-        // ONE CALL PER QUESTION on the chat wire, so usage ACCUMULATES rather
-        // than being overwritten — the alternative reports a five-question
-        // fan-out as the cost of its last call. A failed generation can still
-        // have been billed, so this is read before the body is judged.
+        let took = millis(sent.elapsed());
+        // The provider's account of THIS request. A failed generation can
+        // still have been billed, so this is read before the body is judged.
         let this = reported(&reply);
-        report.tokens_in = add(report.tokens_in, this.tokens_in);
-        report.tokens_out = add(report.tokens_out, this.tokens_out);
-        report.model = report.model.or(this.model);
+        let refusal = refusal_in_body(&reply, key.as_deref());
+        // ONE LEDGER ROW PER REQUEST THAT CAME BACK — a refusal in a 2xx only
+        // when its body says it was billed (`meter::books`).
+        if crate::meter::books(&reply, refusal.is_some()) {
+            crate::meter::book(
+                &state.pg,
+                crate::meter::row(t, ask.site, &reply, model.as_deref(), took),
+            );
+        }
+        let at = spent.len();
+        spent.push((this, took));
         // A 2xx that is a failure in its own words.
-        if let Some(e) = refusal_in_body(&reply, key.as_deref()) {
+        if let Some(e) = refusal {
             tracing::warn!("decide: {url} answered 2xx with an error: {}", e.sentence());
             refused = refused.or(Some(e));
             continue;
@@ -156,7 +167,11 @@ pub(crate) async fn dispatch(
         match req.question.as_deref() {
             // Every question in one round trip: systemone.
             None => {
-                reads.extend(systemone_answers(&reply, ask));
+                reads.extend(
+                    systemone_answers(&reply, ask)
+                        .into_iter()
+                        .map(|(id, r)| (id, (r, at))),
+                );
                 if declined.is_none() && !systemone_declined(&reply, ask).is_empty() {
                     // A System One refusal carries no words of its own.
                     declined = Some(String::new());
@@ -177,7 +192,7 @@ pub(crate) async fn dispatch(
                     }
                 };
                 if let Some(r) = read {
-                    reads.insert(id.to_string(), r);
+                    reads.insert(id.to_string(), (r, at));
                 }
             }
         }
@@ -194,33 +209,56 @@ pub(crate) async fn dispatch(
             return Err(NoAnswer::Declined(words));
         }
     }
+    Ok(judgments(t, model.as_deref(), reads, &spent))
+}
 
-    let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-    // THE REQUEST'S USAGE RIDES EVERY ANSWER IT PRODUCED. The request is what
-    // was billed; splitting it per question would invent a number, so `fanned`
-    // says how many shared it and a reader divides.
-    let fanned = u32::try_from(reads.len()).unwrap_or(u32::MAX);
-    // The model the reply named, falling back to the one we asked for on a
-    // wire that reports none — never the other way round.
-    let answered_by = report.model.clone().or_else(|| model.clone());
-    Ok(reads
+/// A duration in whole milliseconds.
+fn millis(d: std::time::Duration) -> u64 {
+    d.as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+/// EACH ANSWER WITH THE ACCOUNT OF THE REQUEST IT CAME FROM — pure.
+///
+/// A request's usage and time ride every answer it produced: the request is
+/// what was billed and timed, and splitting either per question would invent
+/// a number, so `fanned` says how many answers shared it. Where the wire made
+/// one request per question, each answer's figures are its own request's.
+fn judgments(
+    t: &Target,
+    requested: Option<&str>,
+    reads: BTreeMap<String, (Read, usize)>,
+    spent: &[(Reported, u64)],
+) -> BTreeMap<String, Judgment> {
+    let mut shared = vec![0u32; spent.len()];
+    for (_, at) in reads.values() {
+        shared[*at] = shared[*at].saturating_add(1);
+    }
+    // The model a reply named, falling back to the first any reply named and
+    // then to the one we asked for — never the other way round.
+    let any_named = spent.iter().find_map(|(r, _)| r.model.clone());
+    reads
         .into_iter()
-        .map(|(id, (answer, calibrated))| {
+        .map(|(id, ((answer, calibrated), at))| {
+            let (report, took) = &spent[at];
             (
                 id,
                 Judgment {
                     answer,
                     calibrated,
                     provider: t.preset.clone(),
-                    model: answered_by.clone(),
-                    latency_ms,
+                    model: report
+                        .model
+                        .clone()
+                        .or_else(|| any_named.clone())
+                        .or_else(|| requested.map(str::to_string)),
+                    latency_ms: *took,
                     tokens_in: report.tokens_in,
                     tokens_out: report.tokens_out,
-                    fanned,
+                    fanned: shared[at],
                 },
             )
         })
-        .collect())
+        .collect()
 }
 
 // ── What leaves this process ─────────────────────────────────────────────────
@@ -377,7 +415,12 @@ pub(crate) fn sealed(ask: &Ask) -> Ask {
             (id.clone(), q)
         })
         .collect();
-    Ask { state, questions }
+    Ask {
+        state,
+        questions,
+        // Never sent — the ledger's, not the host's.
+        site: ask.site,
+    }
 }
 
 /// Every string leaf, through `seal_content`. Keys are left alone: they are
@@ -402,16 +445,6 @@ fn seal_text_leaf(text: &str, vault: &mut SecretVault) -> String {
         // `seal_content` maps a string to a string; anything else would be a
         // change in the gateway this crate should hear about loudly.
         other => other.to_string(),
-    }
-}
-
-/// Sum two optional counts, keeping "not reported" distinct from zero: a
-/// present count plus an absent one is the present count, and two absent ones
-/// stay absent.
-fn add(a: Option<u32>, b: Option<u32>) -> Option<u32> {
-    match (a, b) {
-        (None, None) => None,
-        (x, y) => Some(x.unwrap_or(0).saturating_add(y.unwrap_or(0))),
     }
 }
 
@@ -2306,7 +2339,94 @@ mod tests {
             ceiling: crate::hosts::logprob_ceiling(url),
             endpoint: None,
             provider_prefs: None,
+            books_as: "decide:h".into(),
+            class: crate::hosts::infer_class(url),
         }
+    }
+
+    fn spent(tokens_in: u32, model: Option<&str>, took: u64) -> (Reported, u64) {
+        (
+            Reported {
+                tokens_in: Some(tokens_in),
+                tokens_out: Some(1),
+                model: model.map(String::from),
+            },
+            took,
+        )
+    }
+
+    fn read_from(at: usize) -> (Read, usize) {
+        ((Answer::Noul(0.9), true), at)
+    }
+
+    #[test]
+    fn each_answer_carries_its_own_requests_time_and_usage() {
+        // THE BUG THIS PINS, found by hand: the chat wire asks one question
+        // per request, and every answer carried the WHOLE ask's time — a
+        // 3-question Test of a 20 s model read "60009 ms" on each answer —
+        // and the three requests' usage summed onto each.
+        let t = target(WIRE_CHAT, "http://127.0.0.1:9/v1/chat/completions");
+        let reads = BTreeMap::from([
+            ("choice".to_string(), read_from(0)),
+            ("noul".to_string(), read_from(1)),
+            ("score".to_string(), read_from(2)),
+        ]);
+        let per = [
+            spent(60, Some("m-2026"), 20_003),
+            spent(61, None, 20_001),
+            spent(62, None, 20_005),
+        ];
+        let j = judgments(&t, Some("m"), reads, &per);
+        assert_eq!(j["choice"].latency_ms, 20_003);
+        assert_eq!(j["noul"].latency_ms, 20_001);
+        assert_eq!(j["score"].latency_ms, 20_005);
+        assert_eq!(
+            (j["noul"].tokens_in, j["noul"].tokens_out),
+            (Some(61), Some(1)),
+            "its own request's usage, not the three summed"
+        );
+        for id in ["choice", "noul", "score"] {
+            assert_eq!(j[id].fanned, 1, "{id}: one request, one answer");
+            // A reply that named no model takes the one another reply named,
+            // then the one asked for.
+            assert_eq!(j[id].model.as_deref(), Some("m-2026"), "{id}");
+        }
+    }
+
+    #[test]
+    fn answers_one_request_gave_share_its_time_and_say_how_many_shared_it() {
+        // System One: three answers in ONE request. Each keeps that request's
+        // time and usage — splitting either would invent a number — and
+        // `fanned` says three shared them.
+        let t = target(WIRE_SYSTEMONE, "http://127.0.0.1:9/v1/systemone");
+        let reads = BTreeMap::from([
+            ("choice".to_string(), read_from(0)),
+            ("noul".to_string(), read_from(0)),
+            ("score".to_string(), read_from(0)),
+        ]);
+        let j = judgments(
+            &t,
+            Some("jev-latest"),
+            reads,
+            &[spent(476, Some("jev-1.13"), 812)],
+        );
+        for id in ["choice", "noul", "score"] {
+            assert_eq!(j[id].latency_ms, 812, "{id}");
+            assert_eq!(j[id].fanned, 3, "{id}");
+            assert_eq!(j[id].tokens_in, Some(476), "{id}");
+            assert_eq!(j[id].model.as_deref(), Some("jev-1.13"), "{id}");
+        }
+        // A request that gave no readable answer still counted for nothing:
+        // the answers that did come back are their own requests' alone.
+        let reads = BTreeMap::from([("noul".to_string(), read_from(1))]);
+        let j = judgments(
+            &t,
+            None,
+            reads,
+            &[spent(9, None, 4_000), spent(40, None, 300)],
+        );
+        assert_eq!((j["noul"].latency_ms, j["noul"].fanned), (300, 1));
+        assert_eq!(j["noul"].tokens_in, Some(40));
     }
 
     #[test]

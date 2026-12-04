@@ -5392,6 +5392,17 @@ alter table tasks drop column if exists conversation_id`,
   // talaria-gateway), and that sealed a removed key straight back in. The
   // sealing skips a row with this stamp; saving a key clears it.
   `alter table llm_endpoints add column if not exists key_removed_at timestamptz`,
+  // ── Decision calls reach the token ledger (2026-12-04) ──────────────────
+  // Every HTTP request the decision port makes is booked in usage_events now
+  // (source 'decision', agent_model `decide:<site>`, endpoint `decide:<host
+  // id>` or the Language-models endpoint a pick on Your language models
+  // called — talaria-decide meter.rs), so the comment on decide_shadow's
+  // token columns above ("they never reach usage_events") is history: those
+  // columns stay the census's per-judgment figure, and the dollars are here.
+  // No LLM budget counts a decision row (talaria-gateway usage.rs,
+  // spend_since). This is the request's own time, which a decision row
+  // carries; NULL on every other row.
+  `alter table usage_events add column if not exists latency_ms integer`,
 ]
 
 // One row per APPLIED statement, keyed by its index in MIGRATIONS. The checksum

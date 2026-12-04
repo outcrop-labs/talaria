@@ -28,6 +28,7 @@ export const REASON_CODES = [
   'endpoint_gone',
   'no_endpoint',
   'no_model',
+  'decision_host',
 ] as const
 export type ReasonCode = (typeof REASON_CODES)[number]
 
@@ -44,6 +45,7 @@ export const REASON_META: Record<ReasonCode, { label: string; tone: ChipTone }> 
   endpoint_gone: { label: 'endpoint removed', tone: 'neutral' },
   no_endpoint: { label: 'no endpoint recorded', tone: 'neutral' },
   no_model: { label: 'no model recorded', tone: 'neutral' },
+  decision_host: { label: 'decision host', tone: 'neutral' },
 }
 
 export const reasonMeta = (code: string): { label: string; tone: ChipTone } =>
@@ -73,6 +75,11 @@ export interface UnpricedModel {
   /** OpenRouter's entry for a model another host serves under the same
    *  last path segment — offered, never applied. */
   suggestion?: Suggestion
+  /** Set when an added decision host booked these calls (`decide:<host id>`):
+   *  only the charge on the host's own reply prices them, so the row offers
+   *  no fix. `decisionHostLabel` is its name now, absent once removed. */
+  decisionHost?: string
+  decisionHostLabel?: string
 }
 
 export interface Suggestion {
@@ -149,8 +156,14 @@ export const PRICING_QUERY_KEYS = [['cost-unpriced'], ['cost'], ['alerts'], ['fl
 export const endpointLabel = (endpoint: string): string => (endpoint === '' ? '(no endpoint)' : endpoint)
 
 /** Rows booked without a model id can be priced by nothing — they age out of
- *  the window — so they offer no fixes (the api would refuse them). */
-export const canFix = (m: Pick<UnpricedModel, 'model'>): boolean => m.model !== ''
+ *  the window — and neither can a decision host's, which only the charge on
+ *  its own reply prices: neither offers a fix (the api would refuse both). */
+export const canFix = (m: Pick<UnpricedModel, 'model' | 'decisionHost'>): boolean => m.model !== '' && !m.decisionHost
+
+/** What the unpriced list calls the source of a row: the provider's name, or
+ *  a decision host's, said as one. */
+export const unpricedSource = (m: Pick<UnpricedModel, 'endpoint' | 'decisionHost' | 'decisionHostLabel'>): string =>
+  m.decisionHost ? `${m.decisionHostLabel ?? m.decisionHost} (decision host)` : endpointLabel(m.endpoint)
 
 /** "priced as openai/gpt-4o (fuzzy match)". */
 export const pricedAsLabel = (matchedId: string): string => `priced as ${matchedId} (fuzzy match)`
