@@ -161,7 +161,11 @@ const PRIVATE_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa']
 function ownNetwork(host: string): boolean {
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
   if (v4) {
-    const [a, b, c, d] = v4.slice(1).map(Number) as [number, number, number, number]
+    // Canonical octets only, as Rust's parser takes them: `010.0.0.5` is not
+    // 10.0.0.5 to every resolver, so it is a name — and a dotted name is a cloud.
+    const octets = v4.slice(1)
+    if (octets.some((o) => o.length > 1 && o.startsWith('0'))) return false
+    const [a, b, c, d] = octets.map(Number) as [number, number, number, number]
     if ([a, b, c, d].some((o) => o > 255)) return false
     return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254)
   }

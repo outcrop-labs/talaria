@@ -33,6 +33,8 @@ const CLOUD = [
   'http://127.evil.example/v1',
   'http://localhost.example.com/v1',
   'http://192.168.1.300/v1',
+  'http://010.0.0.5/v1',
+  'http://192.168.001.2/v1',
   'http://[2001:db8::1]/v1',
   'http://192.168.1.2@decide.example.com/v1',
 ]

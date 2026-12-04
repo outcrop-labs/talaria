@@ -236,7 +236,7 @@ pub fn row(
     let requested = || requested_model.map(str::to_string);
     // A Language-models endpoint's call books the id it sent, as the relay
     // books its chat calls — the id every price of that endpoint is keyed by.
-    let model = if t.books_as.starts_with(DECISION_PREFIX) {
+    let model = if t.host != BUILTIN_HOST {
         named().or_else(requested)
     } else {
         requested().or_else(named)
@@ -309,7 +309,13 @@ mod tests {
 
     fn target(preset: &str, books_as: &str, class: &'static str) -> Target {
         Target {
-            host: books_as.trim_start_matches(DECISION_PREFIX).into(),
+            // As hosts.rs builds them: the built-in host is one host whatever
+            // endpoint it runs on; an added host is its id.
+            host: if preset == BUILTIN_HOST {
+                BUILTIN_HOST.into()
+            } else {
+                books_as.trim_start_matches(DECISION_PREFIX).into()
+            },
             preset: preset.into(),
             label: "Host".into(),
             wire: crate::config::WIRE_SYSTEMONE,
@@ -501,6 +507,11 @@ mod tests {
         );
         // An ask that named no site is booked so the page shows it.
         assert_eq!(r.caller, "decide:unattributed");
+        // Even an endpoint named like a decision host's ledger text — one
+        // made before the fleet refused such names — is the built-in host's.
+        let t = target(BUILTIN_HOST, "decide:lab", "cloud");
+        let r = row(&t, None, &reply, Some("gpt-4o"), 90, &Said::default());
+        assert_eq!(r.model.as_deref(), Some("gpt-4o"));
         // An added host's row names the model that answered instead: an
         // alias asked for is a question, and only its own charge prices it.
         let added = target("openai", "decide:openai", "cloud");
