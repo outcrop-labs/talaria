@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 use talaria_retrieval_http::HttpFetch;
 use talaria_state::AppState;
 
-use crate::{Answer, Judgment, Question, ask_one, shadow, sites};
+use crate::{Answer, Judgment, Measured, Question, measure_one, shadow, sites};
 
 /// The census id this site records and reads its switch under.
 pub const SITE: &str = "research-enough";
@@ -114,11 +114,13 @@ fn state_of(
 
 /// Judge whether the findings so far answer the ask.
 ///
-/// Answers the judgment rather than a boolean, so the caller can record it
+/// Answers the measurement rather than a boolean, so the caller can record it
 /// before it decides whether it is allowed to act on it — an agreement rate
 /// computed over only the acted-on half is not one.
 ///
-/// `None` when there is nothing to judge: an empty ask, or no findings yet.
+/// `NotAsked` when there is nothing to judge — an empty ask, or no findings
+/// yet — and when the port is off. Neither is a silence: nothing was put to a
+/// model, so the ledger gets no row.
 #[allow(clippy::too_many_arguments)] // each argument names one fact the question reads
 pub async fn judge_enough(
     state: &AppState,
@@ -129,11 +131,11 @@ pub async fn judge_enough(
     round: u64,
     rounds: u64,
     mode: &str,
-) -> Option<Judgment> {
+) -> Measured<Judgment> {
     if question.trim().is_empty() || findings.iter().all(|f| f.trim().is_empty()) {
-        return None;
+        return Measured::NotAsked;
     }
-    ask_one(
+    measure_one(
         state,
         http,
         state_of(question, scope_read, findings, round, rounds, mode),
@@ -164,7 +166,8 @@ fn says_enough(judged: Option<Judgment>) -> bool {
 ///
 /// `false` is what the loop did before this site existed — with the port off,
 /// the site off, no judgment, or a judgment below the floor, a run spends
-/// every round it was given, exactly as it always has.
+/// every round it was given, exactly as it always has. With the port off it
+/// also records nothing: there was no question, so there is no silence.
 #[allow(clippy::too_many_arguments)] // the run's facts, one argument each — same list as judge_enough plus the row the ledger points at
 pub async fn enough_now(
     state: &AppState,
@@ -181,7 +184,7 @@ pub async fn enough_now(
         state, http, question, scope_read, findings, round, rounds, mode,
     )
     .await;
-    shadow::record(
+    shadow::record_measured(
         &state.pg,
         &shadow::Compare {
             site: SITE,
@@ -191,10 +194,10 @@ pub async fn enough_now(
             baseline: BASELINE.to_string(),
             agrees: agrees_with_the_budget,
         },
-        judged.as_ref(),
+        &judged,
     )
     .await;
-    says_enough(sites::acted(&state.pg, SITE, judged).await)
+    says_enough(sites::acted(&state.pg, SITE, judged.answer()).await)
 }
 
 #[cfg(test)]

@@ -1,0 +1,22 @@
+- **Decision models: Talaria now reads the reply shapes hosts actually send, and an install with decisions switched off records nothing.**
+  - **Score answers.** Jev's Score answers are calibrated again. The per-level distribution is read as the object keyed `"0"`..`"n"` that TypeSafe and OpenRouter document, or as the `[{value, probability}]` list Requesty documents. The bare array of numbers is no longer read: no host sends it, and reading it left every Jev Score answer uncalibrated.
+  - **Model ids.** A model catalog offers each row's `id` before its display `name`. OpenRouter's decision catalog now offers `typesafe/jev-1.14`, not "TypeSafe: Jev 1.14".
+  - **Errors that arrive as a 200.** On the System One and chat wires alike, a 200 whose body carries only an error is reported as a refusal, quoting the provider's message. OpenRouter documents this case: once a provider has sent its headers, the status is already 200.
+  - **Declined questions.** A question the model declines is reported as declined, not as unreadable. This covers `{"type":"refusal"}` and a chat model's `message.refusal`.
+  - **Redaction and sealing.** Quoted provider text has any key-shaped span redacted before it is logged or shown. Before any decision host sees a request, every string in the decision's state and every question's text passes through the gateway's credential seal.
+  - **The capability sheet follows the wire.** What a provider can answer now comes from the wire it speaks. A custom endpoint speaking `predict` no longer claims Score or several questions per request.
+  - **Off records nothing.** With no decision model chosen, the sites that measure the port write no rows: the ticket gate, research-enough, research-scope and action-select. An untouched install's census therefore reads Off. A chosen model that cannot answer, for example one with no key, still records its silences. A research round with nothing to judge no longer writes one.
+  - **No change to the UI or the routes.**
+
+  Verified: CI, through this PR's checks. The talaria-decide unit tests run against fixtures captured on 2026-12-03 from public URLs. Each fixture is listed in `sources.rs` with its URL, and a test fails on any fixture without a row there.
+  - TypeSafe's OpenAPI `ScoreAnswer` example reads as position 1.7 over `[0.1, 0.1, 0.8]`, calibrated.
+  - OpenRouter's documented decision reads all three answers, with Score at 1.99, and names the dated model.
+  - Requesty's Luna answer reads as 3.1. A bare array reads as uncalibrated.
+  - Every row of OpenRouter's live decision catalog reads as its `id`.
+  - OpenRouter's two documented 200-with-error bodies, the top-level one and the one on the chat choice, become refusals quoting "Provider returned error" and "Provider disconnected mid-stream".
+  - Requesty's documented refusal is declined, and a key echoed in an error is redacted.
+  - On each of the three wires, a token placed throughout the state never reaches a request body.
+  - The System One request equals OpenRouter's documented request example.
+  - The provider list's capability fields are unchanged for every provider.
+  - A custom endpoint on `predict` refuses a Score and refuses two questions in one request.
+  - Live (`decide_shadow_live`): with the port off, and again with the config row deleted, research-enough and `compare` write no rows. With `jev` chosen and no key, each writes one silence row.

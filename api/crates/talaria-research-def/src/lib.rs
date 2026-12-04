@@ -986,7 +986,8 @@ async fn scope_stage(state: &AppState, args: ScopeArgs) -> Option<ScopeVerdict> 
     //
     // The comparison row is written for every verdict either way, detached and
     // after the verdict is decided: an agreement rate computed over only the
-    // half that was not overridden is not one.
+    // half that was not overridden is not one. With the port off there is no
+    // question and so no row — `record_measured` is that rule.
     if let Some(v) = verdict.as_ref() {
         let (state, question) = (state.clone(), args.question.clone());
         let mode = mode.clone();
@@ -994,7 +995,7 @@ async fn scope_stage(state: &AppState, args: ScopeArgs) -> Option<ScopeVerdict> 
         tokio::spawn(async move {
             let http = talaria_retrieval_http::real_http();
             let judged = talaria_decide::scope::judge_crisp(&state, &http, &question, &mode).await;
-            talaria_decide::shadow::record(
+            talaria_decide::shadow::record_measured(
                 &state.pg,
                 &talaria_decide::shadow::Compare {
                     site: talaria_decide::scope::SITE,
@@ -1005,7 +1006,7 @@ async fn scope_stage(state: &AppState, args: ScopeArgs) -> Option<ScopeVerdict> 
                     baseline,
                     agrees: talaria_decide::shadow::noul_agrees,
                 },
-                judged.as_ref(),
+                &judged,
             )
             .await;
         });
