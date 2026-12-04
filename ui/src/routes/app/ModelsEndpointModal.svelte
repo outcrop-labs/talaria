@@ -3,14 +3,12 @@
   import SettingsGroup from '@/components/settings/SettingsGroup.svelte'
   import SettingsRow from '@/components/settings/SettingsRow.svelte'
   import Button from '@/components/ui/Button.svelte'
-  import Chip from '@/components/ui/Chip.svelte'
   import DangerLink from '@/components/ui/DangerLink.svelte'
   import Generating from '@/components/ui/Generating.svelte'
   import InfoTip from '@/components/ui/InfoTip.svelte'
   import Modal from '@/components/ui/Modal.svelte'
   import Select from '@/components/ui/Select.svelte'
   import StatusDot from '@/components/ui/StatusDot.svelte'
-  import Toggle from '@/components/ui/Toggle.svelte'
   import { confirm } from '@/components/ui/confirm.svelte'
   import { patchEndpoint, removeEndpoint, useAvailableModels, type EndpointOpResult } from '@/lib/models'
   import type { LlmEndpoint } from '@/lib/fleet-defs'
@@ -18,15 +16,26 @@
   import ModelsEffortRow from './ModelsEffortRow.svelte'
   import ModelsPrivacyRow from './ModelsPrivacyRow.svelte'
   import ModelName from '@/components/models/ModelName.svelte'
+  import ModelPricing from '@/components/models/ModelPricing.svelte'
   import SealedKeyField from '@/components/models/SealedKeyField.svelte'
   import { useModelNames } from '@/components/models/model-names.svelte'
-  import { PRICING_QUERY_KEYS, UNPRICED_ANCHOR, clearPrice, includedBody, setPrice, settingLabel } from '@/components/observability/pricing'
-  import { toastError } from '@/lib/toast.svelte'
   import { cascadeMessage } from './models'
 
   // The provider's full surface: models (add/remove with catalog search), pricing,
   // class, privacy routing, and removal.
-  let { ep, onClose, focusKey = false }: { ep: LlmEndpoint; onClose: () => void; /** Open with the cursor in the key field. */ focusKey?: boolean } = $props()
+  let {
+    ep,
+    onClose,
+    focusKey = false,
+    focusModel = null,
+  }: {
+    ep: LlmEndpoint
+    onClose: () => void
+    /** Open with the cursor in the key field. */
+    focusKey?: boolean
+    /** Open with this model's pricing row in view (`?model=` on a link). */
+    focusModel?: string | null
+  } = $props()
 
   const qc = useQueryClient()
   const modelName = useModelNames()
@@ -40,37 +49,6 @@
       qc.invalidateQueries({ queryKey: ['fleet-endpoints'] }),
       qc.invalidateQueries({ queryKey: ['gateway-models'] }),
     ])
-
-  // A FLAT-RATE PLAN (a coding plan, a subscription) is not a per-token
-  // bill, and a public catalog cannot know the account is on one — a Z.ai
-  // Coding Plan's GLM ids all match OpenRouter's pay-as-you-go entries. Ticking
-  // Switching a model on here prices its calls at $0, labelled "included" (the
-  // cost page's unpriced panel sets the same thing for usage nothing priced).
-  const included = $derived(new Set((ep.adminPrices ?? []).filter((p) => p.mode === 'included').map((p) => p.model)))
-  let planBusy = $state<string | null>(null)
-  const setIncluded = async (model: string, on: boolean) => {
-    // Switching on replaces a manual rate (one setting per model); say so
-    // first, and switching off would then remove the rate with it.
-    const manual = (ep.adminPrices ?? []).find((p) => p.model === model && p.mode === 'manual')
-    if (on && manual) {
-      const ok = await confirm({
-        title: 'Replace the manual rate',
-        message: `${model} has a manual rate (${settingLabel(manual)}). Marking it included in a plan replaces that rate with $0.`,
-        confirmLabel: 'Mark included',
-      })
-      if (!ok) return
-    }
-    planBusy = model
-    try {
-      if (on) await setPrice(includedBody({ endpoint: ep.name, model }, ''))
-      else await clearPrice({ endpoint: ep.name, model })
-      await Promise.all([refresh(), ...PRICING_QUERY_KEYS.map((queryKey) => qc.invalidateQueries({ queryKey: [...queryKey] }))])
-    } catch (e) {
-      toastError('Could not change plan pricing', e)
-    } finally {
-      planBusy = null
-    }
-  }
 
   // Clearing is its own word: an empty apiKey is the masked field
   // round-tripping, which the route keeps.
@@ -141,8 +119,6 @@
   }
 
   const heading = 'font-sans text-[13px] font-medium leading-5 text-fg'
-  const manualPrices = $derived((ep.adminPrices ?? []).filter((p) => p.mode === 'manual'))
-  const rate = (n: number | null | undefined) => (n == null ? '—' : `$${n}`)
 </script>
 
 {#snippet model(id: string)}
@@ -236,82 +212,29 @@
       </section>
     {/if}
 
+    <!-- Pricing is set here, on the provider whose calls it prices: a manual
+         rate, included in a plan, or a retried lookup, per model. Cost lists
+         what is unpriced and links here (`?endpoint=<name>&model=<id>`).
+         Self-hosted calls are $0 and never priced. -->
     {#if ep.class === 'cloud'}
       <section>
         <div class="flex items-center gap-2">
           <h3 class={heading}>Pricing</h3>
           <InfoTip
-            text="Spend uses the provider's reported charge first, then the published price (OpenRouter's per-endpoint price when the call names the endpoint that served it). Published prices are read-only."
+            text="Spend uses the provider's reported charge first. Then a model included in a plan is $0, then the published price (OpenRouter's per-endpoint price when the call names the endpoint that served it), then your manual rate, then a close match. Published prices are read-only."
           />
         </div>
         <p class="mb-2 font-sans text-[13px] leading-5 text-muted">
-          Per 1M tokens. Set a price for unpriced usage in
-          <a href={`/observability/cost#${UNPRICED_ANCHOR}`} class="text-accent underline-offset-2 hover:underline">Observability › Cost</a>.
+          Per 1M tokens. Set a price for a model nothing prices, or mark one included in a plan.
         </p>
-        <div class="space-y-3">
-          {#if (ep.providerPrices ?? []).length === 0}
-            <p class="font-sans text-[13px] leading-5 text-muted">No published price yet. Spend uses the provider's reported charge when it sends one.</p>
-          {:else}
-            <div class="overflow-x-auto rounded-lg border border-line">
-              <table class="w-full border-collapse text-left">
-                <thead>
-                  <tr class="border-b border-line font-sans text-xs leading-4 text-muted">
-                    <th class="px-5 py-2 font-medium">Model</th>
-                    <th class="px-3 py-2 text-right font-medium">Input</th>
-                    <th class="px-3 py-2 text-right font-medium">Output</th>
-                    <th class="px-3 py-2 text-right font-medium">Cache read</th>
-                    <th class="py-2 pl-3 pr-5 font-medium">Source</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {#each ep.providerPrices ?? [] as row (`${row.model}:${row.variant}`)}
-                    <tr class="h-10 border-b border-line-subtle last:border-0">
-                      <td class="px-5 font-sans text-[13px] text-fg" title={row.model}>
-                        {#if modelName(row.model)}{modelName(row.model)}{:else}<span class="font-mono text-xs">{row.model}</span>{/if}{row.variant ? ` · ${row.variant}` : ''}
-                      </td>
-                      <td class="px-3 text-right font-sans text-[13px] tabular-nums text-fg">{rate(row.in)}</td>
-                      <td class="px-3 text-right font-sans text-[13px] tabular-nums text-fg">{rate(row.out)}</td>
-                      <td class="px-3 text-right font-sans text-[13px] tabular-nums text-muted">{rate(row.cacheRead)}</td>
-                      <td class="whitespace-nowrap pl-3 pr-5 font-sans text-[13px] text-muted" title={`Fetched ${row.fetchedAt}`}>{row.source}</td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
-            </div>
-          {/if}
-          {#if manualPrices.length > 0}
-            <SettingsGroup data-testid="endpoint-admin-prices">
-              {#each manualPrices as row (row.model)}
-                <SettingsRow>
-                  {#snippet label()}{@render model(row.model)}{/snippet}
-                  {#snippet meta()}<Chip>Manual</Chip>{/snippet}
-                  <span class="font-sans text-[13px] leading-5 tabular-nums text-muted">{settingLabel(row)}</span>
-                </SettingsRow>
-              {/each}
-            </SettingsGroup>
-          {/if}
-          {#if ep.models.length > 0}
-            <div data-testid="endpoint-plan-models">
-              <div class="mb-2 flex items-center gap-2">
-                <h4 class="font-sans text-[13px] leading-5 text-muted">Included in a plan</h4>
-                <InfoTip text="For a flat-rate plan or a free tier: calls to a model switched on here are priced at $0 and labeled included, even where a pay-as-you-go price is published. The provider's own charge, when it sends one, still wins." />
-              </div>
-              <SettingsGroup>
-                {#each ep.models as m (m)}
-                  <SettingsRow>
-                    {#snippet label()}{@render model(m)}{/snippet}
-                    <Toggle
-                      checked={included.has(m)}
-                      disabled={planBusy !== null}
-                      title={`${m} is included in a plan`}
-                      onChange={(on) => void setIncluded(m, on)}
-                    />
-                  </SettingsRow>
-                {/each}
-              </SettingsGroup>
-            </div>
-          {/if}
-        </div>
+        <ModelPricing
+          endpoint={ep.name}
+          models={ep.models}
+          published={ep.providerPrices ?? []}
+          adminPrices={ep.adminPrices ?? []}
+          live
+          focus={focusModel}
+        />
       </section>
 
       <section>

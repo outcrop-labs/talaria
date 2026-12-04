@@ -1,11 +1,12 @@
 # Admin: Models
 
-The Models page is where the org's model stack lives: providers you add, the decision model
-Talaria's own judgments can run on, the models knowledge search runs on, which model runs which
-job, whether each model is actually good at that job, and what members may pick on their own.
-Six tabs — **Language models · Decision models · Retrieval models · Roles · Fitness · Access** —
-and the header's **Add provider** on Language models is where everything starts. Language models
-was called **Providers**; settings search still finds it by that name.
+The Models page is where the org's model stack lives: providers you add and what their models
+cost, the decision model Talaria's own judgments can run on, the models knowledge search runs on,
+which model runs which job, whether each model is actually good at that job, what members may
+pick on their own, and how much model calls may spend. Six tabs — **Language models · Decision
+models · Retrieval models · Roles · Fitness · Access & limits** — and the header's **Add
+provider** on Language models is where everything starts. Language models was called
+**Providers**; settings search still finds it by that name, and finds pricing there too.
 
 Open: **Manage → Models**. Admins only.
 
@@ -22,7 +23,8 @@ Open: **Manage → Models**. Admins only.
 | **Advanced: env-var fallback** | Optional env-var name to read the key from, if none is stored |
 
 Each provider card shows its class — `self-hosted` or `cloud` — model count, and base URL.
-Self-hosted hardware and cloud keys sit in separate sections.
+Self-hosted hardware and cloud keys sit in separate sections. A provider with models that were
+used in the last 30 days and have no price says how many, as **N unpriced**.
 
 ## Manage a provider
 
@@ -32,17 +34,21 @@ Self-hosted hardware and cloud keys sit in separate sections.
 - **Available models** — trim the list to what you actually carry; add from the provider's
   live catalog.
 - **Reasoning effort** — declare the levels each model accepts; they're sent verbatim.
-- **Pricing** — cloud only. Published rates come from the provider, with the source and when
-  they were fetched, and are read-only. Spend uses the provider's reported charge when they send
-  one, then the published price: OpenRouter's per-endpoint price when the call names the endpoint
-  that served it, otherwise the model's published price. A model no source prices shows up under
-  **Observability → Cost → Unpriced models**, where an admin sets a rate or marks it included in a
-  plan; those settings are listed here too.
+- **Pricing** — cloud only. One row per model, saying what its calls are priced by now:
+  *Included*, *Published* (the rate and its source), *Manual*, *Close match*, or why it has no
+  price. Each row has the **Included in a plan** switch and the fixes below. Published rates come
+  from the provider and are read-only; **Every published price** lists them all, with
+  OpenRouter's per-endpoint prices. A model the provider no longer lists still has a row while
+  usage or a setting is booked under the provider's name.
 
 ### When usage has no price
 
-**Observability → Cost** lists, for admins, every cloud model whose last 30 days of usage has no
-price. Each row shows the endpoint, the model, the tokens, and why:
+Pricing is set on the provider, in its dialog. **Observability → Cost** lists, for admins,
+every cloud model whose last 30 days of usage has no price, and each row opens its provider's
+dialog at that model (`/models?endpoint=<provider name>&model=<id>`). The **Unpriced cloud
+usage** alert opens **Language models**, where each provider with unpriced models says how many.
+`/models?provider=<id>` opens one provider's dialog. Each unpriced model shows its tokens, and
+why it has no price:
 
 | Reason | What it means |
 | :--- | :--- |
@@ -53,7 +59,7 @@ price. Each row shows the endpoint, the model, the tokens, and why:
 | **not looked up yet** | The check runs every 6 hours and soon after new usage |
 | **endpoint removed** / **no endpoint recorded** | The usage was booked under an endpoint that no longer exists, or under none, so no endpoint's published price applies |
 
-Each row offers three fixes:
+Each unpriced model offers three fixes:
 
 - **Set price** — dollars per 1M input and output tokens, plus cache write and cache read if you
   know them. Without cache rates, cache tokens bill at the input rate × 1.25 and × 0.1.
@@ -70,10 +76,16 @@ cloud usage** alert update for history as well as new usage. The order is fixed:
 2. *Included in a plan*.
 3. A published price found by the model's own id.
 4. Your manual rate. It applies only until a published price for the model's own id appears, and
-   the panel says when one has taken over. **Remove** undoes a setting.
+   the model's row says when one has taken over. **Remove the manual rate** undoes it; switching
+   **Included in a plan** off undoes that.
 5. A published price found by a fuzzy match (a stripped date or tag, or a path's last segment).
-   **Priced by a fuzzy match** lists these with the entry each was priced as, and the cost page's
-   legend says "priced as … (fuzzy match)". Set a manual rate to override one.
+   The model's row says *Close match* with the entry it was priced as, and the cost page's legend
+   says "priced as … (fuzzy match)". Set a manual rate to override one.
+
+Usage booked under a provider that is gone — removed or renamed — or under none can still be
+priced. **Removed providers**, under the provider lists on Language models, shows each such name
+while its calls are in the 30-day window; open one to price its models by hand. No lookup can
+be retried there: there is no provider left to ask.
 
 A manual rate of $0 in and $0 out is refused: say *Included in a plan* instead, so a free model
 never reads as a silent zero. The 30-day spend tile also says how much of its total is estimated
@@ -83,7 +95,7 @@ from published prices rather than charged by the provider.
 the catalog or from you, also counts toward every USD ceiling whose window holds those calls.
 After upgrading from a release that left OpenRouter agent turns at $0, that history re-prices at
 once, and an agent already over its ceiling is refused on its next call. Check the ceilings under
-**Admin → Security → LLM budgets** when you upgrade.
+**Models → Access & limits → LLM budgets** when you upgrade.
 - **Remove provider** — cascades: every agent on it gets new versions and a re-render, and each
   running one restarts onto them (offline for about a minute). An agent someone stopped stays
   stopped and picks the change up when it next starts.
@@ -175,11 +187,27 @@ before you start: *Start: 42 calls, $0.31*. The run charges your provider; the l
 can be stopped at any case boundary and resumes where it left off. The cost figure is a
 floor, not a total.
 
-## Access: what members may pick
+## Access & limits: what members may pick, and what calls may spend
 
-The **Access** tab limits which models non-admins may pick for AI drafting and as their
+**Member access** limits which models non-admins may pick for AI drafting and as their
 preferred model. Keep the expensive ones for deliberate, admin-configured use — agents' own
 brains are set per agent and unaffected.
+
+**LLM budgets** are rolling-window ceilings the gateway checks before every model call:
+
+| Row | Notes |
+| :--- | :--- |
+| **Spending window** | How many hours of spend each limit counts (24 by default) |
+| **Whole organization** | Tokens, dollars, or both, across every caller; empty means no limit |
+| **Each agent or key** | The same limits, counted for one agent, API key, app (`app:<slug>`) or built-in feature at a time |
+
+A call is refused with `429 budget_exceeded` once the spend recorded in the window reaches a
+limit, and calls resume as older spend ages out. The refusal names this tab. A dollar limit
+ignores calls nothing prices (see [When usage has no price](#when-usage-has-no-price)); a token
+limit counts everything. Every limit is off until you set it. Each box saves when you leave it.
+
+LLM budgets were set on **Data & security → Security** (the *Limits* section) through v0.15.1;
+for one release, that tab says where they went and what they are set to.
 
 ## API keys for other tools
 
