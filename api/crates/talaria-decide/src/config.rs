@@ -554,7 +554,7 @@ pub const LEGACY_PROVIDERS: [(&str, &str); 5] = [
 pub fn providers_public() -> Vec<DecideProviderPublic> {
     LEGACY_PROVIDERS
         .iter()
-        .map(|(legacy, _)| legacy_provider(*legacy))
+        .map(|(legacy, _)| legacy_provider(legacy))
         .collect()
 }
 
@@ -1539,7 +1539,7 @@ mod tests {
     #[test]
     fn v1_rows_upgrade_exactly() {
         let k = "v2:AAAA:BBBB:the-sealed-key-bytes";
-        let cases: Vec<(Value, Value)> = vec![
+        let cases = [
             // Off, in every spelling.
             (Value::Null, json!({"v": 2, "hosts": {}, "use": null})),
             (
