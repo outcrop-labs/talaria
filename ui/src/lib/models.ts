@@ -138,19 +138,19 @@ export const PROVIDER_PRESETS: Array<{
 ]
 
 /** Class inference: users never pick local/cloud. Your own network is an
- *  address that cannot be anyone else's — a loopback, private or link-local
- *  IP literal, `localhost`, a name under a suffix reserved for private use, or
- *  a bare name with no dot; everything else (incl. keyless native providers,
- *  and a public name such as `10.0.0.5.example.com`) is cloud. The api files
- *  decision hosts by the same rule (`infer_class`, talaria-decide hosts.rs). */
+ *  address that cannot be anyone else's — a loopback, private, link-local or
+ *  shared (100.64.0.0/10, a tailnet's) IP literal, `localhost`, a name under
+ *  a suffix reserved for private use, or a bare name with no dot; everything
+ *  else (incl. keyless native providers, and a public name such as
+ *  `10.0.0.5.example.com`) is cloud. The api files decision hosts by the same
+ *  rule (`infer_class`, talaria-decide hosts.rs). */
 export function inferClass(baseUrl?: string | null): 'local' | 'cloud' {
   if (!baseUrl) return 'cloud'
-  const authority = baseUrl.replace(/^https?:\/\//, '').split(/[/?#]/)[0] ?? ''
+  // A scheme and a host name are case-blind: `HTTPS://Host` is https://host.
+  const authority = baseUrl.trim().toLowerCase().replace(/^https?:\/\//, '').split(/[/?#]/)[0] ?? ''
   const hostPort = authority.slice(authority.lastIndexOf('@') + 1)
   // An IPv6 literal is bracketed; any other host ends at its port.
-  const host = (hostPort.startsWith('[') ? hostPort.slice(1, hostPort.indexOf(']')) : (hostPort.split(':')[0] ?? ''))
-    .replace(/\.$/, '')
-    .toLowerCase()
+  const host = (hostPort.startsWith('[') ? hostPort.slice(1, hostPort.indexOf(']')) : (hostPort.split(':')[0] ?? '')).replace(/\.$/, '')
   return ownNetwork(host) ? 'local' : 'cloud'
 }
 
@@ -167,7 +167,15 @@ function ownNetwork(host: string): boolean {
     if (octets.some((o) => o.length > 1 && o.startsWith('0'))) return false
     const [a, b, c, d] = octets.map(Number) as [number, number, number, number]
     if ([a, b, c, d].some((o) => o > 255)) return false
-    return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254)
+    // 100.64.0.0/10 is the shared space a tailnet (Tailscale) or a carrier's NAT hands out.
+    return (
+      a === 127 ||
+      a === 10 ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 169 && b === 254) ||
+      (a === 100 && b >= 64 && b <= 127)
+    )
   }
   if (host.includes(':')) {
     // Loopback, unique-local (fc00::/7) or link-local (fe80::/10).

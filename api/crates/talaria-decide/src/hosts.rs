@@ -459,12 +459,15 @@ pub struct Target {
 /// LOCAL OR CLOUD BY ADDRESS — the rule Language models infers an
 /// endpoint's class by (`inferClass`, ui/src/lib/models.ts), so a host and
 /// the provider at the same address are filed alike. Your own network is an
-/// address that cannot be anyone else's: a loopback, private or link-local
-/// IP literal, `localhost`, a name under a suffix reserved for private use
+/// address that cannot be anyone else's: a loopback, private, link-local or
+/// shared (100.64.0.0/10, a tailnet's) IP literal, `localhost`, a name under a suffix reserved for private use
 /// (`.localhost`, `.local`, `.internal`, `.home.arpa`), or a bare name with
 /// no dot. Anything else is a cloud — `10.0.0.5.example.com` is a public
 /// name whatever it starts with. Pure.
 pub fn infer_class(url: &str) -> &'static str {
+    // A scheme and a host name are case-blind: `HTTPS://Host` is https://host.
+    let url = url.trim().to_ascii_lowercase();
+    let url = url.as_str();
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
@@ -476,8 +479,11 @@ pub fn infer_class(url: &str) -> &'static str {
         Some(v6) => v6.split(']').next().unwrap_or(""),
         None => authority.split(':').next().unwrap_or(""),
     };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if own_network(&host) { "local" } else { "cloud" }
+    if own_network(host.trim_end_matches('.')) {
+        "local"
+    } else {
+        "cloud"
+    }
 }
 
 /// The suffixes reserved for names that resolve only inside a network:
@@ -487,7 +493,11 @@ const PRIVATE_SUFFIXES: [&str; 4] = [".localhost", ".local", ".internal", ".home
 
 fn own_network(host: &str) -> bool {
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        return ip.is_loopback() || ip.is_private() || ip.is_link_local();
+        // 100.64.0.0/10, the shared space a tailnet (Tailscale) or a
+        // carrier's NAT hands out, is reachable only from inside it.
+        let [a, b, ..] = ip.octets();
+        let shared = a == 100 && (64..=127).contains(&b);
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local() || shared;
     }
     if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
         let first = ip.segments()[0];
@@ -1955,6 +1965,8 @@ mod tests {
             "http://[fe80::1]/v1",
             "http://user:pw@192.168.1.2/v1",
             "http://GPU-BOX.LOCAL./v1",
+            "HTTP://LOCALHOST:1234/v1",
+            "http://100.101.102.103:11434",
         ] {
             assert_eq!(infer_class(local), "local", "{local}");
         }
@@ -1972,6 +1984,9 @@ mod tests {
             "http://192.168.001.2/v1",
             "http://[2001:db8::1]/v1",
             "http://192.168.1.2@decide.example.com/v1",
+            "HTTPS://provider.example/v1",
+            "http://100.128.0.1/v1",
+            "http://100.63.255.255/v1",
         ] {
             assert_eq!(infer_class(cloud), "cloud", "{cloud}");
         }

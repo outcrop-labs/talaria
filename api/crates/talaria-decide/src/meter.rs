@@ -114,7 +114,9 @@ impl Said {
             }
         }
         out.retain(|s| s.trim().chars().count() >= SAID_MIN);
-        Said(out)
+        // Compared without regard to case: an echo in other letters is
+        // still the request's text.
+        Said(out.iter().map(|s| s.trim().to_lowercase()).collect())
     }
 
     /// DOES `field` REPEAT THE REQUEST? It does when it holds one of the
@@ -125,11 +127,11 @@ impl Said {
     /// where it stands as a word of its own — and then the field is not
     /// booked (the model asked for is booked instead).
     fn echoes(&self, field: &str) -> bool {
+        let field = field.to_lowercase();
         let long_enough = field.chars().count() >= SAID_MIN;
-        self.0.iter().any(|said| {
-            let said = said.trim();
-            holds(field, said) || (long_enough && holds(said, field))
-        })
+        self.0
+            .iter()
+            .any(|said| holds(&field, said) || (long_enough && holds(said, &field)))
     }
 }
 
@@ -174,7 +176,9 @@ fn id_like(s: Option<&str>, spaces: bool, max: usize, never: &Never) -> Option<S
         && s.chars().count() <= max
         && s.chars()
             .all(|c| !c.is_control() && (spaces || !c.is_whitespace()))
-        && never.key.is_none_or(|k| k.is_empty() || !s.contains(k))
+        && never.key.is_none_or(|k| {
+            k.is_empty() || !s.to_ascii_lowercase().contains(&k.to_ascii_lowercase())
+        })
         && !never.said.echoes(s);
     ok.then(|| s.to_string())
 }
@@ -421,6 +425,7 @@ mod tests {
     fn an_echo_cut_short_or_holding_the_bearer_is_not_booked_either() {
         let t = target("openrouter", "decide:proxy", "cloud");
         let bearer = format!("Bearer {KEY}");
+        let upper_key = KEY.to_ascii_uppercase();
         for provider in [
             // The start of the message, cut where a short field would be.
             "I was charged twice and my card",
@@ -428,6 +433,10 @@ mod tests {
             "Zyxwvut AI",
             // The bearer the request carried.
             bearer.as_str(),
+            // Any of it in other letters is still the request's.
+            "I WAS CHARGED TWICE AND MY CARD",
+            "zyxwvut ai",
+            upper_key.as_str(),
         ] {
             let reply = json!({"model": "jev-1", "provider": provider, "usage": {}});
             let r = row(&t, None, &reply, None, 5, &sent());

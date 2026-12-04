@@ -23,6 +23,8 @@ const LOCAL = [
   'http://[fe80::1]/v1',
   'http://user:pw@192.168.1.2/v1',
   'http://GPU-BOX.LOCAL./v1',
+  'HTTP://LOCALHOST:1234/v1',
+  'http://100.101.102.103:11434',
 ]
 const CLOUD = [
   'https://openrouter.ai/api/alpha/decisions',
@@ -37,6 +39,9 @@ const CLOUD = [
   'http://192.168.001.2/v1',
   'http://[2001:db8::1]/v1',
   'http://192.168.1.2@decide.example.com/v1',
+  'HTTPS://provider.example/v1',
+  'http://100.128.0.1/v1',
+  'http://100.63.255.255/v1',
 ]
 
 describe('inferClass', () => {
