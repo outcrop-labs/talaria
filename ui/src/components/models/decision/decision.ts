@@ -252,10 +252,14 @@ export function hostGroups(hosts: DecideHost[], presets: Preset[]): Array<{ titl
 }
 
 /** Where a host's judgments are made, as a fact: the preset's word, or "your
- *  hardware" for an operator URL on your own network. */
+ *  hardware" for an operator URL on your own network. A preset whose class
+ *  is inferred may say "your hardware" itself (TEI's does); at an address
+ *  that is not on your network that is not true, so it never reads that
+ *  way — and the egress notice, which keys on it, still fires. */
 export function runsIn(host: DecideHost, preset: Preset | undefined): string {
   const cls = hostClass(host, preset)
   if (cls === 'local' && preset?.hosting !== 'selfHosted') return 'your hardware'
+  if (cls === 'cloud' && preset?.hosting === 'inferred' && /^your hardware/i.test(preset.country)) return 'wherever that address is'
   return preset?.country ?? '—'
 }
 
@@ -395,6 +399,22 @@ export function decodePick(value: string): Pick | null {
  *  only), model. */
 export const probeKey = (p: Pick) => `${p.host}|${p.endpoint ?? ''}|${p.model ?? ''}`
 
+/** THE TEST A PICK SHOWS: the server's kept entry, and nothing kept in the
+ *  browser beside it. A Test this page is waiting on reads as running until
+ *  the GET after it lands, keyed like the entry, so one pick's answer never
+ *  shows under another. When the server forgets a host's Tests (a new URL,
+ *  wire, path or key), they stop showing: an answer measured at the old
+ *  address would read as current. */
+export function shownProbe(
+  probes: Record<string, Probe> | undefined,
+  pick: Pick | null | undefined,
+  waiting: Record<string, boolean>,
+): Probe | undefined {
+  if (!pick) return undefined
+  const k = probeKey(pick)
+  return waiting[k] ? { state: 'running' } : probes?.[k]
+}
+
 /** A classifier serves the one model it was started with: the HOST is the
  *  pick, and no model is named (a v1 classifier row upgrades that way). */
 export const servesOne = (preset: Preset | undefined, wire: string | null) => !!preset && !preset.needsModel && wire === 'predict'
@@ -533,6 +553,19 @@ export function pickOptions(args: {
 
 // ── The pick's state ─────────────────────────────────────────────────────────
 
+/** A failed Test in one word, by the kind the server kept. Only a host that
+ *  answered "no" refused; a host that took too long or could not be reached
+ *  gave no answer, and one that answered in a shape the wire does not read
+ *  is unreadable. */
+const FAILED_WORD: Record<string, string> = {
+  refused: 'Refused',
+  declined: 'Declined',
+  unreachable: 'No answer',
+  unreadable: 'Unreadable',
+  unusable: 'Not usable',
+  'not-configured': 'Not usable',
+}
+
 /** The pick as a status dot and a word — never a chip. */
 export function pickState(status: UseStatus | undefined, probe: Probe | undefined): {
   status: 'ok' | 'warn' | 'danger' | 'idle'
@@ -546,7 +579,7 @@ export function pickState(status: UseStatus | undefined, probe: Probe | undefine
   if (probe.state === 'running') return { status: 'idle', word: 'Testing…' }
   if (probe.state === 'interrupted') return { status: 'warn', word: 'Interrupted' }
   if (probe.ok) return measuredNoConfidence(probe) ? { status: 'warn', word: 'No confidence' } : { status: 'ok', word: 'Answering' }
-  return { status: 'danger', word: probe.refusal?.kind === 'declined' ? 'Declined' : 'Refused', note: probe.refusal?.message }
+  return { status: 'danger', word: FAILED_WORD[probe.refusal?.kind ?? ''] ?? 'No answer', note: probe.refusal?.message }
 }
 
 /** "Decisions: Off" or "Decisions: <model> via <host>" — the overview tile's
@@ -585,13 +618,15 @@ export function testRows(result: TestResult | Probe | undefined): TestRow[] {
 
 // ── The capability sheet ─────────────────────────────────────────────────────
 
-export type CapState = 'yes' | 'uncalibrated' | 'no' | 'untested' | 'unserved'
+export type CapState = 'yes' | 'uncalibrated' | 'no' | 'declined' | 'unanswered' | 'untested' | 'unserved'
 
 /** THREE LAYERS, NEVER A CATALOG'S NO. What the preset's wire declares (a
  *  primitive it cannot carry is unserved), then what the newest Test
- *  measured (answered with a probability, answered without one, or refused —
- *  with the words). A primitive the wire serves and nobody tested is
- *  untested, which is not a no. */
+ *  measured (answered with a probability, answered without one, refused by
+ *  the host or declined by the model — with the words). A primitive the wire
+ *  serves and nobody tested is untested, which is not a no; nor is one whose
+ *  Test got no answer at all (a timeout, an unreachable host, a reply the
+ *  wire cannot read): that measured the host, not the primitive. */
 export function mergeCapabilities(
   sheet: Sheet | null,
   probe: Probe | undefined,
@@ -602,7 +637,8 @@ export function mergeCapabilities(
     const o = probe?.state === 'done' ? probe.outcomes?.[p] : undefined
     if (!o) return { primitive: p, label, state: 'untested' as const }
     if (o.answered) return { primitive: p, label, state: o.calibrated ? ('yes' as const) : ('uncalibrated' as const) }
-    return { primitive: p, label, state: 'no' as const, detail: o.message }
+    const state: CapState = o.kind === 'refused' ? 'no' : o.kind === 'declined' ? 'declined' : 'unanswered'
+    return { primitive: p, label, state, detail: o.message }
   })
 }
 
@@ -615,8 +651,6 @@ export const readHostLink = (params: URLSearchParams): string | null => params.g
  *  answered, and nothing for an id it does not list. */
 export const resolveHostLink = <H extends { id: string }>(id: string | null, hosts: readonly H[] | undefined): H | null =>
   (id && hosts?.find((h) => h.id === id)) || null
-
-export const hostHref = (id: string) => `/models/decision?${new URLSearchParams({ host: id })}`
 
 // ── Where it decides ─────────────────────────────────────────────────────────
 
@@ -674,15 +708,6 @@ export interface LedgerRow {
   fanned?: boolean
   agreed: boolean | null
   at: string | null
-}
-
-/** The ledger's provider column, for rows written before hosts had their
- *  own presets. */
-export const LEGACY_PROVIDER_LABEL: Record<string, string> = {
-  jev: 'TypeSafe',
-  gateway: 'Your language models',
-  tei: 'Self-hosted classifier (TEI)',
-  custom: 'Custom endpoint',
 }
 
 const num = (n: number) => n.toLocaleString()

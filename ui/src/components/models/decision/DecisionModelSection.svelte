@@ -22,11 +22,11 @@
     pickState,
     presetOf,
     probeKey,
+    shownProbe,
     type CachedCatalog,
     type CatalogReply,
     type DecideData,
     type Pick,
-    type TestResult,
   } from './decision'
 
   // THE PICK: which one model answers Talaria's typed questions, what it can
@@ -50,14 +50,15 @@
   const preset = $derived(host ? presetOf(data.presets, host.preset) : undefined)
   const sheet = $derived(host ? hostSheet(host, preset, data.presets) : null)
   const endpoint = $derived(pickEndpoint(pick, endpoints))
-  // A Test this page started shows at once; the kept one (polled while it
-  // runs) after a reload.
-  let testing = $state(false)
-  let answered = $state<TestResult | null>(null)
-  const kept = $derived(pick ? data.probes[probeKey(pick)] : undefined)
-  const probe = $derived(
-    testing ? { state: 'running' as const } : kept && kept.state !== 'done' ? kept : (kept ?? (answered ? { ...answered, state: 'done' as const } : undefined)),
-  )
+  // THE SERVER'S RESULT, AND ONLY IT. A Test this page started reads
+  // Testing… until the GET after it lands (keyed by the pick it tested, so a
+  // pick changed meanwhile shows its own), then the kept entry — polled while
+  // it runs, so a reload mid-Test reads the same. A host edit that makes the
+  // server forget its Tests leaves nothing behind here to show.
+  let pending = $state<Record<string, boolean>>({})
+  const probe = $derived(shownProbe(data.probes, pick, pending))
+  // Running here or on the server (a reload mid-Test): one Test at a time.
+  const testing = $derived(probe?.state === 'running')
   const now = $derived(pickState(data.useStatus, probe))
   const egress = $derived(egressNotice(host, preset, endpoint ? { name: endpoint.name, class: endpoint.class } : null))
 
@@ -68,7 +69,6 @@
       toastError('Could not set the decision model', e)
       return
     }
-    answered = null
     await refreshDecide(qc)
     autosave.flash('pick')
   }
@@ -87,17 +87,18 @@
   }
   const test = async () => {
     if (!pick) return
-    testing = true
-    answered = null
+    const tested = pick
+    const k = probeKey(tested)
+    pending = { ...pending, [k]: true }
     const started = setTimeout(() => void qc.invalidateQueries({ queryKey: ['decide'] }), 400)
     try {
-      answered = await testHost(pick.host, pick.model, pick.endpoint)
+      await testHost(tested.host, tested.model, tested.endpoint)
     } catch (e) {
       toastError('Could not start the Test', e)
     } finally {
       clearTimeout(started)
-      testing = false
       await refreshDecide(qc)
+      pending = { ...pending, [k]: false }
     }
   }
 </script>

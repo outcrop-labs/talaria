@@ -45,6 +45,7 @@
     rowPick,
     samePick,
     servesOne,
+    shownProbe,
     teiLine,
     wireLabel,
     type CatalogModel,
@@ -53,7 +54,6 @@
     type DecideHost,
     type Pick,
     type Probe,
-    type TestResult,
   } from './decision'
 
   // ONE HOST, shaped like a provider's dialog on Language models and saved as
@@ -143,31 +143,26 @@
     await refreshDecide(qc)
     autosave.flash(`use:${encodePick(pick)}`)
   }
-  // The Test is the server's; this only waits for it. What the POST answers
-  // shows at once, and the GET's kept entry (polled while one runs) after.
+  // The Test is the server's, and so is its result: this only waits for it.
+  // A row reads Testing… until the GET after the POST lands, then whatever
+  // the server kept — nothing kept in the browser beside it, so a host edit
+  // that makes the server forget its Tests clears them here too.
   let pending = $state<Record<string, boolean>>({})
-  let answered = $state<Record<string, TestResult>>({})
   const test = async (pick: Pick) => {
     const k = probeKey(pick)
     pending = { ...pending, [k]: true }
     const started = setTimeout(() => void qc.invalidateQueries({ queryKey: ['decide'] }), 400)
     try {
-      answered = { ...answered, [k]: await testHost(pick.host, pick.model, pick.endpoint) }
+      await testHost(pick.host, pick.model, pick.endpoint)
     } catch (e) {
       toastError('Could not start the Test', e)
     } finally {
       clearTimeout(started)
-      pending = { ...pending, [k]: false }
       await refreshDecide(qc)
+      pending = { ...pending, [k]: false }
     }
   }
-  const probeOf = (pick: Pick): Probe | undefined => {
-    const k = probeKey(pick)
-    if (pending[k]) return { state: 'running' }
-    const kept = data.probes[probeKey(pick)]
-    if (kept && kept.state !== 'done') return kept
-    return kept ?? (answered[k] ? { ...answered[k], state: 'done' } : undefined)
-  }
+  const probeOf = (pick: Pick): Probe | undefined => shownProbe(data.probes, pick, pending)
 
   let other = $state('')
   const otherPick = $derived<Pick>({ host: host.id, model: other.trim() })
@@ -220,8 +215,8 @@
       </div>
     {/snippet}
     {#snippet status()}{#if inUse}<StatusDot status="ok" />Decision model{/if}{/snippet}
-    <Button size="sm" variant="outline" onclick={() => void test(pick)} disabled={pending[probeKey(pick)]} aria-label={`Test ${row.id}`}>
-      {pending[probeKey(pick)] ? 'Testing…' : 'Test'}
+    <Button size="sm" variant="outline" onclick={() => void test(pick)} disabled={probe?.state === 'running'} aria-label={`Test ${row.id}`}>
+      {probe?.state === 'running' ? 'Testing…' : 'Test'}
     </Button>
     {#if !inUse}
       <Button size="sm" variant="outline" onclick={() => void use(pick)} aria-label={`Use ${row.id}`}>Use</Button>
@@ -395,7 +390,7 @@
                 placeholder="Use another id: hosts serve more than their catalogs list"
                 class="flex-1 font-mono placeholder:font-sans"
               />
-              <Button size="md" variant="outline" disabled={!other.trim() || pending[probeKey(otherPick)]} onclick={() => void test(otherPick)}>Test</Button>
+              <Button size="md" variant="outline" disabled={!other.trim() || probeOf(otherPick)?.state === 'running'} onclick={() => void test(otherPick)}>Test</Button>
               <Button size="md" variant="outline" disabled={!other.trim()} onclick={() => void use(otherPick)}>Use</Button>
             </div>
             {#if other.trim()}

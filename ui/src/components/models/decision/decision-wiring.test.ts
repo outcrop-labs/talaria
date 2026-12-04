@@ -106,7 +106,29 @@ describe('every surface reads and writes the v2 wire', () => {
     for (const f of ['./DecisionModelSection.svelte', './DecisionHostModal.svelte']) {
       const src = ui(f)
       expect(src, f).toContain('testHost(')
-      expect(src, f).toContain('data.probes[probeKey(')
+      expect(src, f).toContain('shownProbe(data.probes, ')
+    }
+  })
+
+  it("shows only what the server kept: no Test result is kept in the browser beside it", () => {
+    // The server forgets a host's Tests when its URL, wire, path or key
+    // changes; a copy here would outlive that and show an answer measured at
+    // the old address — or under another pick — as current.
+    const route = api('talaria-routes-admin/src/admin/admin_decide_hosts_id.rs')
+    expect(route).toMatch(/if url\.is_some\(\) \|\| wire\.is_some\(\) \|\| path\.is_some\(\) \|\| key_changed \{[\s\S]{0,200}probe::forget_host/)
+    for (const f of ['./DecisionModelSection.svelte', './DecisionHostModal.svelte']) {
+      const src = ui(f)
+      // What the POST answers is awaited, never stored.
+      expect(src, f).toMatch(/^\s*await testHost\(/m)
+      expect(src, f).not.toMatch(/=\s*await testHost\(/)
+      expect(src, f).not.toMatch(/\bTestResult\b/)
+      // Waiting is keyed by the pick it tested, and ends only once the GET
+      // after it has landed.
+      const test = src.slice(src.indexOf('const test = async'))
+      const settle = test.slice(test.indexOf('} finally {'))
+      expect(test.indexOf('pending = { ...pending, [k]: true }'), f).toBeGreaterThan(0)
+      expect(settle.indexOf('await refreshDecide(qc)'), f).toBeGreaterThan(0)
+      expect(settle.indexOf('await refreshDecide(qc)'), f).toBeLessThan(settle.indexOf('pending = { ...pending, [k]: false }'))
     }
   })
 })
@@ -195,12 +217,22 @@ describe('a Test, rendered', () => {
 })
 
 describe('the capability sheet, rendered', () => {
+  const sheet = { primitives: ['noul', 'choice'], fansOut: false, calibration: 'classifier' }
+  const caps = (probe: unknown) => render(DecisionCapabilities, { props: { sheet, probe } as never }).body
+
   it('says untested rather than no, and leaves out what the wire cannot carry', () => {
-    const body = render(DecisionCapabilities, {
-      props: { sheet: { primitives: ['noul', 'choice'], fansOut: false, calibration: 'classifier' }, probe: undefined } as never,
-    }).body
+    const body = caps(undefined)
     expect(body).toContain('Yes or no, untested')
     expect(body).toContain('Pick one, untested')
     expect(body).not.toContain('How much')
+  })
+
+  it('says refused only for a refusal: a Test that timed out got no answer', () => {
+    const silent = { answered: false, kind: 'unreachable', message: 'No answer within 1000 ms (the timeout).' }
+    const timedOut = caps({ state: 'done', ok: false, outcomes: { noul: silent, choice: silent }, refusal: silent })
+    expect(timedOut).toContain('Yes or no, no answer')
+    expect(timedOut).not.toContain('refused')
+    const refused = { answered: false, kind: 'refused', status: 403, message: 'Must supply an API key!' }
+    expect(caps({ state: 'done', ok: false, outcomes: { noul: refused } })).toContain('Yes or no, refused')
   })
 })

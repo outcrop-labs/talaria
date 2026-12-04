@@ -8,7 +8,8 @@
   // its host's wire declares (a primitive the wire cannot carry is left out),
   // what its catalog states (yes only — a catalog may say yes, never no), and
   // what the newest Test measured. Untested is not a no: it is said as
-  // untested, in the quiet tone.
+  // untested, in the quiet tone. Nor is a Test that got no answer at all (a
+  // timeout, an unreachable host): that is said as no answer, never refused.
   let {
     sheet,
     probe,
@@ -22,6 +23,8 @@
     yes: 'success',
     uncalibrated: 'warn',
     no: 'danger',
+    declined: 'danger',
+    unanswered: 'warn',
     untested: 'neutral',
     unserved: 'neutral',
   }
@@ -29,6 +32,8 @@
     yes: '',
     uncalibrated: ', no confidence',
     no: ', refused',
+    declined: ', declined',
+    unanswered: ', no answer',
     untested: ', untested',
     unserved: '',
   }
@@ -36,6 +41,8 @@
     yes: 'Answered with a probability on its last Test.',
     uncalibrated: 'Answered on its last Test, with no probability: sites never act on it.',
     no: 'Refused on its last Test.',
+    declined: 'The model declined it on its last Test.',
+    unanswered: 'No answer on its last Test: that says nothing yet about what it can answer.',
     untested: 'Not tested yet. Untested is not a no.',
     unserved: '',
   }

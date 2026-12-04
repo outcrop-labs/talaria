@@ -15,7 +15,6 @@ import {
   hostFacts,
   hostGroups,
   hostHint,
-  hostHref,
   hostSheet,
   lenderUrl,
   measuredNoConfidence,
@@ -34,6 +33,7 @@ import {
   rowPick,
   runsIn,
   samePick,
+  shownProbe,
   siteFacts,
   siteStatus,
   teiLine,
@@ -106,6 +106,7 @@ const TS = host({ id: 'typesafe', preset: 'typesafe', label: 'TypeSafe', status:
 const LAB = host({ id: 'lab-ollama', preset: 'ollama', label: 'Lab Ollama', url: 'http://10.0.0.5:11434', status: { state: 'idle', word: 'No key required', note: null } })
 const OLLAMA_CLOUD = host({ id: 'ollama-cloud', preset: 'ollama', label: 'Ollama Cloud', url: 'https://ollama.com' })
 const TEI = host({ id: 'tei', preset: 'tei', label: 'Classifier', url: 'http://tei:80' })
+const TEI_HOSTED = host({ id: 'tei-hosted', preset: 'tei', label: 'Hosted classifier', url: 'https://x.endpoints.huggingface.cloud' })
 const CUSTOM = host({ id: 'custom', preset: 'custom', label: 'Lab endpoint', url: 'http://10.0.0.9:9000', wire: 'predict' })
 const YOURS = host({ id: BUILTIN_HOST, preset: BUILTIN_HOST, label: 'Your language models', builtin: true, status: { state: 'idle', word: "Each provider's key", note: null } })
 const EP = '0b4f3c1e-0000-4000-8000-000000000001'
@@ -157,7 +158,22 @@ describe('where a host runs', () => {
   it('says where the judgment is made, and an operator URL on your network is your hardware', () => {
     expect(runsIn(OR, P('openrouter'))).toBe('US')
     expect(runsIn(LAB, P('ollama'))).toBe('your hardware')
-    expect(runsIn(OLLAMA_CLOUD, P('ollama'))).toBe("your hardware, or Ollama's cloud")
+    expect(runsIn(TEI, P('tei'))).toBe('your hardware')
+    expect(runsIn(CUSTOM, P('custom'))).toBe('your hardware')
+    // An inferred preset whose own word claims your hardware does not keep
+    // that word at a public address.
+    expect(runsIn(OLLAMA_CLOUD, P('ollama'))).toBe('wherever that address is')
+    expect(runsIn(TEI_HOSTED, P('tei'))).toBe('wherever that address is')
+    // A word that makes no such claim stands.
+    expect(runsIn(host({ id: 'c', preset: 'custom', url: 'https://decide.example', wire: 'chat' }), P('custom'))).toBe('wherever you point it')
+  })
+
+  it('files a classifier at a public URL under Cloud, and says its text leaves the instance', () => {
+    expect(hostClass(TEI_HOSTED, P('tei'))).toBe('cloud')
+    expect(hostGroups([TEI, TEI_HOSTED], PRESETS).map((g) => g.hosts.map((h) => h.id))).toEqual([['tei'], ['tei-hosted'], []])
+    expect(egressNotice(TEI_HOSTED, P('tei'))).toBe('Ticket and message text is sent to Hosted classifier to be judged, so it leaves your instance.')
+    expect(egressNotice(TEI, P('tei'))).toBeNull()
+    expect(egressNotice(OLLAMA_CLOUD, P('ollama'))).toBe('Ticket and message text is sent to Ollama Cloud to be judged, so it leaves your instance.')
   })
 
   it('warns that text leaves the instance only when the pick runs off your hardware', () => {
@@ -432,6 +448,22 @@ describe("the pick's state", () => {
     expect(pickState(ready, declined).word).toBe('Declined')
   })
 
+  it('says Refused only when the host refused: a timeout or an unreachable host gave no answer', () => {
+    const failed = (kind: string, message = 'why') => done({}, { ok: false, refusal: { kind, message } })
+    expect(pickState(ready, failed('unreachable', 'No answer within 1000 ms (the timeout).'))).toEqual({
+      status: 'danger',
+      word: 'No answer',
+      note: 'No answer within 1000 ms (the timeout).',
+    })
+    expect(pickState(ready, failed('unreadable')).word).toBe('Unreadable')
+    expect(pickState(ready, failed('unusable')).word).toBe('Not usable')
+    expect(pickState(ready, failed('not-configured')).word).toBe('Not usable')
+    expect(pickState(ready, failed('refused')).word).toBe('Refused')
+    // A kind this build does not know, or none at all, is no answer — never a refusal.
+    expect(pickState(ready, failed('something-new')).word).toBe('No answer')
+    expect(pickState(ready, done({}, { ok: false })).word).toBe('No answer')
+  })
+
   it("is the overview tile's line, from the light read", () => {
     expect(tileLine(undefined)).toBeNull()
     expect(tileLine({ use: null, useStatus: { state: 'off' }, hostLabel: null, endpointName: null })).toBe('Decisions: Off')
@@ -448,6 +480,32 @@ describe("the pick's state", () => {
     expect(
       tileLine({ use: { host: 'typesafe', model: 'jev-latest' }, useStatus: { state: 'unusable', reason: 'x' }, hostLabel: 'TypeSafe', endpointName: null }),
     ).toBe('Decisions: jev-latest via TypeSafe, not usable')
+  })
+})
+
+describe('the Test a pick shows', () => {
+  const ready = { state: 'ready' as const }
+  const A = { host: 'typesafe', model: 'jev-latest' }
+  const B = { host: 'typesafe', model: 'jev-preview' }
+  const refusedA = done({}, { ok: false, refusal: { kind: 'refused', status: 401, message: 'Unauthorized' } })
+
+  it("is the server's kept entry, and nothing the browser kept beside it", () => {
+    expect(shownProbe({ [probeKey(A)]: refusedA }, A, {})).toBe(refusedA)
+    // The server forgot the host's Tests (its key was saved): the GET no
+    // longer lists one, so the pick reads Not tested — not the old refusal.
+    expect(shownProbe({}, A, {})).toBeUndefined()
+    expect(pickState(ready, shownProbe({}, A, {}))).toEqual({ status: 'idle', word: 'Not tested' })
+    // One pick's answer never shows under another.
+    expect(shownProbe({ [probeKey(A)]: refusedA }, B, {})).toBeUndefined()
+    expect(pickState(ready, shownProbe({ [probeKey(A)]: refusedA }, B, {})).word).toBe('Not tested')
+    expect(shownProbe(undefined, null, {})).toBeUndefined()
+  })
+
+  it('reads running while this page waits on that pick, and only that pick', () => {
+    expect(shownProbe({ [probeKey(A)]: refusedA }, A, { [probeKey(A)]: true })).toEqual({ state: 'running' })
+    // A Test of A still running when the pick moved to B says nothing about B.
+    expect(shownProbe({}, B, { [probeKey(A)]: true })).toBeUndefined()
+    expect(shownProbe({ [probeKey(A)]: refusedA }, A, { [probeKey(A)]: false })).toBe(refusedA)
   })
 })
 
@@ -481,6 +539,16 @@ describe('the capability sheet', () => {
     expect(mergeCapabilities(sheet, done({ noul: yes, choice: flat })).map((c) => c.state)).toEqual(['yes', 'uncalibrated', 'unserved'])
     const no = mergeCapabilities(sheet, done({ noul: refused }))
     expect(no[0]).toEqual({ primitive: 'noul', label: 'Yes or no', state: 'no', detail: 'logprobs is not supported' })
+    const declined = { answered: false as const, kind: 'declined', message: 'I cannot judge that.' }
+    expect(mergeCapabilities(sheet, done({ noul: declined }))[0]!.state).toBe('declined')
+    // NO ANSWER IS NOT A NO: a timeout, an unreachable host or an unreadable
+    // reply measured the host, not what the model can answer.
+    for (const kind of ['unreachable', 'unreadable']) {
+      const silent = { answered: false as const, kind, message: 'No answer within 1000 ms (the timeout).' }
+      const caps = mergeCapabilities(sheet, done({ noul: silent, choice: silent }, { ok: false }))
+      expect(caps.map((c) => c.state), kind).toEqual(['unanswered', 'unanswered', 'unserved'])
+      expect(caps[0]!.detail).toBe('No answer within 1000 ms (the timeout).')
+    }
     // A Test still running measures nothing yet.
     expect(mergeCapabilities(sheet, { state: 'running' }).map((c) => c.state)).toEqual(['untested', 'untested', 'unserved'])
     expect(mergeCapabilities(null, undefined).every((c) => c.state === 'unserved')).toBe(true)
@@ -494,9 +562,8 @@ describe('a link to one host', () => {
   const at = (href: string) => resolveHostLink(readHostLink(new URL(href, 'http://t').searchParams), hosts)
 
   it('opens the host it names, nothing for an id the registry does not list, and nothing before it answers', () => {
-    expect(hostHref('lab-ollama')).toBe('/models/decision?host=lab-ollama')
-    expect(at(hostHref('lab-ollama'))).toEqual(LAB)
-    expect(at(hostHref('nope'))).toBeNull()
+    expect(at('/models/decision?host=lab-ollama')).toEqual(LAB)
+    expect(at('/models/decision?host=nope')).toBeNull()
     expect(at('/models/decision')).toBeNull()
     expect(resolveHostLink('lab-ollama', undefined)).toBeNull()
   })

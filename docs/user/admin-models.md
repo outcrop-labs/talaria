@@ -117,13 +117,16 @@ none. The header's **Add host** adds a place to pick one from.
 | Row | Notes |
 | :--- | :--- |
 | **Decision model** | One searchable list over every host. **Off** comes first ("Every site runs its own path"); each row names its host and wire on its second line. Your language models that answered with no probability sit behind a last row, **Show N models with no confidence**: they can still be picked, and no site ever acts on their answers. A pick no catalog lists any more stays selected and says *No longer listed*. Picking applies at once |
-| **What it answers** | Yes or no, pick one, how much, as far as the host's wire carries them. Each says what its last **Test** measured: answered, *no confidence* (answered without a probability), *refused*, or *untested*, which is not a no |
-| **Time budget** | Past this, a site runs its own path instead of waiting. Empty means the default, 4,000 ms. A call that runs past it says "No answer within 4000 ms (the timeout)." |
+| **What it answers** | Yes or no, pick one, how much, as far as the host's wire carries them. Each says what its last **Test** measured: answered, *no confidence* (answered without a probability), *refused* (by the host), *declined* (by the model), *no answer* (it timed out or could not be reached, which says nothing yet about what it can answer), or *untested*, which is not a no |
+| **Time budget** | Past this, a site runs its own path instead of waiting. Empty means the default, 4,000 ms. A call that runs past it says "No answer within 4000 ms (the timeout)." A host that never takes the connection says it could not be reached, whatever the budget |
 
 The status beside the picker is one of *Off*, *Not tested*, *Testing…*, *Answering*, *No
-confidence*, *Refused*, *Declined*, *Interrupted*, *Host removed* or *Not usable*, the last two
-with the reason underneath. When the pick runs anywhere but your own hardware, the section says
-that ticket and message text is sent to that host to be judged.
+confidence*, *Refused*, *Declined*, *No answer*, *Unreadable*, *Interrupted*, *Host removed* or
+*Not usable*, the last two with the reason underneath. *Refused* means the host said no; a Test
+that timed out or could not reach the host reads *No answer*. When the pick runs anywhere but your own hardware,
+the section says that ticket and message text is sent to that host to be judged. A host you run
+counts as your hardware only at an address on your own network: the same classifier at a public
+URL is filed under Cloud and gets the notice.
 
 **Test** (the section's button, and each model's own) asks the fixed questions, one per kind of
 question the host's wire answers: does a message about a duplicate charge ask for money back,
@@ -132,7 +135,9 @@ one request gets them together; a classifier gets them one at a time. The server
 and keeps the result, so reloading the page mid-Test shows *Testing…* and then the result, and a
 Test cut off by a restart reads *Interrupted*. A refusal is the host's own words, word for word:
 "TypeSafe refused (403): Must supply an API key! Check your request and try again." **Raw reply**
-shows what came back.
+shows what came back. What a Test shows is only what the server kept: changing a host's URL,
+wire, path or key forgets its Tests, and its models read *Not tested* again. A pick saved before
+hosts (an `endpoint:model` on Your language models) is tested as it was saved.
 
 ### Hosts
 
