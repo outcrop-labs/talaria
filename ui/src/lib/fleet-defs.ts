@@ -171,6 +171,12 @@ export interface LlmEndpoint {
     cacheRead?: number | null
     source: string
     fetchedAt: string
+    /** How a catalog lookup found the entry: 'exact' (or absent) for the
+     *  model's own id, 'alias' / 'segment' for a fuzzy match, which an
+     *  admin's manual rate overrides. */
+    matchKind?: string | null
+    /** The catalog entry a lookup priced the model as. */
+    matchedId?: string | null
   }>
   /** An admin's pricing for this endpoint's models no source prices: a
    *  manual rate, or "included in a plan" ($0, labelled). Set in the

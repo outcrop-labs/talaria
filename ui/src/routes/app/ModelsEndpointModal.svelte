@@ -17,6 +17,7 @@
   import ModelsPrivacyRow from './ModelsPrivacyRow.svelte'
   import ModelName from '@/components/models/ModelName.svelte'
   import ModelPricing from '@/components/models/ModelPricing.svelte'
+  import { showsPricing, useUnpriced } from '@/components/models/pricing'
   import SealedKeyField from '@/components/models/SealedKeyField.svelte'
   import { useModelNames } from '@/components/models/model-names.svelte'
   import { describeAffected } from './models'
@@ -118,6 +119,13 @@
     void qc.invalidateQueries({ queryKey: ['model-efforts'] })
   }
 
+  // Pricing shows on every cloud provider, and on a self-hosted one while
+  // calls it served as Cloud, or a setting, are still under its name: those
+  // stay cloud calls, and this dialog is the only place to price them. The
+  // dialog is admin-only (Models is), as the overview is.
+  const unpricedQuery = useUnpriced(true)
+  const pricing = $derived(showsPricing(ep, unpricedQuery.data))
+
   const heading = 'font-sans text-[13px] font-medium leading-5 text-fg'
 </script>
 
@@ -215,8 +223,10 @@
     <!-- Pricing is set here, on the provider whose calls it prices: a manual
          rate, included in a plan, or a retried lookup, per model. Cost lists
          what is unpriced and links here (`?endpoint=<name>&model=<id>`).
-         Self-hosted calls are $0 and never priced. -->
-    {#if ep.class === 'cloud'}
+         Self-hosted calls are $0 and never priced, so a self-hosted provider
+         lists only what it booked as Cloud, with no lookup to retry (the
+         lookup asks cloud providers only). -->
+    {#if pricing}
       <section>
         <div class="flex items-center gap-2">
           <h3 class={heading}>Pricing</h3>
@@ -225,18 +235,24 @@
           />
         </div>
         <p class="mb-2 font-sans text-[13px] leading-5 text-muted">
-          Per 1M tokens. Set a price for a model nothing prices, or mark one included in a plan.
+          {#if ep.class === 'cloud'}
+            Per 1M tokens. Set a price for a model nothing prices, or mark one included in a plan.
+          {:else}
+            Self-hosted calls are $0. What is listed here was booked while this provider was Cloud, and is priced as cloud usage.
+          {/if}
         </p>
         <ModelPricing
           endpoint={ep.name}
-          models={ep.models}
+          models={ep.class === 'cloud' ? ep.models : []}
           published={ep.providerPrices ?? []}
           adminPrices={ep.adminPrices ?? []}
-          live
+          live={ep.class === 'cloud'}
           focus={focusModel}
         />
       </section>
+    {/if}
 
+    {#if ep.class === 'cloud'}
       <section>
         <h3 class={`mb-2 ${heading}`}>Privacy</h3>
         <SettingsGroup><ModelsPrivacyRow {ep} {run} /></SettingsGroup>

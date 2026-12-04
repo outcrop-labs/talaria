@@ -309,8 +309,23 @@ export type AdminPrice = NonNullable<LlmEndpoint['adminPrices']>[number]
 /** What a model's calls are priced by, in the order the api decides it — the
  *  provider's own charge first, which is per call and so never a state here.
  *  `unpriced` leads `published`: the ledger is the fact, and a published rate
- *  that covers no call (a variant the calls do not name) is not a price. */
+ *  that covers no call (a variant the calls do not name) is not a price.
+ *  `published` is a rate found by the model's own id; one a catalog lookup
+ *  found by a stripped tag, date or path segment is `fuzzy`, and ranks below
+ *  an admin's manual rate. */
 export type PricingState = 'included' | 'unpriced' | 'published' | 'manual' | 'fuzzy' | 'none'
+
+const finiteRate = (n: number | null | undefined): boolean => typeof n === 'number' && Number.isFinite(n) && n >= 0
+
+/** A published rate the api can price with: input and output both a finite
+ *  number, 0 or more (the priced view's `published_ok`). A stored rate that
+ *  is not prices nothing, so the next source down does. A NaN or infinite
+ *  rate reaches the client as null. */
+export const usableRate = (p: Pick<PublishedPrice, 'in' | 'out'>): boolean => finiteRate(p.in) && finiteRate(p.out)
+
+/** Found by the model's own id: a provider's own listing records no match
+ *  kind, a catalog lookup records 'exact'. 'alias' and 'segment' are fuzzy. */
+export const isExactRate = (p: Pick<PublishedPrice, 'matchKind'>): boolean => p.matchKind == null || p.matchKind === 'exact'
 
 /** An admin's setting on a provider row, with what it prices once the
  *  overview has answered. */
@@ -322,9 +337,14 @@ export interface ModelPricingRow {
    *  under the provider's name for a model it no longer lists. */
   listed: boolean
   state: PricingState
-  /** The model's published rate: the model-level one, else its first
-   *  variant's (an OpenRouter endpoint's). */
+  /** The model's usable published rate: the model-level one, else its first
+   *  variant's (an OpenRouter endpoint's). It is the row's price only when it
+   *  was found by the model's own id; a fuzzy one waits behind a manual rate. */
   published: PublishedPrice | null
+  /** The catalog entry a fuzzy match prices the model as, or would without
+   *  the admin's manual rate: the window's fuzzy row, else the published
+   *  rate's. Null when the model's own id is priced, or nothing is. */
+  closeMatch: string | null
   /** Every published rate the model has, variants included. */
   publishedCount: number
   /** The admin's setting, with what it prices when the overview has loaded. */
@@ -374,24 +394,41 @@ export function pricingRows(input: {
     .sort((a, b) => a.localeCompare(b))
   return [...listed, ...others].map((model): ModelPricingRow => {
     const rates = (input.published ?? []).filter((p) => p.model === model)
-    const published = rates.find((p) => p.variant === '') ?? rates[0] ?? null
+    const usable = rates.filter(usableRate)
+    const published = usable.find((p) => p.variant === '') ?? usable[0] ?? null
+    const exact = published !== null && isExactRate(published)
     const setting = settings.get(model) ?? null
     const f = fuzzy.find((x) => x.model === model) ?? null
     const u = unpriced.find((x) => x.model === model) ?? null
+    // The api's order: included, then an exact published rate, then the
+    // admin's manual rate, then a fuzzy one (usage.rs, the priced view).
     const state: PricingState =
       setting?.mode === 'included'
         ? 'included'
         : u
           ? 'unpriced'
-          : published
+          : exact
             ? 'published'
             : setting?.mode === 'manual'
               ? 'manual'
-              : f
+              : f || published
                 ? 'fuzzy'
                 : 'none'
-    return { model, listed: listed.includes(model), state, published, publishedCount: rates.length, setting, fuzzy: f, unpriced: u }
+    const closeMatch = exact ? null : (f?.matchedId ?? published?.matchedId ?? null)
+    return { model, listed: listed.includes(model), state, published, closeMatch, publishedCount: rates.length, setting, fuzzy: f, unpriced: u }
   })
+}
+
+/** Whether a provider's dialog lists Pricing. Every cloud provider's does. A
+ *  self-hosted one's does while cloud usage or an admin's setting is still
+ *  under its name: a ledger row keeps the class it was booked with, so calls
+ *  made while the provider was Cloud stay cloud calls to price, and its
+ *  dialog is the only place that can. Its own models are $0 and get no rows. */
+export function showsPricing(
+  ep: Pick<LlmEndpoint, 'name' | 'class' | 'adminPrices'>,
+  overview: UnpricedOverview | undefined,
+): boolean {
+  return ep.class === 'cloud' || pricingRows({ endpoint: ep.name, models: [], adminPrices: ep.adminPrices, overview }).length > 0
 }
 
 /** How many of a provider's models have unpriced usage a fix can reach — the

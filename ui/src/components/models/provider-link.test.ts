@@ -86,6 +86,18 @@ describe('where pricing and budgets are edited', () => {
     for (const write of ['setPrice', 'clearPrice', 'retryLookup', '<Modal']) expect(cost, write).not.toContain(write)
   })
 
+  it("prices a self-hosted provider's cloud history in its dialog, where a link from Cost or its row's count lands", () => {
+    // The link opens the provider of that name whatever its class
+    // (resolveProviderLink above), so the dialog must carry Pricing for a
+    // self-hosted one with cloud usage under its name: showsPricing decides.
+    const modal = source('../../routes/app/ModelsEndpointModal.svelte')
+    expect(modal).toContain('showsPricing(ep, ')
+    expect(modal).toContain('{#if pricing}')
+    // Its own models are $0, and the lookup asks cloud providers only.
+    expect(modal).toContain("models={ep.class === 'cloud' ? ep.models : []}")
+    expect(modal).toContain("live={ep.class === 'cloud'}")
+  })
+
   it('sets the LLM budgets on Access & limits, and no longer on Data & security', () => {
     expect(source('../../routes/app/ModelsBudgetsPanel.svelte')).toContain('llmBudgets: {')
     expect(source('../../routes/app/Models.svelte')).toContain('<ModelsBudgetsPanel />')
