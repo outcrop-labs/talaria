@@ -126,4 +126,12 @@ describe('where the group is shown', () => {
     const budgets = src('../../routes/app/ModelsBudgetsPanel.svelte')
     expect(budgets).toContain('Decision calls are recorded under Observability › Cost as Decisions and are not counted against these budgets.')
   })
+
+  it('Cost by model keys a row by its model and class, as the api groups them, so one id served both ways never crashes the page', () => {
+    // Two decision hosts serving the same model id, one on your hardware and
+    // one in the cloud, are two rows of perModel with the same llmModel.
+    const usage = readFileSync(new URL('../../../../api/crates/talaria-gateway/src/usage.rs', import.meta.url), 'utf8')
+    expect(usage).toContain('group by llm_model, endpoint_class')
+    expect(src('./SplitPanel.svelte')).toContain("{#each models as m (`${m.llmModel ?? ''}\\u0000${m.endpointClass ?? ''}`)}")
+  })
 })
