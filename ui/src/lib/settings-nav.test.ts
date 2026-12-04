@@ -212,6 +212,16 @@ describe('searchSettings', () => {
     expect(found('installation')).toEqual(['Agent policy › GitHub access'])
   })
 
+  it("finds Agent policy's Git hosts tab, where GitHub is connected, under the words an admin looks for", () => {
+    for (const q of ['github', 'GitHub', 'forgejo', 'gitea', 'private key', 'connect']) {
+      expect(searchSettings(groups, TABS, q), q).toContainEqual(
+        expect.objectContaining({ to: '/admin/git', label: 'Git hosts', parent: 'Agent policy', rowTo: '/admin/agents', group: 'instance' }),
+      )
+    }
+    // GitHub finds where it is connected and where each agent's access is set.
+    expect(found('github')).toEqual(expect.arrayContaining(['Agent policy › Git hosts', 'Agent policy › GitHub access']))
+  })
+
   it('never finds the GitHub access tab for a viewer who cannot open Agent policy', () => {
     const member = { isAdmin: false, denied: [] as string[], appGrants: [] as string[] }
     const theirs = settingsNav(CORE, [], member, '/agents').groups
