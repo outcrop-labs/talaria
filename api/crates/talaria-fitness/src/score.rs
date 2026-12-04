@@ -1865,15 +1865,12 @@ mod tests {
     #[test]
     fn slots_cover_both_assignment_registries_and_nothing_else() {
         let slots = fitness_slots();
-        assert_eq!(
-            slots.iter().filter(|s| s.kind == SlotKind::Role).count(),
-            11
-        );
+        assert_eq!(slots.iter().filter(|s| s.kind == SlotKind::Role).count(), 9);
         assert_eq!(
             slots.iter().filter(|s| s.kind == SlotKind::Agent).count(),
             10
         );
-        // The reserved roles, the vision role (wired, but reached by no
+        // The reserved role, the vision role (wired, but reached by no
         // harness) and the non-assignable briefer are still slots — they just
         // say they are inert.
         let role_live = |id: &str| {
@@ -2176,7 +2173,10 @@ mod tests {
     #[tokio::test]
     async fn keeps_a_slot_nothing_reaches_with_an_empty_list_rather_than_dropping_the_column() {
         let bindings = bind_slots(builtin_activity_harnesses()).await;
-        assert_eq!(find(&bindings, "role:embedding").harnesses, Vec::new());
+        assert_eq!(
+            find(&bindings, "role:image-generation").harnesses,
+            Vec::new()
+        );
     }
 
     // ── The three bands ──────────────────────────────────────────────────────
@@ -2692,8 +2692,8 @@ mod tests {
             vec![binding_of(
                 FitnessSlot {
                     kind: SlotKind::Role,
-                    id: "embedding".to_string(),
-                    label: "Embeddings".to_string(),
+                    id: "image-generation".to_string(),
+                    label: "Image generation".to_string(),
                     hint: String::new(),
                     requires: Vec::new(),
                     live: false,

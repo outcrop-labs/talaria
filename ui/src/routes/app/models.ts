@@ -14,6 +14,10 @@ export const MODEL_TABS = [
   // The model that answers Talaria's own typed questions, and the census of
   // where it is asked (/api/admin/decide). `?site=<id>` opens one site.
   { id: 'decision', label: 'Decision models' },
+  // The models knowledge search runs on: the embedding model (shown, as the
+  // embeddings container serves it) and the reranker (set here). The index
+  // they feed stays on Agent policy › Knowledge search.
+  { id: 'retrieval', label: 'Retrieval models' },
   // Roles also carries Talaria's own workers (Muse, Distiller, …) — the old
   // Platform tab folded in, since it answered the same question ("which model
   // runs this") over the same picker in a different layout.

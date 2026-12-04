@@ -33,7 +33,7 @@ use talaria_error::{house_error, internal, object_or_400};
 use talaria_session::{actor_of, require_admin};
 use talaria_state::AppState;
 
-const ROLES: [&str; 11] = [
+const ROLES: [&str; 9] = [
     "research-recon",
     "research-brief",
     "research-expedition",
@@ -43,8 +43,6 @@ const ROLES: [&str; 11] = [
     "code-heavy",
     "vision",
     "image-generation",
-    "embedding",
-    "reranker",
 ];
 
 /// The role catalog as the panel renders it — key order included.
@@ -265,4 +263,17 @@ async fn finish(state: &AppState) -> Response {
         "efforts": Value::Object(efforts_panel(&state.pg).await),
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_put_enum_is_the_role_catalog_in_its_order() {
+        // A role the catalog drops must leave the enum too, or the PUT would
+        // keep writing a slot no page shows.
+        let catalog: Vec<&str> = MODEL_ROLES.iter().map(|r| r.role).collect();
+        assert_eq!(catalog, ROLES.to_vec());
+    }
 }

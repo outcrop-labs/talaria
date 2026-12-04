@@ -914,6 +914,22 @@ mod tests {
     }
 
     #[test]
+    fn the_census_names_the_option_the_reranker_picker_shows_and_the_page_it_is_on() {
+        // The decision-model census says where the rerank site is switched.
+        // That sentence has to name the option a person will actually see in
+        // the picker (its label, never its id) and the page it moved to.
+        let d = RERANK_PROVIDERS
+            .iter()
+            .find(|p| p.id == "decide")
+            .expect("the decision-model provider is in the table");
+        let switch = talaria_decide::sites::def_of("rerank")
+            .and_then(|s| s.switch_lives_at)
+            .expect("the rerank site is switched from the reranker picker");
+        assert!(switch.contains(&format!("\"{}\"", d.label)), "{switch}");
+        assert!(switch.contains("Models › Retrieval models"), "{switch}");
+    }
+
+    #[test]
     fn relevance_levels_describe_situations_and_normalize_onto_the_cross_encoder_axis() {
         // Four ordered situations, lowest first, each standing on its own — a
         // model cannot judge "3 out of 5" but can judge whether a passage

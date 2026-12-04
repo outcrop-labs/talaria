@@ -1,11 +1,11 @@
 # Admin: Models
 
 The Models page is where the org's model stack lives: providers you add, the decision model
-Talaria's own judgments can run on, which model runs which job, whether each model is actually
-good at that job, and what members may pick on their own. Five tabs — **Language models ·
-Decision models · Roles · Fitness · Access** — and the header's **Add provider** on Language
-models is where everything starts. Language models was called **Providers**; settings search
-still finds it by that name.
+Talaria's own judgments can run on, the models knowledge search runs on, which model runs which
+job, whether each model is actually good at that job, and what members may pick on their own.
+Six tabs — **Language models · Decision models · Retrieval models · Roles · Fitness · Access** —
+and the header's **Add provider** on Language models is where everything starts. Language models
+was called **Providers**; settings search still finds it by that name.
 
 Open: **Manage → Models**. Admins only.
 
@@ -108,11 +108,33 @@ code has to read back. It is off until you choose one, and Talaria recommends no
   `/models/decision?site=<id>` links straight to one: a channel's settings link to
   **Unprompted agent replies** this way, and Guardrails' judged checks to **Semantic
   guardrails**. Two decisions are switched where they act instead: Semantic guardrails by those
-  checks' own switches on **Agent policy → Oversight → Guardrails**, and retrieval reranking on
-  the reranker picker on **Agent policy → Knowledge search**.
+  checks' own switches on **Agent policy → Oversight → Guardrails**, and retrieval reranking by
+  setting the reranker's **Provider** to *The configured decision model* on **Retrieval models**.
 
 The decision model used to lead **Agent policy → Oversight** (`/admin/agents`), which says where
 it went for one release.
+
+## Retrieval models
+
+**Retrieval models** (`/models/retrieval`) holds the two models knowledge search runs on. The
+collections, the index's health, the backfill and the rebuild stay on **Agent policy → Knowledge
+search**.
+
+- **Embedding model** — turns text into the vectors search compares. It is shown, not set: the
+  row reads what the embeddings service says it serves, its model id and how many dimensions its
+  vectors have. When the service does not answer, the row says so and quotes the error it gave,
+  word for word. To change the model, set `TALARIA_EMBED_MODEL`, restart the embeddings
+  container, then rebuild the index on Knowledge search. Reading this tab asks only the
+  embeddings service, never the vector store, so it loads while the vector store is down.
+- **Reranker** — a second pass that rescores search results so the best sources come first. Pick
+  the provider (Off keeps plain vector order), its endpoint URL for a self-hosted one, its API
+  key (stored encrypted, never shown again) and its model. Changes apply at once; the key has its
+  own **Save key**. *The configured decision model* hands the reordering to the model on
+  **Decision models**.
+
+The reranker used to be set on **Agent policy → Knowledge search** (`/admin/retrieval`), which,
+for one release, says where it went and what it is set to. The Secrets inventory's reranker key
+row links here.
 
 ## Roles: which model runs what
 
@@ -125,10 +147,15 @@ slots run `auto`. Unfit assignments surface as warnings — they report, never b
 | **Workbench** | Code-light · Code-standard · Code-heavy |
 | **Chores** | Utility — plus the platform workers: blurb-writer, titler, summarizer, librarian |
 | **Writing** | Muse · Distiller · Concluder · Briefer |
-| **Oversight** | The QA judge |
+| **Judging** | The QA judge · the ticket gate, which decides whether a message on a ticket is the assigned agent's business (the decision model can also answer this, under **Decision models → Where it decides**) |
 | **Agents' eyes** | Vision — reads images for every agent whose own model is not known to see; leave it empty and those agents cannot read an image |
-| **Reserved** | Image-generation · Embedding · Reranker |
+| **Reserved** | Image-generation |
 | Your assistant | Fixed — each person's assistant, set from their own settings |
+
+The judge model is picked here, under **Judging**, and only here. **Agent policy → Oversight →
+Quality review** shows which model it is and links to it (`/models/roles?job=judging` opens
+Judging); switching Quality review on or off never changes the pick. Embeddings and the reranker
+are not roles: they are on **Retrieval models**.
 
 **How an agent sees.** Talaria knows a model can read images when a fitness run's vision probe
 passed, the provider's catalog lists image input, or you declared it. An agent whose main model

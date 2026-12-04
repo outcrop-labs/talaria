@@ -247,7 +247,7 @@ const SURFACE_BRIEFS: [(&str, &str); 20] = [
     ),
     (
         "models",
-        "Models — model endpoints, routing tiers and fitness runs",
+        "Models — every model the instance runs (language, decision and retrieval models), which model does which job, and fitness runs",
     ),
     (
         "mcp",
