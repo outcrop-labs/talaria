@@ -542,7 +542,9 @@ describe('runGuardrails', () => {
   })
 
   it('exposes rule metadata matching the registry', () => {
-    expect(guardRuleMeta()).toEqual(RULES.map((r) => ({ id: r.id, label: r.label, severity: r.severity, defaultOn: r.defaultOn })))
+    expect(guardRuleMeta()).toEqual(
+      RULES.map((r) => ({ id: r.id, label: r.label, severity: r.severity, defaultOn: r.defaultOn, semantic: r.semantic === true })),
+    )
     // Every structural rule is on out of the box; a judged one is off until an
     // admin chooses to send reply text to a decision model.
     expect(RULES.every((r) => r.defaultOn === !r.semantic)).toBe(true)
@@ -571,6 +573,17 @@ describe('semantic rules', () => {
     const rust = rustRules()
     expect(rust.length).toBeGreaterThanOrEqual(6)
     expect(RULES.map((r) => ({ id: r.id, semantic: r.semantic === true }))).toEqual(rust)
+  })
+
+  it('names every rule the way the api names it on Guardrails', () => {
+    // The api serves Guardrails its rows from its own LABELS table, not from
+    // here. `implied_completion` had no entry there, so its row went out with
+    // a toggle and no name; a label added on one side only drifts the same way.
+    const src = readFileSync(new URL('../../../api/crates/talaria-gateway/src/guard.rs', import.meta.url), 'utf8')
+    const table = src.slice(src.indexOf('const LABELS: &[(&str, &str)]'), src.indexOf('RULES', src.indexOf('const LABELS')))
+    const rust = [...table.matchAll(/\(\s*"([a-z_]+)",\s*"([^"]+)",?\s*\)/g)].map((m) => ({ id: m[1]!, label: m[2]! }))
+    expect(rust.length).toBeGreaterThanOrEqual(6)
+    expect(rust).toEqual(RULES.map((r) => ({ id: r.id, label: r.label })))
   })
 
   it('never runs a judged rule here, even switched on', () => {

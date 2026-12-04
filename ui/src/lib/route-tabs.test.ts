@@ -2,6 +2,7 @@
 // hand-rolled versions would give six answers to "what does /models/nonsense
 // do". These pin the one answer — the home tab, always something real.
 import { describe, expect, it } from 'vitest'
+import { MODEL_TABS } from '@/routes/app/models'
 import { activeAmong, pathId, resolveHref, tabFromPath, isUnder } from './route-tabs'
 
 const TABS = ['models', 'pricing', 'fitness'] as const
@@ -51,6 +52,23 @@ describe('tabFromPath', () => {
 
   it('handles a root-level base', () => {
     expect(tabFromPath('/activity', '', ['inbox', 'activity'] as const, 'inbox')).toBe('activity')
+  })
+})
+
+describe("the Models page's tabs", () => {
+  // The call Models.svelte makes, over its real table.
+  const at = (path: string) => tabFromPath(path, '/models', MODEL_TABS.map((t) => t.id), 'models')
+
+  it('opens every tab at its own address, Language models at the page itself', () => {
+    expect(at('/models')).toBe('models')
+    for (const t of MODEL_TABS.filter((t) => t.id !== 'models')) expect(at(`/models/${t.id}`)).toBe(t.id)
+    expect(at('/models/decision')).toBe('decision')
+  })
+
+  it('lands an address it does not know on Language models', () => {
+    expect(at('/models/nope')).toBe('models')
+    expect(at('/models/decision/extra')).toBe('models')
+    expect(at('/models/providers')).toBe('models')
   })
 })
 

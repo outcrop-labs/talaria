@@ -1411,8 +1411,11 @@ pub fn redact_secrets(text: &str, grounding: Option<&Grounding>) -> (String, boo
 // ── The admin surface ────────────────────────────────────────────────────────
 
 /// The rules' UI metadata, RULES order — which rules exist, how bad a hit is,
-/// whether they run by default. Labels live here and not on RuleDef because
-/// only this listing ever reads them.
+/// whether they run by default, and whether the decision model judges them
+/// (`semantic`: the Guardrails row links to that model's tab). Labels live here
+/// and not on RuleDef because only this listing ever reads them — which is how
+/// `implied_completion` shipped with none, a nameless row on Guardrails; the
+/// test below now refuses a rule without one.
 pub fn guard_rule_meta() -> Vec<serde_json::Value> {
     // (id, label) — one pair per rule.
     const LABELS: &[(&str, &str)] = &[
@@ -1427,6 +1430,10 @@ pub fn guard_rule_meta() -> Vec<serde_json::Value> {
         ),
         ("secret_leak", "Secret leak (credential in output)"),
         ("pii_leak", "PII leak (SSN / card number / IBAN in output)"),
+        (
+            "implied_completion",
+            "Implied completion (judged: claims finished work no tool did)",
+        ),
     ];
     RULES
         .iter()
@@ -1441,6 +1448,7 @@ pub fn guard_rule_meta() -> Vec<serde_json::Value> {
                 "label": label,
                 "severity": r.severity,
                 "defaultOn": r.default_on,
+                "semantic": r.semantic,
             })
         })
         .collect()
@@ -1776,6 +1784,28 @@ mod tests {
         assert_eq!(findings[0].check, "secret_leak");
         assert!(findings[0].grounded);
         assert!(needs_redaction(&findings));
+    }
+
+    #[test]
+    fn every_rule_reaches_the_admin_panel_named_and_judged_ones_marked() {
+        // A rule with no LABELS entry still went out, as a row with a toggle
+        // and no name — `implied_completion` did, from the day it shipped.
+        let meta = guard_rule_meta();
+        assert_eq!(meta.len(), RULES.len());
+        for (m, r) in meta.iter().zip(RULES) {
+            assert_eq!(m["id"], r.id);
+            let label = m["label"].as_str().unwrap_or_default();
+            assert!(!label.is_empty(), "{} has no label on Guardrails", r.id);
+            // The panel marks a judged rule's row with the decision model's
+            // tab, so the flag must be the def's own, not a constant.
+            assert_eq!(m["semantic"], json!(r.semantic), "{}", r.id);
+        }
+        let judged: Vec<&str> = meta
+            .iter()
+            .filter(|m| m["semantic"] == json!(true))
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(judged, vec!["implied_completion"]);
     }
 
     #[test]

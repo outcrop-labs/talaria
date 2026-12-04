@@ -213,8 +213,11 @@ const KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   [MANAGE_HOME]: ['dashboard', 'attention', 'activity', 'restart', 'fleet'],
   '/agents': ['fleet', 'roster', 'roles', 'schedules'],
   '/teams': ['groups', 'members', 'access'],
-  // "providers" is the page's first tab, which search finds by its label.
-  '/models': ['llm', 'endpoints', 'keys', 'pricing'],
+  // The page's first tab is Language models: the providers and the models
+  // each offers. It was labelled "Providers" until the other model classes
+  // joined, and that is still the word people search for, so it is a keyword
+  // here — and a row keyword lands on the page's first tab, which is that tab.
+  '/models': ['llm', 'providers', 'endpoints', 'keys', 'pricing'],
   // The page is called Tools. The protocol's name is how people who know it look for it.
   '/mcp': ['mcp', 'model context protocol', 'servers', 'connectors', 'integrations'],
   '/templates': ['tickets', 'plans'],
@@ -223,7 +226,7 @@ const KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   '/apps': ['install', 'discover', 'catalog'],
   // "admin" is what the three Instance pages were called as one page.
   [ADMIN_HOME]: ['admin', 'instance', 'business', 'domain', 'email', 'google', 'sign-up', 'users', 'members', 'invites', 'permissions', 'password'],
-  '/admin/agents': ['admin', 'instance', 'rules', 'decisions', 'judge', 'quality review', 'guardrails', 'coding subscriptions', 'check-ins', 'repositories', 'github', 'pull requests', 'searxng', 'retrieval', 'collections', 'index'],
+  '/admin/agents': ['admin', 'instance', 'rules', 'judge', 'quality review', 'guardrails', 'coding subscriptions', 'check-ins', 'repositories', 'github', 'pull requests', 'searxng', 'retrieval', 'collections', 'index'],
   '/admin/storage': ['admin', 'instance', 'files', 'uploads', 's3', 'bucket', 'replica', 'credentials', 'encryption', 'updates', 'limits'],
 }
 
@@ -234,6 +237,9 @@ const TAB_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   // Where GitHub is connected: an admin looking for it types "github", not "git hosts".
   '/admin/git': ['github', 'forgejo', 'gitea', 'private key', 'connect'],
   '/admin/github': ['github', 'permissions', 'token', 'workflows', 'repositories', 'developer', 'installation'],
+  // On the tab and not the Models row, so "jev" lands on Decision models
+  // rather than on the page's first tab, where nothing says Jev.
+  '/models/decision': ['decision', 'decisions', 'jev', 'typesafe', 'system one', 'classifier', 'tei'],
 }
 
 /**
