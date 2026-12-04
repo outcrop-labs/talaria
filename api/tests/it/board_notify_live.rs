@@ -22,7 +22,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use talaria_api::state::AppState;
 
-use crate::support::{call_json, live_app_state};
+use crate::support::{call_json, live_app_state, migration_holding};
 
 const IN_APP: &str = r#"{"mention":"in_app","dm":"in_app","approval_pending":"in_app","judge_escalation":"in_app","agent_blocked":"in_app","gap_reported":"in_app","work_complete":"in_app","workchain_turn":"in_app","workchain_paused":"in_app","digest":"off"}"#;
 
@@ -954,24 +954,6 @@ async fn the_routes_write_only_the_callers_own_setting() {
     )
     .await;
     assert_eq!(cleared["boards"]["source"], "builtin");
-}
-
-/// The statement of ui/src/server/db/pg.ts's MIGRATIONS array that holds
-/// `needle`, verbatim: the text every database runs at boot. A statement
-/// carries no backtick (check-invariants.mjs refuses one), so the backticks
-/// either side of the needle are its own.
-fn migration_holding(needle: &str) -> String {
-    const PG_TS: &str = include_str!("../../../ui/src/server/db/pg.ts");
-    let start = PG_TS
-        .find("const MIGRATIONS: string[] = [")
-        .expect("pg.ts has its MIGRATIONS array");
-    let at = start
-        + PG_TS[start..]
-            .find(needle)
-            .unwrap_or_else(|| panic!("no migration holds {needle:?}"));
-    let open = PG_TS[..at].rfind('`').expect("its opening backtick") + 1;
-    let close = at + PG_TS[at..].find('`').expect("its closing backtick");
-    PG_TS[open..close].to_string()
 }
 
 // THE DAILY BOARD DIGEST WAS WITHDRAWN before it reached a release, and a

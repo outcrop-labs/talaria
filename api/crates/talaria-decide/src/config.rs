@@ -449,7 +449,11 @@ pub async fn decide_config_public(pg: &PgPool) -> Value {
 
 /// IS THE PORT SWITCHED OFF — no decision model chosen at all? `off` itself,
 /// an absent or unparseable row (both read as `off`), and a provider id this
-/// build does not know.
+/// build does not know. That last is not a model this install can be failing
+/// at: it is a row written by hand, or by a release whose shape this one
+/// cannot read (a later `decide_config` carries no `provider` at all, which
+/// reads as blank), and reading it as on would put the wall of silences back
+/// on every site.
 ///
 /// NOT THE SAME QUESTION AS `configured`, and the difference is the census.
 /// A provider that is chosen but cannot be used — its key missing, its URL

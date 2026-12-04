@@ -32,6 +32,7 @@ use super::support;
 const SITE_LEDGER: &str = "test:decide-shadow-ledger";
 const SITE_UNCAL: &str = "test:decide-shadow-uncalibrated";
 const SITE_OFF: &str = "test:decide-shadow-off";
+const SITE_FORGET: &str = "test:decide-shadow-forget";
 
 fn judgment(p: f64, calibrated: bool, latency_ms: u64) -> Judgment {
     Judgment {
@@ -330,6 +331,9 @@ async fn an_off_port_records_nothing_and_a_chosen_but_broken_one_records_its_sil
     let absent_run = run("absent");
     let _ = enough(absent_run.clone()).await;
     let absent_enough = rows_for(&pg, talaria_decide::enough::SITE, &absent_run).await;
+    let absent_subject = run("compare-absent");
+    compare(&absent_subject);
+    let absent_compare = compared_rows(&pg, &absent_subject, false).await;
 
     // ── CHOSEN AND BROKEN: jev with no key. No request can be sent, and the
     // census must still show every call that came back with nothing.
@@ -369,6 +373,11 @@ async fn an_off_port_records_nothing_and_a_chosen_but_broken_one_records_its_sil
     assert_eq!(off_enough, (0, 0), "off: research-enough wrote nothing");
     assert_eq!(off_compare, (0, 0), "off: compare wrote nothing");
     assert_eq!(absent_enough, (0, 0), "an absent row is off too");
+    assert_eq!(
+        absent_compare,
+        (0, 0),
+        "and compare writes nothing for it either"
+    );
     assert!(!broken_acted, "a silence never ends a run early");
     assert_eq!(
         broken_enough,
@@ -376,4 +385,91 @@ async fn an_off_port_records_nothing_and_a_chosen_but_broken_one_records_its_sil
         "a chosen provider that cannot answer leaves one silence per call"
     );
     assert_eq!(broken_compare, (1, 0), "and so does compare");
+}
+
+// THE UPGRADE FORGETS WHAT AN OFF PORT WROTE. The previous release wrote a
+// silence per research round and per ticket message on an install that never
+// chose a decision model, and those rows outlive the code that wrote them:
+// the census counts every row there is. The migration that removes them is
+// run here, read out of pg.ts verbatim, over rows seeded the way that release
+// stored them — and only where the stored choice is off, because a chosen
+// model's silences are its census.
+//
+// ONE TRANSACTION PER CASE, ROLLED BACK. The statement keys on the global
+// decide_config row, which the test above switches on and off on a parallel
+// thread; inside a transaction neither sees the other's choice. It is
+// narrowed to this test's site for the same reason: the ledger test's
+// silences are real rows on another thread. The census groups by site, so a
+// site left with no rows is a site it does not list.
+#[tokio::test]
+#[ignore = "needs a live dev database (DATABASE_URL)"]
+async fn the_upgrade_forgets_an_off_ports_silences_and_keeps_a_chosen_ones() {
+    let pg = support::pg().await;
+    let forget = format!(
+        "{} and site = $1",
+        support::migration_holding("delete from decide_shadow")
+    );
+    for (config, kept) in [
+        // Never chosen: no row at all.
+        (None, false),
+        (Some(serde_json::json!({"provider": "off"})), false),
+        // A hand-edit nobody can parse, and an id this build does not know,
+        // both read as off.
+        (Some(serde_json::json!("not a config")), false),
+        (Some(serde_json::json!({"provider": "nonsense"})), false),
+        // Chosen, here with no key: its silences are the census.
+        (
+            Some(serde_json::json!({"provider": "jev", "model": "jev-latest"})),
+            true,
+        ),
+    ] {
+        let mut tx = pg.begin().await.expect("a transaction");
+        sqlx::query("delete from app_settings where key = 'decide_config'")
+            .execute(&mut *tx)
+            .await
+            .expect("the config row goes");
+        if let Some(v) = &config {
+            sqlx::query(
+                "insert into app_settings (key, value) values ('decide_config', $1) \
+                 on conflict (key) do update set value = excluded.value",
+            )
+            .bind(v)
+            .execute(&mut *tx)
+            .await
+            .expect("the config writes");
+        }
+        // A silence, an answered comparison and a decision the site acted on.
+        sqlx::query(
+            "insert into decide_shadow (site, subject_ref, baseline, port_answer, provider, agreed) \
+             values ($1, 'TEST-1', 'true', null, '', null), \
+                    ($1, 'TEST-2', 'true', 'true', 'test-provider', true), \
+                    ($1, 'TEST-3', '', 'false', 'test-provider', null)",
+        )
+        .bind(SITE_FORGET)
+        .execute(&mut *tx)
+        .await
+        .expect("the previous release's rows");
+        sqlx::query(sqlx::AssertSqlSafe(forget.clone()))
+            .bind(SITE_FORGET)
+            .execute(&mut *tx)
+            .await
+            .expect("the migration runs");
+        let left: (i64, i64, i64) = sqlx::query_as(
+            "select count(*) filter (where port_answer is null)::bigint, \
+                    count(*) filter (where port_answer is not null and baseline <> '')::bigint, \
+                    count(*) filter (where baseline = '')::bigint \
+               from decide_shadow where site = $1",
+        )
+        .bind(SITE_FORGET)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("the probe query runs");
+        tx.rollback().await.expect("nothing this test wrote stays");
+        assert_eq!(
+            left,
+            (i64::from(kept), 1, 1),
+            "{config:?}: the silence {} and every answer stays",
+            if kept { "stays" } else { "goes" }
+        );
+    }
 }

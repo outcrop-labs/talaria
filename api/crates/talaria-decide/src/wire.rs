@@ -546,8 +546,17 @@ pub(crate) fn refusal_in_body(reply: &Value) -> Option<NoAnswer> {
 /// Anything else falls back to the body itself, clipped: bytes we cannot parse
 /// are still the most informative thing we have, and a message of our own
 /// invention is the failure this whole function exists to undo.
+///
+/// THE FALLBACK IS REDACTED BEFORE IT IS CLIPPED. A key that straddles the cut
+/// would otherwise be shortened below its pattern's minimum length — a GitHub
+/// token cut at 35 of its 36 characters matches nothing — and go out nearly
+/// whole. A sentence pulled out of an envelope is never clipped, and `quoted`
+/// redacts it.
 fn upstream_message(text: &str) -> String {
-    let clipped = || talaria_body::truncate_utf16(text.trim(), 300).to_string();
+    let clipped = || {
+        let whole = talaria_gateway::guard::redact_secrets(text.trim(), None).0;
+        talaria_body::truncate_utf16(&whole, 300).to_string()
+    };
     let Ok(v) = serde_json::from_str::<Value>(text) else {
         return clipped();
     };
@@ -2340,6 +2349,30 @@ mod tests {
         // And a chat refusal that quotes one.
         let refusal = json!({"choices": [{"message": {"refusal": format!("I won't use {key}")}}]});
         assert!(!chat_refusal(&refusal).expect("a refusal").contains(&key));
+    }
+
+    #[test]
+    fn a_key_straddling_the_clip_is_redacted_before_it_is_cut() {
+        // A body nobody's envelope matches is quoted clipped at 300 UTF-16
+        // units. Clipped first, a key across the cut would be too short for
+        // its pattern and leave nearly whole; redacted first, none of it does.
+        let token = format!("ghp_{}", "A1".repeat(18));
+        let tail = "A1A1A1";
+        // Plain text: the token starts at 281 and the cut falls inside it.
+        let plain = format!("{} {token} and more after it", "e".repeat(280));
+        // JSON in an envelope the reader does not know: the same cut, the
+        // same fallback.
+        let unknown = json!({"trace": format!("{}{token}", "e ".repeat(140))}).to_string();
+        for body in [plain, unknown] {
+            assert!(
+                body.find(&token)
+                    .is_some_and(|at| at < 300 && at + token.len() > 300)
+            );
+            let said = quoted(&body);
+            assert!(!said.contains("ghp_") && !said.contains(tail), "{said}");
+            assert!(said.contains("[redacted"), "{said}");
+            assert!(said.encode_utf16().count() <= 300, "still clipped");
+        }
     }
 
     // ── What leaves this process ─────────────────────────────────────────────
