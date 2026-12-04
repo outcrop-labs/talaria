@@ -63,11 +63,13 @@ describe("the Models page's tabs", () => {
     expect(at('/models')).toBe('models')
     for (const t of MODEL_TABS.filter((t) => t.id !== 'models')) expect(at(`/models/${t.id}`)).toBe(t.id)
     expect(at('/models/decision')).toBe('decision')
+    expect(at('/models/retrieval')).toBe('retrieval')
   })
 
   it('lands an address it does not know on Language models', () => {
     expect(at('/models/nope')).toBe('models')
     expect(at('/models/decision/extra')).toBe('models')
+    expect(at('/models/retrieval/extra')).toBe('models')
     expect(at('/models/providers')).toBe('models')
   })
 })

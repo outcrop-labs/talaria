@@ -47,8 +47,8 @@ services:
       - '127.0.0.1:${TALARIA_QDRANT_PORT:-6333}:6333'
 
   # The native embedding model (see docker/sidecars.compose.yml for the model
-  # and platform notes) on a loopback port, so Admin → Retrieval can be pointed
-  # at it by hand.
+  # and platform notes) on a loopback port, where an api run on the host reaches
+  # it. Models → Retrieval models shows the model it serves.
   embeddings:
     container_name: ${TALARIA_EMBED_CONTAINER:-talaria-embeddings-dev}
     ports:
@@ -71,7 +71,7 @@ services:
 
   # OPTIONAL native reranker — uncomment to self-host the precision stage
   # (then set provider "Self-hosted (TEI)" + url http://localhost:8056 in
-  # Admin → Retrieval). Cloud rerank providers need no container.
+  # Models → Retrieval models). Cloud rerank providers need no container.
   # reranker:
   #   image: ghcr.io/huggingface/text-embeddings-inference:cpu-latest
   #   platform: linux/amd64  # same amd64-only image as embeddings (sidecars.compose.yml)

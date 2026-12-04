@@ -226,7 +226,9 @@ const KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   '/apps': ['install', 'discover', 'catalog'],
   // "admin" is what the three Instance pages were called as one page.
   [ADMIN_HOME]: ['admin', 'instance', 'business', 'domain', 'email', 'google', 'sign-up', 'users', 'members', 'invites', 'permissions', 'password'],
-  '/admin/agents': ['admin', 'instance', 'rules', 'judge', 'quality review', 'guardrails', 'coding subscriptions', 'check-ins', 'repositories', 'github', 'pull requests', 'searxng', 'retrieval', 'collections', 'index'],
+  // Knowledge search's own words are on its tab (TAB_KEYWORDS), not here, so
+  // "retrieval" lands on that tab rather than on Oversight.
+  '/admin/agents': ['admin', 'instance', 'rules', 'judge', 'quality review', 'guardrails', 'coding subscriptions', 'check-ins', 'repositories', 'github', 'pull requests', 'searxng'],
   '/admin/storage': ['admin', 'instance', 'files', 'uploads', 's3', 'bucket', 'replica', 'credentials', 'encryption', 'updates', 'limits'],
 }
 
@@ -240,6 +242,14 @@ const TAB_KEYWORDS: Readonly<Record<string, readonly string[]>> = {
   // On the tab and not the Models row, so "jev" lands on Decision models
   // rather than on the page's first tab, where nothing says Jev.
   '/models/decision': ['decision', 'decisions', 'jev', 'typesafe', 'system one', 'classifier', 'tei'],
+  // The reranker and the embedding model moved here from Knowledge search.
+  '/models/retrieval': ['rerank', 'reranker', 'embeddings', 'embedding model'],
+  // The judge model is picked with every other model job, on Roles; Oversight
+  // keeps Quality review's switch and stance, and "judge" finds both.
+  '/models/roles': ['judge model'],
+  // Where the index is built and repaired. "retrieval" finds it beside
+  // Retrieval models, whose label says the word.
+  '/admin/retrieval': ['retrieval', 'collections', 'index', 'backfill', 'rebuild', 'vector store', 'qdrant'],
 }
 
 /**

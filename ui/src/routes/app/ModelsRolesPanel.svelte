@@ -1,5 +1,6 @@
 <script lang="ts">
   import { createQuery, useQueryClient } from '@tanstack/svelte-query'
+  import { searchParams } from 'sv-router'
   import EmptyState from '@/components/ui/EmptyState.svelte'
   import LibraryPane from '@/components/ui/LibraryPane.svelte'
   import { useAutosave } from '@/components/settings/autosave.svelte'
@@ -8,7 +9,7 @@
   import { toastError } from '@/lib/toast.svelte'
   import CategoryDetail from '@/components/models/CategoryDetail.svelte'
   import { useModelNames } from '@/components/models/model-names.svelte'
-  import { slotState, type ModelRoleRow, type PlatformAgentRow, type RoleIssue, type Slot } from '@/components/models/slot'
+  import { slotState, type ModelRoleRow, type PlatformAgentRow, type RoleIssue, type Slot, type SlotNote } from '@/components/models/slot'
 
   // ── Roles & workers — which model runs what ────────────────────────────────
   // Two catalogs, one question. The old Platform tab answered it for
@@ -58,12 +59,17 @@
       : agentsQuery.data?.efforts?.[s.row.id]) ?? null
 
   // THE MENU IS THE CATEGORIES. Every setting in both catalogs files under
-  // exactly one, and a category's members share the fallback chain its blurb
-  // names — Chores rides the Utility chain (Utility at its head), Writing is
-  // the Muse family, Oversight stands alone on pl-main — so the grouping
-  // doubles as the resolution map. Anything a later build adds to either
-  // catalog without a home here lands in Other rather than silently
-  // vanishing from the menu.
+  // exactly one, and a category's members mostly share the fallback chain
+  // its blurb names — Chores rides the Utility chain (Utility at its head),
+  // Writing is the Muse family — so the grouping doubles as the resolution
+  // map. Judging is filed by what its two workers do, not their chain: the
+  // judge falls back to pl-main and the ticket gate to Utility, as each row's
+  // Auto says. Anything a later build adds to either catalog
+  // without a home here lands in Other rather than silently vanishing from
+  // the menu.
+  //
+  // The ids are addresses: `/models/roles?job=<id>` opens one, which is how
+  // Agent policy › Oversight's judge-model line lands on Judging.
   const CATEGORIES: Array<{ id: string; label: string; blurb: string; info?: string; ids: string[] }> = [
     {
       id: 'research',
@@ -92,10 +98,10 @@
       ids: ['agent:muse', 'agent:distiller', 'agent:concluder', 'agent:briefer'],
     },
     {
-      id: 'oversight',
+      id: 'judging',
       label: 'Judging',
-      blurb: 'Checks what agents report on a ticket against what was asked.',
-      ids: ['agent:judge'],
+      blurb: 'Checks what agents report on a ticket against what was asked, and which ticket messages are theirs to answer.',
+      ids: ['agent:judge', 'agent:ticket-relevance'],
     },
     {
       id: 'eyes',
@@ -106,10 +112,19 @@
     {
       id: 'reserved',
       label: 'Reserved',
-      blurb: 'For features that have not shipped. A pick takes effect the day they do.',
-      ids: ['role:image-generation', 'role:embedding', 'role:reranker'],
+      blurb: 'For a feature that has not shipped. A pick takes effect the day it does.',
+      ids: ['role:image-generation'],
     },
   ]
+  // A line under one slot's own, for a job something else can also do.
+  // The ticket gate's question is one of the decision model's sites.
+  const SLOT_NOTES: Record<string, SlotNote> = {
+    'agent:ticket-relevance': {
+      text: 'The decision model can also answer this',
+      link: 'Decision models › Where it decides',
+      href: '/models/decision?site=ticket-relevance',
+    },
+  }
   const categories = $derived.by(() => {
     const known = new Set(CATEGORIES.flatMap((c) => c.ids))
     const out = CATEGORIES.map(({ ids, ...c }) => ({ ...c, slots: slots.filter((s) => ids.includes(s.id)) })).filter(
@@ -122,11 +137,14 @@
   })
 
   // A fixed menu, not a user library: the categories are known, so the view
-  // opens ON one rather than on a nothing-selected zero state.
+  // opens ON one rather than on a nothing-selected zero state — the one
+  // `?job=` names, else the first. sv-router parses query values, so the id
+  // is compared as a string, and one no category has opens the first.
   let selectedId = $state<string | null>(null)
   $effect(() => {
     if (selectedId || categories.length === 0) return
-    selectedId = categories[0]!.id
+    const asked = searchParams.get('job')
+    selectedId = categories.find((c) => asked != null && c.id === String(asked))?.id ?? categories[0]!.id
   })
   const selected = $derived(categories.find((c) => c.id === selectedId) ?? null)
 
@@ -222,6 +240,7 @@
             slots={selected.slots}
             models={rolesQuery.data?.models ?? agentsQuery.data?.models ?? []}
             issues={rolesQuery.data?.issues ?? []}
+            notes={SLOT_NOTES}
             {assignmentOf}
             {effortOf}
             onSave={(slot, patch) => void save(slot, patch)}

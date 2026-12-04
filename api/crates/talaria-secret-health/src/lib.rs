@@ -22,6 +22,11 @@ use talaria_secretbox::SecretBox;
 /// last used.
 const USER_SCOPED_METADATA: bool = false;
 
+/// Where the reranker key's row sends an admin: Models › Retrieval models,
+/// where the reranker and its key are set. ui's retrieval-links test reads
+/// this and checks it opens that tab.
+pub const RERANK_KEY_HREF: &str = "/models/retrieval";
+
 // ── Wire shape ───────────────────────────────────────────────────────────────
 // Hand-built serde_json rather than typed structs: field ORDER is the wire
 // order, and `owner`/`href`/`setAt`/… are OMITTED when absent, not null.
@@ -688,8 +693,9 @@ pub async fn secret_health(
             "unlocks".into(),
             "Reranking retrieval results — search still works without it, less well".into(),
         );
-        f.insert("surface".into(), "Admin → Retrieval".into());
-        f.insert("href".into(), "/admin/retrieval".into());
+        // The key is set with the reranker, on Models › Retrieval models.
+        f.insert("surface".into(), "Models → Retrieval models".into());
+        f.insert("href".into(), RERANK_KEY_HREF.into());
         f.insert("state".into(), state_of(sb, Some(&cipher), None).into());
         f.insert("scope".into(), "instance".into());
         f.insert("setAt".into(), opt_iso(rerank.and_then(|(_, at)| *at)));

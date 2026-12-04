@@ -9,25 +9,30 @@
   import Select from '@/components/ui/Select.svelte'
   import { submitOnEnter } from '@/components/ui/control'
   import ModelIdPicker from '@/components/fleet/ModelIdPicker.svelte'
+  import SaveAction from '@/components/admin/SaveAction.svelte'
+  import type { RerankAdmin } from '@/components/admin/retrieval'
+  import { secretHint } from '@/components/admin/secret-hint'
   import { postJson, putJson } from '@/lib/fetch-json'
   import { toastError } from '@/lib/toast.svelte'
-  import SaveAction from './SaveAction.svelte'
-  import type { RagAdmin } from './retrieval'
-  import { secretHint } from './secret-hint'
+  import { RERANK_READS } from './retrieval-models'
 
   // ── Reranker provider (the precision stage after vector recall) ─────────────
-  let { rag }: { rag: RagAdmin } = $props()
+  // On Models › Retrieval models, fed by the light GET /api/admin/rag/rerank.
+  // Writes still go to /api/admin/rag, as they did on Knowledge search.
+  let { rerank }: { rerank: RerankAdmin } = $props()
 
   const qc = useQueryClient()
   const autosave = useAutosave()
-  const cfg = $derived(rag.rerank.config)
+  const cfg = $derived(rerank.config)
   let key = $state('')
   let models = $state<string[] | null>(null)
   let savingKey = $state(false)
-  const meta = $derived(rag.rerank.providers.find((p) => p.id === cfg.provider))
+  const meta = $derived(rerank.providers.find((p) => p.id === cfg.provider))
 
   // Autosave: provider / url / model apply on change. Only the API key (a
-  // secret being committed) keeps an explicit save affordance.
+  // secret being committed) keeps an explicit save affordance. Both reads
+  // refresh: this tab's, and Knowledge search's, which names the reranker
+  // from the heavy GET.
   const apply = async (row: 'provider' | 'url' | 'key' | 'model', patch: Record<string, unknown>) => {
     try {
       await putJson('/api/admin/rag', { reranker: patch })
@@ -35,7 +40,7 @@
       toastError('Apply failed', e)
       return
     }
-    await qc.invalidateQueries({ queryKey: ['rag-admin'] })
+    await Promise.all(RERANK_READS.map((queryKey) => qc.invalidateQueries({ queryKey })))
     autosave.flash(row)
   }
   const loadModels = async () => {
@@ -79,7 +84,7 @@
         class="w-[280px]"
       >
         <option value="off">Off</option>
-        {#each rag.rerank.providers as p (p.id)}
+        {#each rerank.providers as p (p.id)}
           <option value={p.id}>{p.label} ({p.country})</option>
         {/each}
       </Select>
