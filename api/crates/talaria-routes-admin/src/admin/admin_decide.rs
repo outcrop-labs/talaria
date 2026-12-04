@@ -452,41 +452,59 @@ async fn legacy_models(
     let Some(pick) = &s.pick else {
         return json!({"ok": false, "kind": NoAnswer::NotConfigured.kind(), "reason": NoAnswer::NotConfigured.sentence()});
     };
-    let names: Vec<Value> = if pick.host == BUILTIN_HOST {
-        let ep = match (&pick.endpoint, pick.model.as_deref()) {
-            (Some(id), _) => eps.by_id(id),
-            (None, Some(m)) => decide::hosts::legacy_endpoint(&eps.list, m)
-                .ok()
-                .map(|(e, _)| e),
-            _ => None,
-        };
-        ep.map(|e| {
-            e.models
-                .iter()
-                .map(|m| json!({"name": format!("{}:{m}", e.name)}))
+    if pick.host == BUILTIN_HOST {
+        return legacy_builtin_models(pick, eps);
+    }
+    let listed = decide::catalog::host_models(state, http, s, &pick.host, false).await;
+    if let Some(reason) = legacy_catalog_refusal(&listed) {
+        return json!({"ok": false, "kind": "unreadable", "reason": reason});
+    }
+    let names: Vec<Value> = listed["models"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|r| {
+                    let mut m = serde_json::Map::new();
+                    m.insert("name".into(), r["id"].clone());
+                    for k in ["description", "released"] {
+                        if let Some(v) = r.get(k) {
+                            m.insert(k.into(), v.clone());
+                        }
+                    }
+                    Value::Object(m)
+                })
                 .collect()
         })
-        .unwrap_or_default()
-    } else {
-        let listed = decide::catalog::host_models(state, http, s, &pick.host, false).await;
-        if let Some(reason) = legacy_catalog_refusal(&listed) {
-            return json!({"ok": false, "kind": "unreadable", "reason": reason});
-        }
-        let rows = listed["models"].as_array().cloned().unwrap_or_default();
-        rows.iter()
-            .map(|r| {
-                let mut m = serde_json::Map::new();
-                m.insert("name".into(), r["id"].clone());
-                for k in ["description", "released"] {
-                    if let Some(v) = r.get(k) {
-                        m.insert(k.into(), v.clone());
-                    }
-                }
-                Value::Object(m)
-            })
-            .collect()
-    };
+        .unwrap_or_default();
     json!({"ok": true, "models": names})
+}
+
+/// THE V1 `models` ANSWER FOR A PICK ON YOUR LANGUAGE MODELS, pure: the
+/// models of the endpoint the pick resolves to, spelled `endpoint:model` as
+/// the v1 field wants them — or, as v1 answered, why there are none: a pick
+/// naming no model is not configured, and one whose endpoint is gone or does
+/// not resolve says so ("No registered endpoint matches …"). An empty list
+/// read as a detection would tell the panel every model is refused.
+fn legacy_builtin_models(pick: &Pick, eps: &Endpoints) -> Value {
+    let model = pick.model.as_deref().filter(|m| !m.trim().is_empty());
+    let ep = match (&pick.endpoint, model) {
+        (Some(id), _) => eps
+            .by_id(id)
+            .ok_or_else(|| NoAnswer::Unusable(decide::hosts::ENDPOINT_GONE.into())),
+        (None, Some(m)) => decide::hosts::legacy_endpoint(&eps.list, m).map(|(e, _)| e),
+        (None, None) => Err(NoAnswer::NotConfigured),
+    };
+    match ep {
+        Ok(e) => json!({
+            "ok": true,
+            "models": e
+                .models
+                .iter()
+                .map(|m| json!({"name": format!("{}:{m}", e.name)}))
+                .collect::<Vec<_>>(),
+        }),
+        Err(e) => json!({"ok": false, "kind": e.kind(), "reason": e.sentence()}),
+    }
 }
 
 /// WHEN THE V1 `models` ANSWER IS A REFUSAL: anything but a clean live read.
@@ -780,6 +798,64 @@ mod tests {
             Some("The endpoint did not list its models.")
         );
         assert!(legacy_catalog_refusal(&json!({"models": [], "source": null})).is_some());
+    }
+
+    #[test]
+    fn the_v1_models_answer_on_your_language_models_says_why_when_nothing_resolves() {
+        let ep = decide::hosts::Endpoints {
+            list: vec![talaria_api_facades::gateway::registry::LlmEndpoint {
+                id: "0b4f3c1e-0000-4000-8000-000000000001".into(),
+                name: "ollama".into(),
+                provider: "custom".into(),
+                base_url: Some("http://o:11434/v1".into()),
+                class: "local".into(),
+                api_key_env: None,
+                context_length: None,
+                models: vec!["llama3:8b".into()],
+                price_in_per_mtok: None,
+                price_out_per_mtok: None,
+                model_prices: Value::Null,
+                auto_prices: Value::Null,
+                request_defaults: Value::Null,
+                model_efforts: Value::Null,
+            }],
+            lending: Default::default(),
+        };
+        let pick = |endpoint: Option<&str>, model: Option<&str>| Pick {
+            host: BUILTIN_HOST.into(),
+            endpoint: endpoint.map(String::from),
+            model: model.map(String::from),
+        };
+        let listed = json!({"ok": true, "models": [{"name": "ollama:llama3:8b"}]});
+        // The legacy form and the endpoint form, resolved: the endpoint's ids.
+        assert_eq!(
+            legacy_builtin_models(&pick(None, Some("ollama:llama3:8b")), &ep),
+            listed
+        );
+        assert_eq!(
+            legacy_builtin_models(
+                &pick(Some("0b4f3c1e-0000-4000-8000-000000000001"), None),
+                &ep
+            ),
+            listed
+        );
+        // Unresolvable, gone, or nothing named: a refusal with v1's words,
+        // never an empty list read as a detection.
+        let unresolved = legacy_builtin_models(&pick(None, Some("gone:judge")), &ep);
+        assert_eq!(unresolved["ok"], json!(false));
+        assert!(
+            unresolved["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("No registered endpoint matches \"gone\"")),
+            "{unresolved}"
+        );
+        let gone = legacy_builtin_models(
+            &pick(Some("0b4f3c1e-0000-4000-8000-00000000dead"), None),
+            &ep,
+        );
+        assert_eq!(gone["reason"], json!(decide::hosts::ENDPOINT_GONE));
+        let none = legacy_builtin_models(&pick(None, None), &ep);
+        assert_eq!(none["kind"], json!(NoAnswer::NotConfigured.kind()));
     }
 
     #[test]

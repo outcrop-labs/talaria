@@ -48,6 +48,10 @@ use crate::config::{
 /// The sentence a pick on a removed host answers with.
 pub const HOST_REMOVED: &str = "The host this decision model runs on was removed. Pick another model, or switch decisions off.";
 
+/// The sentence a pick on a Language-models endpoint that is gone answers
+/// with.
+pub const ENDPOINT_GONE: &str = "The Language-models endpoint this pick runs on is gone. Pick another model, or switch decisions off.";
+
 /// The sentence a host whose lending endpoint is gone answers with.
 pub const BORROW_GONE: &str = "The key this host borrows from Language models is gone. Add a key here or pick another provider.";
 
@@ -254,10 +258,7 @@ pub fn pick_status(s: &DecideState, eps: &Endpoints) -> Value {
         let model = pick.model.as_deref().filter(|m| !m.trim().is_empty());
         let reason = match (&pick.endpoint, model) {
             (_, None) => Some("No model is named.".to_string()),
-            (Some(id), Some(_)) if eps.by_id(id).is_none() => Some(
-                "The Language-models endpoint this pick runs on is gone. Pick another model, or switch decisions off."
-                    .to_string(),
-            ),
+            (Some(id), Some(_)) if eps.by_id(id).is_none() => Some(ENDPOINT_GONE.to_string()),
             (None, Some(m)) => legacy_endpoint(&eps.list, m).err().map(|e| e.sentence()),
             _ => None,
         };
@@ -573,12 +574,9 @@ async fn builtin_target(
         .to_string();
     if let Some(eid) = pick.endpoint.as_deref() {
         // THE ENDPOINT FORM: the model id is the endpoint's, whole.
-        let ep = endpoint_by_id(&state.pg, eid).await.ok_or_else(|| {
-            NoAnswer::Unusable(
-                "The Language-models endpoint this pick runs on is gone. Pick another model, or switch decisions off."
-                    .into(),
-            )
-        })?;
+        let ep = endpoint_by_id(&state.pg, eid)
+            .await
+            .ok_or_else(|| NoAnswer::Unusable(ENDPOINT_GONE.into()))?;
         let key = resolve_endpoint_key(state, &ep).await;
         let defaults = endpoint_defaults(&ep).await;
         return endpoint_form_target(label, &ep, model, key, defaults, s.timeout());
