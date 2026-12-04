@@ -31,7 +31,7 @@ guardrail prose rules below are checked against.
 | --- | --- |
 | `list_tickets` | A board's tickets (id + ref, status, assignees, labels, dates), with optional filters |
 | `get_ticket` | Full ticket: fields, comments, activity, watchers, reviews, dependencies, attachments; board `workflows` are the one instruction inside it an agent follows |
-| `fetch_attachment` | Read an attached upload: text as text, images as an image, other binaries as metadata |
+| `fetch_attachment` | Read an attached upload: text and Office files as text, paged by `offset`; images as an image; other binaries as metadata |
 | `create_ticket` | Create a ticket → lands in **inbox**, unassigned |
 | `triage_ticket` | Priority, effort, labels, description, due date, and **forward-only** status moves using the board's own status keys (see below) |
 | `move_ticket` | Move a ticket to another board the agent is on — re-keyed there (the old ref still resolves); labels the new board lacks are dropped and agents not on it unassigned, both named in `moved`; a move that would unassign a person is refused; never into a closed column, and into a pickup column or out of review only on a person's proven ask (`conversationId`); `preview: true` moves nothing |

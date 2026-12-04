@@ -1506,6 +1506,11 @@ pub fn router(state: AppState) -> Router {
             get(talaria_routes_knowledge::files::uploads_id::get).fallback(|| async { method_not_allowed("GET") }),
         )
         .route(
+            "/api/uploads/{id}/text",
+            get(talaria_routes_knowledge::files::uploads_id_text::get)
+                .fallback(|| async { method_not_allowed("GET") }),
+        )
+        .route(
             "/api/rag/collections/{id}",
             axum::routing::delete(talaria_routes_knowledge::knowledge::rag_collections_id::delete)
                 .put(talaria_routes_knowledge::knowledge::rag_collections_id::put)

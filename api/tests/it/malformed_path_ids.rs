@@ -166,6 +166,7 @@ fn routes(channel: &str) -> Vec<(&'static str, String, Option<Value>)> {
         ),
         ("DELETE", "/api/artifact-folders/{bad}".into(), None),
         ("GET", "/api/uploads/{bad}".into(), None),
+        ("GET", "/api/uploads/{bad}/text".into(), None),
         ("GET", "/api/memory/{bad}".into(), None),
         (
             "PUT",
