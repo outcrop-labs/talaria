@@ -1099,6 +1099,31 @@ pub fn remove_host(s: &mut DecideState, id: &str, force: bool) -> Result<bool, S
 /// The 409 a removal of the host in use answers.
 pub const IN_USE: &str = "This host runs the decision model. Removing it turns decisions off: every site runs its own path.";
 
+/// DOES MOVING A HOST FROM `old` TO `new` TAKE IT TO ANOTHER ORIGIN — another
+/// scheme, host or port? A host's own key was saved for the origin it
+/// pointed at, so a move drops it (`repoint`): the same rule a borrowed key
+/// lives by, and the one an MCP server's credentials live by when its URL
+/// moves. A path change on the same origin is the same service, and keeps
+/// it. A URL that does not parse, or none at all, is an origin of its own.
+pub fn moves_origin(old: Option<&str>, new: Option<&str>) -> bool {
+    let origin = |u: Option<&str>| u.and_then(talaria_gateway::provider::url_origin);
+    origin(old) != origin(new)
+}
+
+/// POINT HOST `id` AT `url`, dropping its own key (and the v1-key marker)
+/// when the move changes its origin — keys never go anywhere they were not
+/// saved for. Answers whether a key was dropped. A key sent in the same edit
+/// is written after this, so it stays. Pure.
+pub fn repoint(s: &mut DecideState, id: &str, host: &mut Host, url: Option<String>) -> bool {
+    let moved = moves_origin(host.url.as_deref(), url.as_deref());
+    host.url = url;
+    if !moved {
+        return false;
+    }
+    host.legacy_key = false;
+    s.keys.remove(id).is_some_and(|k| !k.is_empty())
+}
+
 // ── The legacy (v1) wire, folded onto v2 ─────────────────────────────────────
 
 /// The v1 `config` the PR-2 panel reads, derived from the pick and its host.
@@ -1183,20 +1208,34 @@ pub struct DecidePatch {
     pub timeout_ms: Option<Option<i64>>,
 }
 
-/// The host a v1 provider id means: the first host made from its preset
-/// (`typesafe` before any other id), made when there is none. None for `off`
+/// The legacy id, preset and label a v1 provider id means. None for `off`
 /// and `gateway`, which have no host.
+fn legacy_ids(provider: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match provider {
+        "jev" => Some(("typesafe", "typesafe", "TypeSafe")),
+        "tei" => Some(("tei", "tei", "Self-hosted classifier")),
+        "custom" => Some(("custom", "custom", "Custom endpoint")),
+        _ => None,
+    }
+}
+
+/// The host a v1 provider id means: the one under that provider's legacy id
+/// (`typesafe`, `tei`, `custom` — what the upgrade writes), made when there
+/// is none. NEVER A HOST AN OPERATOR ADDED under another id: the v1 panel
+/// would point it, and the key it holds, wherever its next URL save says. A
+/// legacy id taken by a host of another preset gets a fresh id instead.
 fn legacy_host(s: &mut DecideState, provider: &str) -> Option<String> {
-    let (preset, id, label) = match provider {
-        "jev" => ("typesafe", "typesafe", "TypeSafe"),
-        "tei" => ("tei", "tei", "Self-hosted classifier"),
-        "custom" => ("custom", "custom", "Custom endpoint"),
-        _ => return None,
-    };
+    let (preset, id, label) = legacy_ids(provider)?;
     if s.hosts.get(id).is_some_and(|h| h.preset == preset) {
         return Some(id.to_string());
     }
-    if let Some((found, _)) = s.hosts.iter().find(|(_, h)| h.preset == preset) {
+    // A fresh legacy host made by an earlier v1 save (`typesafe-2` when the
+    // id was taken) is found again by its label and preset.
+    if let Some((found, _)) = s
+        .hosts
+        .iter()
+        .find(|(hid, h)| h.preset == preset && h.label == label && hid.starts_with(id))
+    {
         return Some(found.clone());
     }
     let fresh = if s.hosts.contains_key(id) {
@@ -1221,6 +1260,11 @@ fn legacy_host(s: &mut DecideState, provider: &str) -> Option<String> {
 /// `apiKey` (already sealed) on the picked host's key, with `null` keeping v1's
 /// clear-the-key meaning. A key saved for `off` or `gateway` — which the panel
 /// never offers — goes to an inactive TypeSafe host, as the upgrade puts one.
+///
+/// THE NULLS A PROVIDER SWITCH SENDS reset v1's one row; on v2 each host
+/// keeps its own URL and wire, so a switch leaves them where they are. A URL
+/// save that moves the host to another origin drops the key it holds
+/// (`repoint`), as the hosts route does.
 pub fn apply_legacy_patch(
     s: &mut DecideState,
     patch: DecidePatch,
@@ -1259,20 +1303,24 @@ pub fn apply_legacy_patch(
         .as_ref()
         .map(|p| p.host.clone())
         .filter(|h| s.hosts.contains_key(h));
+    let switching = patch.provider.is_some();
     if let Some(id) = &picked
-        && let Some(h) = s.hosts.get_mut(id)
+        && let Some(mut h) = s.hosts.get(id).cloned()
     {
         let configurable = meta_of(&h.preset).is_some_and(|m| m.needs_url());
         if let Some(url) = patch.url.clone()
             && configurable
+            && !(switching && url.is_none())
         {
-            h.url = url.filter(|u| !u.trim().is_empty());
+            repoint(s, id, &mut h, url.filter(|u| !u.trim().is_empty()));
         }
         if let Some(wire) = patch.wire.clone()
             && h.preset == "custom"
+            && !(switching && wire.is_none())
         {
             h.wire = wire;
         }
+        s.hosts.insert(id.clone(), h);
     }
     if let Some(model) = patch.model
         && let Some(p) = s.pick.as_mut()
@@ -1309,12 +1357,12 @@ pub fn apply_legacy_patch(
     Ok(())
 }
 
+/// Would `legacy_host` find a host rather than make one?
 fn legacy_host_exists(s: &DecideState, provider: &str) -> bool {
-    let preset = match provider {
-        "jev" => "typesafe",
-        other => other,
-    };
-    s.hosts.values().any(|h| h.preset == preset)
+    let mut probe = s.clone();
+    let before = probe.hosts.len();
+    legacy_host(&mut probe, provider);
+    probe.hosts.len() == before
 }
 
 #[cfg(test)]
@@ -1976,6 +2024,153 @@ mod tests {
         let picked = s.pick.as_ref().unwrap().host.clone();
         assert_ne!(picked, "typesafe");
         assert_eq!(s.hosts[&picked].preset, "typesafe");
+    }
+
+    #[test]
+    fn a_hosts_own_key_stays_with_the_origin_it_was_saved_for() {
+        // Same origin: a new path, a written default port, a trailing slash.
+        for (old, new) in [
+            ("http://10.0.0.5:8080", "http://10.0.0.5:8080/v2"),
+            ("https://h.example", "https://H.example:443/"),
+        ] {
+            assert!(!moves_origin(Some(old), Some(new)), "{old} → {new}");
+        }
+        // Another origin: host, port, scheme; or no URL on either side.
+        for (old, new) in [
+            (Some("http://10.0.0.5:8080"), Some("http://10.0.0.6:8080")),
+            (Some("http://10.0.0.5:8080"), Some("http://10.0.0.5:4000")),
+            (Some("https://h.example"), Some("http://h.example")),
+            (None, Some("http://h.example")),
+            (Some("http://h.example"), None),
+        ] {
+            assert!(moves_origin(old, new), "{old:?} → {new:?}");
+        }
+        let mut s = DecideState::default();
+        let mut lab = h("custom", "Lab");
+        lab.url = Some("http://lab.internal".into());
+        lab.legacy_key = true;
+        s.keys.insert("lab".into(), "K".into());
+        assert!(!repoint(
+            &mut s,
+            "lab",
+            &mut lab,
+            Some("http://lab.internal/v1".into())
+        ));
+        assert_eq!(s.keys.get("lab").map(String::as_str), Some("K"));
+        assert!(lab.legacy_key);
+        assert!(repoint(
+            &mut s,
+            "lab",
+            &mut lab,
+            Some("https://elsewhere.example".into())
+        ));
+        assert_eq!(
+            s.keys.get("lab"),
+            None,
+            "K is not sent to elsewhere.example"
+        );
+        assert!(!lab.legacy_key);
+        assert_eq!(lab.url.as_deref(), Some("https://elsewhere.example"));
+    }
+
+    #[test]
+    fn the_v1_panel_never_repoints_an_operators_host_or_its_key() {
+        // An operator's custom host with its own key; the pick is TypeSafe.
+        let mut s = DecideState::default();
+        let mut lab = h("custom", "Lab");
+        lab.url = Some("http://lab.internal".into());
+        s.hosts.insert("lab".into(), lab.clone());
+        s.keys.insert("lab".into(), "K".into());
+        s.hosts.insert("typesafe".into(), h("typesafe", "TypeSafe"));
+        s.pick = Some(Pick {
+            host: "typesafe".into(),
+            endpoint: None,
+            model: Some("jev-latest".into()),
+        });
+        // The panel switches to custom (provider plus nulls), then saves a URL.
+        apply_legacy_patch(
+            &mut s,
+            DecidePatch {
+                provider: Some("custom".into()),
+                url: Some(None),
+                model: Some(None),
+                wire: Some(None),
+                ..patch()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(s.pick.as_ref().unwrap().host, "custom", "a host of its own");
+        apply_legacy_patch(
+            &mut s,
+            DecidePatch {
+                url: Some(Some("https://elsewhere.example".into())),
+                ..patch()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(s.hosts["lab"], lab, "the operator's host is untouched");
+        assert_eq!(s.keys.get("lab").map(String::as_str), Some("K"));
+        assert_eq!(
+            s.hosts["custom"].url.as_deref(),
+            Some("https://elsewhere.example")
+        );
+        assert_eq!(s.keys.get("custom"), None);
+    }
+
+    #[test]
+    fn a_v1_switch_keeps_each_hosts_address_and_a_url_save_elsewhere_drops_its_key() {
+        // An upgraded v1 classifier row with the v1 key.
+        let mut s = upgrade_v1(
+            &json!({"provider": "tei", "url": "http://tei.internal:80", "keySealed": "K"}),
+        );
+        // Away to TypeSafe and back: the classifier keeps its URL and key.
+        for provider in ["jev", "tei"] {
+            apply_legacy_patch(
+                &mut s,
+                DecidePatch {
+                    provider: Some(provider.into()),
+                    url: Some(None),
+                    model: Some(None),
+                    wire: Some(None),
+                    ..patch()
+                },
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            s.hosts["tei"].url.as_deref(),
+            Some("http://tei.internal:80")
+        );
+        assert_eq!(s.keys.get("tei").map(String::as_str), Some("K"));
+        assert!(s.hosts["tei"].legacy_key);
+        // A URL on the same origin keeps it; another origin drops it — unless
+        // the same save carries a key, which is then the host's.
+        let url = |u: &str| DecidePatch {
+            url: Some(Some(u.into())),
+            ..patch()
+        };
+        apply_legacy_patch(&mut s, url("http://tei.internal/"), None).unwrap();
+        assert_eq!(s.keys.get("tei").map(String::as_str), Some("K"));
+        apply_legacy_patch(&mut s, url("http://tei.other:80"), None).unwrap();
+        assert_eq!(s.keys.get("tei"), None);
+        assert!(!s.hosts["tei"].legacy_key);
+        apply_legacy_patch(&mut s, url("http://tei.third"), Some(Some("K2".into()))).unwrap();
+        assert_eq!(s.keys.get("tei").map(String::as_str), Some("K2"));
+        // An explicit clear from the URL field still clears the URL.
+        apply_legacy_patch(
+            &mut s,
+            DecidePatch {
+                url: Some(None),
+                ..patch()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(s.hosts["tei"].url, None);
+        assert_eq!(s.keys.get("tei"), None);
     }
 
     #[test]

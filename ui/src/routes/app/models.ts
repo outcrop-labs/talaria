@@ -40,12 +40,15 @@ export const describeAffected = (affected: AffectedAgent[], decide?: DecideAffec
   [
     ...affected.map((a) => `  • ${a.slug}${a.aliases.length ? ` (tiers: ${a.aliases.join(', ')})` : ''}${a.fallbacks ? ' (fallback)' : ''}`),
     ...(decide?.pick ? ['  • the decision model (decisions turn off)'] : []),
-    ...(decide?.hosts ?? []).map((h) => `  • decision host ${h} (loses its key)`),
+    ...(decide?.hosts ?? []).map((h) =>
+      h === decide?.pickHost ? `  • decision host ${h} (loses its key; the decision model runs there)` : `  • decision host ${h} (loses its key)`,
+    ),
   ].join('\n')
 
 /** The cascading confirm's message for a 409: who still uses the endpoint, and
  *  what going ahead does to each kind — agents get new config versions, the
- *  decision port turns off or loses a key. */
+ *  decision port turns off, or a host loses its key (and, when the decision
+ *  model runs there, decisions stop answering until it has one). */
 export const cascadeMessage = (r: Pick<EndpointOpResult, 'affected' | 'decide'>) => {
   const agents = r.affected ?? []
   const steps: string[] = []
@@ -56,6 +59,9 @@ export const cascadeMessage = (r: Pick<EndpointOpResult, 'affected' | 'decide'>)
   }
   if (r.decide?.pick) steps.push('Decisions turn off: every site runs its own path.')
   if (r.decide?.hosts.length) steps.push('A decision host that borrows its key needs a key of its own.')
+  if (r.decide?.pickHost) {
+    steps.push(`Decisions stop answering until ${r.decide.pickHost} has one: every site runs its own path meanwhile.`)
+  }
   return `Still used by:\n${describeAffected(agents, r.decide)}\n\n${steps.join(' ')}`
 }
 

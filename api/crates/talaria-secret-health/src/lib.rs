@@ -1077,29 +1077,9 @@ async fn clear_setting_leaf(pg: &PgPool, key: &str, dotted: &str) -> Result<bool
     let Some((mut value,)) = current else {
         return Ok(false);
     };
-    // Walk to the parent, then null the leaf — '' for strings (several of
-    // these configs read presence), null for everything else.
-    let mut node: &mut serde_json::Value = &mut value;
-    for p in &path[..path.len() - 1] {
-        match node.get_mut(*p) {
-            Some(next) => node = next,
-            None => return Ok(false),
-        }
-    }
-    let leaf = path[path.len() - 1];
-    match node.get(leaf) {
-        None | Some(serde_json::Value::Null) => return Ok(false),
-        Some(serde_json::Value::String(s)) if s.is_empty() => return Ok(false),
-        _ => {}
-    }
-    let Some(obj) = node.as_object_mut() else {
+    if !clear_leaf(&mut value, &path) {
         return Ok(false);
-    };
-    let replacement = match obj.get(leaf) {
-        Some(serde_json::Value::String(_)) => serde_json::Value::String(String::new()),
-        _ => serde_json::Value::Null,
-    };
-    obj.insert(leaf.into(), replacement);
+    }
     sqlx::query("update app_settings set value = $1, updated_at = now() where key = $2")
         .bind(&value)
         .bind(key)
@@ -1111,6 +1091,35 @@ async fn clear_setting_leaf(pg: &PgPool, key: &str, dotted: &str) -> Result<bool
     // must not outlive the seal it came from.
     talaria_gateway::settings::forget_hot(key);
     Ok(true)
+}
+
+/// EMPTY ONE CIPHERTEXT LEAF, pure: walk to `path`'s parent and write `''`
+/// over a non-empty string there (several of these configs read presence, so
+/// the key stays and reads as no secret). Answers whether anything changed.
+///
+/// ONLY A STRING IS A CIPHERTEXT. Every leaf the inventory lists is one; an
+/// id that reaches an object or an array is a stale one — the decision
+/// model's v1 `keySealed`, cleared from a page loaded before a save turned it
+/// into the map of every host's key — and nulling it would delete every key
+/// under it. It changes nothing.
+fn clear_leaf(value: &mut serde_json::Value, path: &[&str]) -> bool {
+    let Some((leaf, parents)) = path.split_last() else {
+        return false;
+    };
+    let mut node: &mut serde_json::Value = value;
+    for p in parents {
+        match node.get_mut(*p) {
+            Some(next) => node = next,
+            None => return false,
+        }
+    }
+    match node.get_mut(*leaf) {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => {
+            s.clear();
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Clear every row the probe reports as unreadable. Re-probes first, so what
@@ -1164,6 +1173,30 @@ mod tests {
             std::collections::HashMap::from([(1u32, [9u8; 32])]),
             Some(1),
         )
+    }
+
+    #[test]
+    fn a_leaf_clear_empties_one_ciphertext_and_never_a_map_of_them() {
+        let mut v = json!({"v": 2, "keySealed": {"typesafe": "c1", "lab": "c2"}});
+        // The stale v1 id, against a row a save turned into the map: nothing.
+        assert!(!clear_leaf(&mut v, &["keySealed"]));
+        assert_eq!(v["keySealed"], json!({"typesafe": "c1", "lab": "c2"}));
+        // One host's key: that one, emptied, and the other untouched.
+        assert!(clear_leaf(&mut v, &["keySealed", "typesafe"]));
+        assert_eq!(v["keySealed"], json!({"typesafe": "", "lab": "c2"}));
+        // Already empty, absent, or under a missing parent: no change.
+        assert!(!clear_leaf(&mut v, &["keySealed", "typesafe"]));
+        assert!(!clear_leaf(&mut v, &["keySealed", "gone"]));
+        assert!(!clear_leaf(&mut v, &["nope", "x"]));
+        // A v1 row's one string key clears as before.
+        let mut v1 = json!({"provider": "jev", "keySealed": "c"});
+        assert!(clear_leaf(&mut v1, &["keySealed"]));
+        assert_eq!(v1["keySealed"], json!(""));
+        // Arrays and numbers are not ciphertexts either.
+        let mut odd = json!({"a": [1], "n": 3});
+        assert!(!clear_leaf(&mut odd, &["a"]));
+        assert!(!clear_leaf(&mut odd, &["n"]));
+        assert_eq!(odd, json!({"a": [1], "n": 3}));
     }
 
     #[test]

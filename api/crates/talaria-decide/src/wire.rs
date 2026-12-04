@@ -85,14 +85,18 @@ pub(crate) async fn dispatch(
     // Built, sealed and shaped for this target before anything is sent — see
     // `outbound` and `outbound_for`.
     let mut requests = outbound_for(t, ask).ok_or(NoAnswer::Unreadable)?;
-    // AN ENDPOINT-FORM PICK (or a chat host borrowing an endpoint's key)
-    // CALLS ONE OF THE GATEWAY'S OWN ENDPOINTS, and the gateway already
-    // knows which parameters it rejects: the learned store
-    // (`gateway_unsupported_params`) is pre-stripped here exactly as the relay
-    // pre-strips it, and a new rejection is remembered below. A model that
-    // rejects `logprobs` then answers uncalibrated — honest — rather than 400
-    // on every decision.
-    if let (Some(ep), Some(m)) = (&t.endpoint, model.as_deref()) {
+    // AN ENDPOINT-FORM PICK (or a chat host borrowing an endpoint's key at
+    // that endpoint's own base) CALLS ONE OF THE GATEWAY'S OWN ENDPOINTS, and
+    // the gateway already knows which parameters it rejects: the learned
+    // store (`gateway_unsupported_params`) is pre-stripped here exactly as the
+    // relay pre-strips it, and a new rejection is remembered below. A model
+    // that rejects `logprobs` then answers uncalibrated — honest — rather
+    // than 400 on every decision. A borrowing host anywhere else is not that
+    // endpoint (`EndpointCall::at_base`): it neither reads the store nor
+    // teaches it, so another service's 400 never strips a parameter from the
+    // relay's calls.
+    let learned = t.endpoint.as_ref().filter(|ep| ep.at_base);
+    if let (Some(ep), Some(m)) = (learned, model.as_deref()) {
         for req in requests.iter_mut() {
             if let Some(obj) = req.body.as_object_mut() {
                 talaria_gateway::params::prestrip_learned(&state.pg, &ep.name, m, obj).await;
@@ -126,7 +130,7 @@ pub(crate) async fn dispatch(
                         status: 400,
                         message,
                     },
-                ) = (&t.endpoint, model.as_deref(), &e)
+                ) = (learned, model.as_deref(), &e)
                     && let Some(param) = talaria_gateway::params::rejected_param(message)
                 {
                     talaria_gateway::params::remember_param(&state.pg, &ep.name, m, &param);
@@ -2346,6 +2350,7 @@ mod tests {
             name: "openrouter".into(),
             defaults: defaults.clone(),
             openrouter: true,
+            at_base: true,
         });
         let body = &outbound_for(&t, &ask).expect("a body")[0].body;
         // THE NO-TRAIN RULE SURVIVES the require_parameters merge, key for key.
@@ -2362,6 +2367,7 @@ mod tests {
             name: "ollama".into(),
             defaults: json!({"provider": {"data_collection": "deny"}}),
             openrouter: false,
+            at_base: true,
         });
         let body = &outbound_for(&t, &ask).expect("a body")[0].body;
         assert_eq!(body["provider"], json!({"data_collection": "deny"}));

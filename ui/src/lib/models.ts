@@ -185,10 +185,12 @@ export interface AffectedAgent {
 
 /** What on the decision port leans on an endpoint a DELETE would remove: the
  *  decision model (when it runs there) and the decision hosts that borrow its
- *  key, by label. */
+ *  key, by label — `pickHost` being the borrowing host the decision model runs
+ *  on, whose decisions stop answering until it has a key of its own. */
 export interface DecideAffected {
   pick: boolean
   hosts: string[]
+  pickHost?: string | null
 }
 
 export interface EndpointOpResult {

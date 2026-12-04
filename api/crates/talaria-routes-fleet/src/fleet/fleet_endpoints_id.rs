@@ -5,11 +5,13 @@
 // to cascade (agents get new versions with the tier stripped). DELETE →
 // remove the endpoint, same double-opt-in flow (?force=1). An agent's MAIN
 // model is never cascaded — reassign it first. The DELETE's 409 also carries
-// `decide: {pick, hosts}` when the decision model runs on this endpoint or a
-// decision host borrows its key; force turns that pick off and those hosts
-// stop borrowing (each then needs a key). An id that names no endpoint is a
-// 404 on both: a PUT to nothing wrote nothing, and a DELETE of nothing
-// removed nothing.
+// `decide: {pick, hosts, pickHost}` when the decision model runs on this
+// endpoint or a decision host borrows its key (`pickHost` names the borrowing
+// host the decision model runs on); force turns a pick on this endpoint off,
+// and each borrowing host then needs a key of its own (a pick on one stays,
+// answering nothing until it has one). An id that names no endpoint is a 404
+// on both: a PUT to nothing wrote nothing, and a DELETE of nothing removed
+// nothing.
 
 use crate::fleet::fleet_endpoints::price_record;
 use axum::Json;
@@ -262,7 +264,7 @@ pub async fn delete(
                 target_id: Some(&id_for_audit),
                 target_label: Some(&label),
                 before: None,
-                after: released.map(|r| json!({ "decide": r.to_json() })),
+                after: released.map(|r| r.audit_value()),
             },
         )
         .await;

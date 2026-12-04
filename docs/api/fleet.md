@@ -519,7 +519,7 @@ Source: [`api/crates/talaria-routes-fleet/src/fleet/fleet_endpoints_id.rs`](../.
 | Method | Auth | Body | Returns | Status | Flags |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | PUT | `admin` | [body](#put-apifleetendpointsid-body) | `{needsForce, affected}` | 200, 400, 404, 409 | audit |
-| DELETE | `admin` | — | `{decide}` | 200, 400, 404, 409 | audit |
+| DELETE | `admin` | — | `{needsForce, affected}` | 200, 400, 404, 409 | audit |
 
 ### PUT `/api/fleet/endpoints/{id}` body
 

@@ -432,7 +432,7 @@ async fn fetch_live(
         return Err("This host has no URL.".into());
     };
     // A borrow that cannot be honoured reads a public catalog keyless.
-    let key = host_key(state, s, id, host, meta)
+    let key = host_key(state, s, id, host, meta, &base)
         .await
         .ok()
         .and_then(|(k, _)| k);

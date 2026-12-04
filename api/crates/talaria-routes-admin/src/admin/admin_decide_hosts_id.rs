@@ -4,8 +4,12 @@
 // absent one keeps it; `removeKey: true` clears it (and is refused beside a
 // new key). `keyFrom` borrows the key of an endpoint on Language models that
 // falls under the host's borrow rule (a host has one key: borrowing drops its
-// own, and saving one stops the borrowing); null stops borrowing. A URL that
-// moves the host off its lending endpoint's host stops the borrowing too.
+// own, and saving one stops the borrowing); null stops borrowing. A URL at
+// another origin (scheme, host or port) drops the host's own key unless the
+// same PUT carries a new one, and stops a borrowing whose endpoint is not at
+// that origin: a key goes only where it was saved for. An edit to the URL,
+// wire, path or key forgets the host's cached catalog and Test results, which
+// were read from what it was.
 // DELETE ?force=1 → remove the host and its key, answering {ok}: the host the
 // decision model runs on is a 409 {error, needsForce} without force, and with
 // it decisions turn off. The built-in host (`providers`) is every endpoint on
@@ -18,7 +22,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use talaria_api_facades::decide::config::{IN_USE, label_taken, meta_of, remove_host};
+use talaria_api_facades::decide::config::{IN_USE, label_taken, meta_of, remove_host, repoint};
 use talaria_api_facades::decide::hosts::{endpoints, host_public, may_lend};
 use talaria_api_facades::decide::{self, ALL_WIRES, BUILTIN_HOST};
 use talaria_api_facades::gateway::registry::list_endpoints;
@@ -136,11 +140,14 @@ pub async fn put(
             }
             h.label = l.clone();
         }
+        // A KEY WAS SAVED FOR THE ORIGIN THE HOST POINTED AT: a URL at
+        // another one drops it (a key in this same PUT is written below).
+        let mut key_dropped = false;
         if let Some(u) = &url {
             if !meta.needs_url() {
                 return Err(format!("{}'s address is fixed.", meta.label));
             }
-            h.url = Some(u.clone());
+            key_dropped = repoint(s, &id, &mut h, Some(u.clone()));
         }
         if (wire.is_some() || path.is_some()) && !meta.needs_wire {
             return Err("Only a custom endpoint declares its wire and path.".into());
@@ -170,8 +177,8 @@ pub async fn put(
             }
             Some(None) => h.key_from = None,
             None => {
-                // A URL that moved the host off its lending endpoint's host
-                // ends the borrowing: the key was saved for that host.
+                // A URL that moved the host off its lending endpoint's origin
+                // ends the borrowing: the key was saved for that origin.
                 if let Some(from) = h.key_from.clone()
                     && !eps
                         .iter()
@@ -180,15 +187,16 @@ pub async fn put(
                     && url.is_some()
                 {
                     h.key_from = None;
+                    key_dropped = true;
                 }
             }
         }
         let audit = audit_view(&h, s.has_key(&id));
         s.hosts.insert(id.clone(), h);
-        Ok(audit)
+        Ok((audit, key_dropped))
     })
     .await;
-    let (audit, s) = match written {
+    let ((audit, key_dropped), s) = match written {
         Ok(done) => done,
         Err(UpdateError::Refused(msg)) if msg == MISSING => {
             return Ok(house_error(StatusCode::NOT_FOUND, MISSING));
@@ -201,6 +209,15 @@ pub async fn put(
             ));
         }
     };
+    // WHAT WAS READ FROM THE HOST AS IT WAS is not its answer now: a Test
+    // result and a catalog measured at another URL, wire, path or key would
+    // read as current (and a catalog-stated route would keep routing by the
+    // old one), so they go. A label alone keeps both.
+    let key_changed = sealed.is_some() || remove_key || key_from.is_some() || key_dropped;
+    if url.is_some() || wire.is_some() || path.is_some() || key_changed {
+        decide::catalog::forget_host(&state.pg, &id).await;
+        decide::probe::forget_host(&state.pg, &id).await;
+    }
     let host_label = s
         .hosts
         .get(&id)
@@ -217,7 +234,7 @@ pub async fn put(
             before: None,
             after: Some(json!({
                 "host": audit,
-                "keyChanged": sealed.is_some() || remove_key || key_from.is_some(),
+                "keyChanged": key_changed,
             })),
         },
     )

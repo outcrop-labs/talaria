@@ -2,15 +2,17 @@
 // what a host's card says about that key.
 //
 // A KEY GOES ONLY TO THE HOST IT WAS SAVED FOR. A host's own key is sealed
-// under its own id and deleted with it. A borrowed key is resolved by the
+// under its own id, deleted with it, and dropped when an edit moves the host
+// to another origin (`config::repoint`). A borrowed key is resolved by the
 // lending endpoint's uuid at every dispatch, through the gateway's own
 // resolution (`resolve_endpoint_key`: the sealed key, then the endpoint's key
 // env), and only while that endpoint still falls under the host's borrow rule
-// — an endpoint whose base URL moved to another host stops lending here the
-// moment it moves. The one exception is said out loud on the card: a key an
-// upgraded v1 classifier or custom row carried is still sent to that row's
-// URL, as v1 sent it, until the operator replaces or removes it
-// (`legacyKey`).
+// — an endpoint whose base URL moved to another origin stops lending here the
+// moment it moves. A catalog cannot send a key elsewhere either: a route it
+// states at another origin is ignored. The one exception is said out loud on
+// the card: a key an upgraded v1 classifier or custom row carried is still
+// sent to that row's URL, as v1 sent it, until the operator replaces or
+// removes it, or moves the host (`legacyKey`).
 //
 // THE BUILT-IN HOST IS EVERY ENDPOINT ON LANGUAGE MODELS. A pick there names
 // the endpoint by uuid and the model whole (the endpoint form), or — written
@@ -30,8 +32,8 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 use talaria_gateway::provider::{
-    Borrow, OPENROUTER_BORROW, endpoint_by_id, endpoint_host, lends_under, native_base,
-    resolve_endpoint_key, url_host,
+    Borrow, OPENROUTER_BORROW, endpoint_base, endpoint_by_id, endpoint_host, endpoint_origin,
+    lends_under, resolve_endpoint_key, url_host, url_origin, url_under,
 };
 use talaria_gateway::registry::{LlmEndpoint, list_endpoints};
 use talaria_gateway::upstream::endpoint_defaults;
@@ -53,8 +55,11 @@ pub const BORROW_GONE: &str = "The key this host borrows from Language models is
 
 /// MAY THIS ENDPOINT LEND ITS KEY TO THIS HOST? Under the preset's rule: a
 /// provider slug or base-URL host it names, or — for a host at an operator's
-/// URL — an endpoint whose base URL is on that same host. Nothing else, so a
-/// key never reaches a host its endpoint does not already call.
+/// URL — an endpoint whose base URL is at that same ORIGIN: scheme, host and
+/// port. Nothing else, so a key never reaches a host its endpoint does not
+/// already call: not another service on the same machine (TEI on :8080 next
+/// to a LiteLLM proxy on :4000), and not plain http when the endpoint calls
+/// over https.
 pub fn may_lend(meta: &DecideProviderMeta, host: &Host, ep: &LlmEndpoint) -> bool {
     let rule = Borrow {
         provider_slugs: meta.borrow_slugs,
@@ -67,8 +72,17 @@ pub fn may_lend(meta: &DecideProviderMeta, host: &Host, ep: &LlmEndpoint) -> boo
         && host
             .url
             .as_deref()
-            .and_then(url_host)
-            .is_some_and(|h| endpoint_host(ep).as_deref() == Some(h.as_str()))
+            .and_then(url_origin)
+            .is_some_and(|o| endpoint_origin(ep) == Some(o))
+}
+
+/// Is this endpoint OpenRouter — by its provider slug, as the relay reads it,
+/// or by a base URL on openrouter.ai? Then a decision call through it gets
+/// `require_parameters`, and a System One host borrowing its key its
+/// `provider` preferences.
+pub fn speaks_openrouter(ep: &LlmEndpoint) -> bool {
+    ep.provider.eq_ignore_ascii_case("openrouter")
+        || endpoint_host(ep).is_some_and(|h| OPENROUTER_BORROW.hosts.contains(&h.as_str()))
 }
 
 /// The endpoints that may lend this host their key, in the registry's order —
@@ -314,13 +328,17 @@ pub fn catalog_route_field(meta: &DecideProviderMeta) -> Option<&'static str> {
     }
 }
 
-/// A catalog-stated route, against the host's base: an absolute URL as it
-/// is, a path against the base's ORIGIN (OpenRouter states
-/// `/api/alpha/decisions` while its chat base is `/api/v1`).
-pub fn resolve_route(base: &str, route: &str) -> String {
+/// A catalog-stated route, against the host's base: a path against the
+/// base's ORIGIN (OpenRouter states `/api/alpha/decisions` while its chat
+/// base is `/api/v1`), or an absolute URL at that same origin. An absolute
+/// URL anywhere else is None: the catalog is a remote reply, cached a day,
+/// and it does not get to decide where this host's key is sent — the
+/// preset's own route is used instead.
+pub fn resolve_route(base: &str, route: &str) -> Option<String> {
     let route = route.trim();
     if route.starts_with("http://") || route.starts_with("https://") {
-        return route.to_string();
+        let same = url_origin(route).is_some_and(|o| url_origin(base) == Some(o));
+        return same.then(|| route.to_string());
     }
     let base = base.trim();
     let origin = match base.find("://") {
@@ -330,7 +348,7 @@ pub fn resolve_route(base: &str, route: &str) -> String {
         },
         None => base,
     };
-    join(origin, route)
+    Some(join(origin, route))
 }
 
 /// THE DOCUMENTED `top_logprobs` CEILINGS, by the host a chat request goes
@@ -358,6 +376,15 @@ pub struct EndpointCall {
     pub name: String,
     pub defaults: Value,
     pub openrouter: bool,
+    /// DOES THE REQUEST GO UNDER THIS ENDPOINT'S OWN BASE URL — is it that
+    /// endpoint being called? Always for an endpoint-form pick; for a host
+    /// borrowing the key, only when the host's URL is under the endpoint's
+    /// base. Only then does the gateway's learned-parameter store apply: its
+    /// pre-strip, and a 400 remembered under the endpoint's name, which the
+    /// relay then strips from every agent call to that endpoint. A host at
+    /// another path is not the endpoint, and its 400s are not the
+    /// endpoint's.
+    pub at_base: bool,
 }
 
 /// One resolved request target.
@@ -420,11 +447,10 @@ pub async fn target(state: &AppState, s: &DecideState, pick: &Pick) -> Result<Ta
         (Some(_), Some(m)) => crate::catalog::cached_route(&state.pg, &pick.host, m).await,
         _ => None,
     };
-    let url = match stated {
-        Some(route) => resolve_route(&base, &route),
-        None => join(&base, &route_of(host, meta, wire)),
-    };
-    let (key, lender) = host_key(state, s, &pick.host, host, meta).await?;
+    let url = stated
+        .and_then(|route| resolve_route(&base, &route))
+        .unwrap_or_else(|| join(&base, &route_of(host, meta, wire)));
+    let (key, lender) = host_key(state, s, &pick.host, host, meta, &url).await?;
     let (endpoint, provider_prefs) = lender_rules(wire, lender);
     if key.is_none() && meta.key == KeyNeed::Required {
         return Err(NoAnswer::Unusable(format!(
@@ -470,7 +496,8 @@ pub fn lender_rules(
 
 /// The key a host authenticates with, opened — and, when it is borrowed, the
 /// lending endpoint's name, request defaults (as the relay builds them, the
-/// live US pool included) and whether it is OpenRouter. Refuses only a borrow
+/// live US pool included), whether it is OpenRouter, and whether `url` (where
+/// the request goes) is under that endpoint's own base. Refuses only a borrow
 /// that cannot be honoured (the endpoint gone, moved, or with nothing to
 /// lend); a host with no key at all answers None, and whether it needs one is
 /// the caller's question.
@@ -480,6 +507,7 @@ pub(crate) async fn host_key(
     id: &str,
     host: &Host,
     meta: &DecideProviderMeta,
+    url: &str,
 ) -> Result<(Option<String>, Option<EndpointCall>), NoAnswer> {
     let mut lender = None;
     let key = if let Some(sealed) = s.keys.get(id).filter(|k| !k.is_empty()) {
@@ -509,7 +537,8 @@ pub(crate) async fn host_key(
         lender = Some(EndpointCall {
             name: ep.name.clone(),
             defaults: endpoint_defaults(&ep).await,
-            openrouter: lends_under(&ep, &OPENROUTER_BORROW),
+            openrouter: speaks_openrouter(&ep),
+            at_base: endpoint_base(&ep).is_some_and(|b| url_under(url, b)),
         });
         key
     } else {
@@ -520,15 +549,12 @@ pub(crate) async fn host_key(
 
 /// An endpoint's base: its own, else its provider's native one.
 fn base_of(ep: &LlmEndpoint) -> Result<String, NoAnswer> {
-    ep.base_url
-        .clone()
-        .or_else(|| native_base(&ep.provider).map(String::from))
-        .ok_or_else(|| {
-            NoAnswer::Unusable(format!(
-                "The endpoint \"{}\" has no base URL and none is known for the {} provider.",
-                ep.name, ep.provider
-            ))
-        })
+    endpoint_base(ep).map(String::from).ok_or_else(|| {
+        NoAnswer::Unusable(format!(
+            "The endpoint \"{}\" has no base URL and none is known for the {} provider.",
+            ep.name, ep.provider
+        ))
+    })
 }
 
 async fn builtin_target(
@@ -553,26 +579,9 @@ async fn builtin_target(
                     .into(),
             )
         })?;
-        let url = join(&base_of(&ep)?, "/chat/completions");
         let key = resolve_endpoint_key(state, &ep).await;
         let defaults = endpoint_defaults(&ep).await;
-        return Ok(Target {
-            host: BUILTIN_HOST.into(),
-            preset: BUILTIN_HOST.into(),
-            label,
-            wire: WIRE_CHAT,
-            ceiling: logprob_ceiling(&url),
-            url,
-            key,
-            model: Some(model),
-            timeout_ms: s.timeout(),
-            endpoint: Some(EndpointCall {
-                name: ep.name.clone(),
-                defaults,
-                openrouter: lends_under(&ep, &OPENROUTER_BORROW),
-            }),
-            provider_prefs: None,
-        });
+        return endpoint_form_target(label, &ep, model, key, defaults, s.timeout());
     }
     // THE LEGACY FORM, resolved as v1 resolved it.
     let eps = list_endpoints(&state.pg)
@@ -592,6 +601,41 @@ async fn builtin_target(
         model: Some(upstream.to_string()),
         timeout_ms: s.timeout(),
         endpoint: None,
+        provider_prefs: None,
+    })
+}
+
+/// THE ENDPOINT FORM'S TARGET, pure: the endpoint's own chat route, its key
+/// (resolved by the caller), and the model id WHOLE — `llama3:8b` is sent as
+/// `llama3:8b`, never split at its colon the way a v1 `endpoint:model` is —
+/// with the endpoint's request defaults and OpenRouter flag for the wire to
+/// merge, and the gateway's learned-parameter store in play (the request is
+/// that endpoint's own).
+pub fn endpoint_form_target(
+    label: String,
+    ep: &LlmEndpoint,
+    model: String,
+    key: Option<String>,
+    defaults: Value,
+    timeout_ms: u64,
+) -> Result<Target, NoAnswer> {
+    let url = join(&base_of(ep)?, "/chat/completions");
+    Ok(Target {
+        host: BUILTIN_HOST.into(),
+        preset: BUILTIN_HOST.into(),
+        label,
+        wire: WIRE_CHAT,
+        ceiling: logprob_ceiling(&url),
+        url,
+        key,
+        model: Some(model),
+        timeout_ms,
+        endpoint: Some(EndpointCall {
+            name: ep.name.clone(),
+            defaults,
+            openrouter: speaks_openrouter(ep),
+            at_base: true,
+        }),
         provider_prefs: None,
     })
 }
@@ -631,8 +675,15 @@ pub fn legacy_endpoint<'a, 'm>(
 /// when it runs there, and the hosts that borrow its key (by label).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EndpointUse {
+    /// The pick runs on this endpoint (the built-in host): removing it turns
+    /// decisions off.
     pub pick: bool,
     pub hosts: Vec<String>,
+    /// THE BORROWING HOST THE PICK RUNS ON, by label. Removing the endpoint
+    /// leaves that host needing a key, and the pick stays — on and failing,
+    /// its sites recording their silences — so decisions stop answering
+    /// until the host has a key of its own. The confirm says so.
+    pub pick_host: Option<String>,
 }
 
 impl EndpointUse {
@@ -642,7 +693,12 @@ impl EndpointUse {
 
     /// The 409's `decide` member.
     pub fn to_json(&self) -> Value {
-        json!({"pick": self.pick, "hosts": self.hosts})
+        json!({"pick": self.pick, "hosts": self.hosts, "pickHost": self.pick_host})
+    }
+
+    /// The `endpoint.delete` audit row's `after`: what the removal released.
+    pub fn audit_value(&self) -> Value {
+        json!({"decide": self.to_json()})
     }
 }
 
@@ -659,26 +715,39 @@ pub fn endpoint_use(s: &DecideState, ep: &LlmEndpoint, eps: &[LlmEndpoint]) -> E
                     .is_some_and(|(e, _)| e.id == ep.id),
             }
     });
+    let borrows = |h: &Host| h.key_from.as_deref() == Some(ep.id.as_str());
     let hosts = s
         .hosts_in_order()
         .into_iter()
-        .filter(|(_, h)| h.key_from.as_deref() == Some(ep.id.as_str()))
+        .filter(|(_, h)| borrows(*h))
         .map(|(_, h)| h.label.clone())
         .collect();
-    EndpointUse { pick, hosts }
+    let pick_host = s
+        .pick
+        .as_ref()
+        .filter(|p| !s.has_key(&p.host))
+        .and_then(|p| s.hosts.get(&p.host))
+        .filter(|h| borrows(*h))
+        .map(|h| h.label.clone());
+    EndpointUse {
+        pick,
+        hosts,
+        pick_host,
+    }
 }
 
-/// Let go of `ep`: a pick that runs on it turns decisions off, and every host
-/// that borrows its key stops borrowing (and reads "Needs a key"). Pure.
+/// Let go of `ep`: a pick that runs on it turns decisions off. Pure.
+///
+/// A HOST THAT BORROWS ITS KEY KEEPS `keyFrom`, naming an endpoint that is
+/// gone — which is exactly what makes it read "Needs a key" with the
+/// sentence saying why (`BORROW_GONE`), and refuse at dispatch so a pick on
+/// it stays on and failing. Dropping the borrow instead would leave a custom
+/// or classifier host (whose key is optional) reading "No key required" and
+/// sending its decisions with no key at all.
 pub fn release(s: &mut DecideState, ep: &LlmEndpoint, eps: &[LlmEndpoint]) -> EndpointUse {
     let used = endpoint_use(s, ep, eps);
     if used.pick {
         s.pick = None;
-    }
-    for h in s.hosts.values_mut() {
-        if h.key_from.as_deref() == Some(ep.id.as_str()) {
-            h.key_from = None;
-        }
     }
     used
 }
@@ -692,17 +761,18 @@ pub async fn endpoint_in_use(state: &AppState, ep: &LlmEndpoint) -> EndpointUse 
 
 /// Release this endpoint, under the row lock. `eps` is the endpoint list as
 /// it stood before the endpoint went — a v1 pick names its endpoint by name
-/// or by a model only that list can resolve. Written only when something
-/// leaned on it, so an endpoint nothing here uses never writes the row (and
-/// never writes a v1 row's upgrade).
+/// or by a model only that list can resolve. Written only when the pick ran
+/// on it, so an endpoint whose removal changes nothing here never writes the
+/// row (and never writes a v1 row's upgrade).
 pub async fn release_endpoint(
     state: &AppState,
     ep: &LlmEndpoint,
     eps: &[LlmEndpoint],
 ) -> Result<EndpointUse, String> {
     let s = crate::config::get_state(&state.pg).await;
-    if !endpoint_use(&s, ep, eps).any() {
-        return Ok(EndpointUse::default());
+    let used = endpoint_use(&s, ep, eps);
+    if !used.pick {
+        return Ok(used);
     }
     update_state(&state.pg, |s| Ok(release(s, ep, eps)))
         .await
@@ -814,12 +884,27 @@ mod tests {
                 "http://127.0.0.1:8080/v1/decisions",
             ),
             (
-                "https://a.example",
-                "https://b.example/x",
-                "https://b.example/x",
+                "https://a.example/v1",
+                "https://a.example:443/v2/decide",
+                "https://a.example:443/v2/decide",
             ),
         ] {
-            assert_eq!(resolve_route(base, route), want, "{base} + {route}");
+            assert_eq!(
+                resolve_route(base, route).as_deref(),
+                Some(want),
+                "{base} + {route}"
+            );
+        }
+        // A CATALOG DOES NOT GET TO SEND THE KEY ELSEWHERE: an absolute route
+        // at another host, port or scheme is ignored, and the preset's own
+        // route is used.
+        for (base, route) in [
+            ("https://a.example", "https://b.example/x"),
+            ("https://a.example", "https://a.example:8443/x"),
+            ("https://a.example", "http://a.example/x"),
+            ("https://a.example", "https://"),
+        ] {
+            assert_eq!(resolve_route(base, route), None, "{base} + {route}");
         }
         // No preset in this build states routes in its catalog; the field is
         // read only where one does.
@@ -834,6 +919,7 @@ mod tests {
             name: "or".into(),
             defaults: json!({"provider": {"data_collection": "deny", "only": ["us-a"]}, "transforms": []}),
             openrouter,
+            at_base: true,
         };
         // Chat: the whole call, merged by the wire as for an endpoint-form
         // pick — require_parameters included on OpenRouter.
@@ -894,6 +980,51 @@ mod tests {
         // No URL, no borrowing by URL; and TypeSafe borrows from nobody.
         assert!(!may_lend(custom, &host("custom", None), &lab));
         assert!(!may_lend(typesafe, &host("typesafe", None), &or));
+        // THE SAME MACHINE IS NOT THE SAME SERVICE: another port, or plain
+        // http where the endpoint calls over https, borrows nothing.
+        let tei = meta_of("tei").unwrap();
+        let litellm = ep("e3", "litellm", "custom", Some("http://10.0.0.5:4000"), &[]);
+        assert!(!may_lend(
+            tei,
+            &host("tei", Some("http://10.0.0.5:8080")),
+            &litellm
+        ));
+        assert!(may_lend(
+            tei,
+            &host("tei", Some("http://10.0.0.5:4000/")),
+            &litellm
+        ));
+        let openai = ep("e4", "openai", "openai", None, &[]);
+        assert!(!may_lend(
+            custom,
+            &host("custom", Some("http://api.openai.com")),
+            &openai
+        ));
+        assert!(may_lend(
+            custom,
+            &host("custom", Some("https://api.openai.com:443")),
+            &openai
+        ));
+        // An OpenRouter-slugged endpoint pointed at a proxy is the proxy's.
+        let proxied = ep(
+            "e5",
+            "or-proxy",
+            "openrouter",
+            Some("https://proxy.corp.example/api/v1"),
+            &[],
+        );
+        assert!(!speaks_openrouter(&ep(
+            "e6",
+            "x",
+            "custom",
+            Some("https://proxy.corp.example"),
+            &[]
+        )));
+        assert!(
+            speaks_openrouter(&proxied),
+            "the relay still treats it as OpenRouter"
+        );
+        assert!(!may_lend(custom, &h, &proxied));
         let both = [or.clone(), lab.clone()];
         assert_eq!(
             lenders(custom, &h2, &both)
@@ -1050,15 +1181,12 @@ mod tests {
         // exists.
         assert_eq!(legacy_endpoint(&list, "gpt-x").unwrap().0.id, "e2");
         assert!(legacy_endpoint(&list, "llama3:8b").is_err());
-        // The endpoint form never splits: what is stored is what is sent.
-        let pick = Pick {
-            host: BUILTIN_HOST.into(),
-            endpoint: Some("e1".into()),
-            model: Some("llama3:8b".into()),
-        };
-        assert_eq!(pick.model.as_deref(), Some("llama3:8b"));
         let s = DecideState {
-            pick: Some(pick),
+            pick: Some(Pick {
+                host: BUILTIN_HOST.into(),
+                endpoint: Some("e1".into()),
+                model: Some("llama3:8b".into()),
+            }),
             ..Default::default()
         };
         assert!(endpoint_use(&s, &list[0], &list).pick);
@@ -1066,7 +1194,61 @@ mod tests {
     }
 
     #[test]
-    fn letting_go_of_an_endpoint_turns_its_pick_off_and_takes_back_its_lent_key() {
+    fn the_endpoint_form_sends_the_model_whole_to_its_endpoints_own_route() {
+        let mut ollama = ep(
+            "e1",
+            "ollama",
+            "custom",
+            Some("http://o:11434/v1/"),
+            &["llama3:8b"],
+        );
+        let defaults = json!({"provider": {"data_collection": "deny"}});
+        let t = endpoint_form_target(
+            "Your language models".into(),
+            &ollama,
+            "llama3:8b".into(),
+            Some("k".into()),
+            defaults.clone(),
+            4_000,
+        )
+        .unwrap();
+        // WHAT IS STORED IS WHAT IS SENT: the id is never split at its colon.
+        assert_eq!(t.model.as_deref(), Some("llama3:8b"));
+        assert_eq!(t.url, "http://o:11434/v1/chat/completions");
+        assert_eq!(t.key.as_deref(), Some("k"));
+        assert_eq!(t.wire, WIRE_CHAT);
+        assert_eq!(
+            t.endpoint,
+            Some(EndpointCall {
+                name: "ollama".into(),
+                defaults: defaults.clone(),
+                openrouter: false,
+                at_base: true,
+            })
+        );
+        // And on the wire, the body carries it whole, with the defaults.
+        let ask = crate::Ask::new(json!("x")).q("q", crate::Question::noul("urgent?"));
+        let body = &crate::wire::outbound_for(&t, &ask).expect("a body")[0].body;
+        assert_eq!(body["model"], json!("llama3:8b"));
+        assert_eq!(body["provider"]["data_collection"], json!("deny"));
+        // A native base when the endpoint has none of its own; OpenRouter by
+        // its slug.
+        let or = ep("e2", "openrouter", "openrouter", None, &[]);
+        let t = endpoint_form_target("L".into(), &or, "a/b:free".into(), None, json!({}), 4_000)
+            .unwrap();
+        assert_eq!(t.url, "https://openrouter.ai/api/v1/chat/completions");
+        assert_eq!(t.model.as_deref(), Some("a/b:free"));
+        assert!(t.endpoint.unwrap().openrouter);
+        // No base at all is a sentence, not a guess.
+        ollama.base_url = None;
+        assert!(matches!(
+            endpoint_form_target("L".into(), &ollama, "m".into(), None, json!({}), 4_000),
+            Err(NoAnswer::Unusable(_))
+        ));
+    }
+
+    #[test]
+    fn letting_go_of_an_endpoint_turns_its_pick_off_and_leaves_its_borrowers_needing_a_key() {
         let list = vec![
             ep(
                 "e1",
@@ -1092,7 +1274,8 @@ mod tests {
             endpoint_use(&s, &list[0], &list),
             EndpointUse {
                 pick: true,
-                hosts: vec![]
+                hosts: vec![],
+                pick_host: None,
             }
         );
         let used = release(&mut s, &list[1], &list);
@@ -1100,14 +1283,62 @@ mod tests {
             used,
             EndpointUse {
                 pick: false,
-                hosts: vec!["Lab".into()]
+                hosts: vec!["Lab".into()],
+                pick_host: None,
             }
         );
-        assert_eq!(s.hosts["lab"].key_from, None);
         assert!(s.pick.is_some(), "the pick did not run on e2");
+        // THE BORROW STAYS, naming an endpoint that is gone — so a host whose
+        // key is optional reads "Needs a key" and says why, rather than "No
+        // key required".
+        assert_eq!(s.hosts["lab"].key_from.as_deref(), Some("e2"));
+        let after = eps_of(vec![list[0].clone()], &[]);
+        let st = key_status(&s, "lab", &s.hosts["lab"], &after);
+        assert_eq!(
+            (st.word, st.note.as_deref()),
+            ("Needs a key", Some(BORROW_GONE))
+        );
         let used = release(&mut s, &list[0], &list);
         assert!(used.pick);
         assert_eq!(s.pick, None);
-        assert_eq!(used.to_json(), json!({"pick": true, "hosts": []}));
+        assert_eq!(
+            used.to_json(),
+            json!({"pick": true, "hosts": [], "pickHost": null})
+        );
+        assert_eq!(used.audit_value()["decide"], used.to_json());
+    }
+
+    #[test]
+    fn a_pick_on_a_borrowing_host_is_named_and_stays_on_and_failing() {
+        let list = vec![ep("e2", "lab", "custom", Some("http://10.0.0.5:8080"), &[])];
+        let mut s = DecideState::default();
+        let mut lab = host("custom", Some("http://10.0.0.5:8080"));
+        lab.label = "Lab".into();
+        lab.wire = Some("chat".into());
+        lab.key_from = Some("e2".into());
+        s.hosts.insert("lab".into(), lab);
+        s.pick = Some(Pick {
+            host: "lab".into(),
+            endpoint: None,
+            model: Some("m".into()),
+        });
+        let used = release(&mut s, &list[0], &list);
+        assert_eq!(
+            used,
+            EndpointUse {
+                pick: false,
+                hosts: vec!["Lab".into()],
+                pick_host: Some("Lab".into()),
+            }
+        );
+        assert!(used.any());
+        // The pick stays — the port is on — and it cannot be asked.
+        assert!(!crate::config::port_off(&s));
+        let st = pick_status(&s, &eps_of(vec![], &[]));
+        assert_eq!(st["state"], json!("unusable"));
+        assert_eq!(st["reason"], json!(BORROW_GONE));
+        // A host with a key of its own is not left without one.
+        s.keys.insert("lab".into(), "seal".into());
+        assert_eq!(endpoint_use(&s, &list[0], &list).pick_host, None);
     }
 }

@@ -171,9 +171,11 @@ pub async fn resolve_endpoint_key(
 
 /// WHICH LANGUAGE-MODELS ENDPOINTS MAY LEND THEIR KEY to a caller that talks
 /// to a provider directly (the reranker, a decision host): an endpoint whose
-/// provider slug is one of `provider_slugs`, or whose base URL's host is one
-/// of `hosts`. A key goes only where the endpoint it was saved for already
-/// sends it — never to a host its endpoint does not point at.
+/// base URL's host is one of `hosts`, or — with no base URL of its own, so
+/// its provider's native base is where it calls — whose provider slug is one
+/// of `provider_slugs`. A key goes only where the endpoint it was saved for
+/// already sends it — never to a host its endpoint does not point at, so an
+/// `openrouter` endpoint routed through a proxy lends nothing to OpenRouter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Borrow<'a> {
     pub provider_slugs: &'a [&'a str],
@@ -193,21 +195,65 @@ pub fn url_host(raw: &str) -> Option<String> {
     parsed.host_str().map(|h| h.to_ascii_lowercase())
 }
 
-/// The host an endpoint's calls go to: its own base URL, else its provider's
-/// native base — the same order the relay builds the request in.
-pub fn endpoint_host(ep: &crate::registry::LlmEndpoint) -> Option<String> {
-    url_host(
-        ep.base_url
-            .as_deref()
-            .or_else(|| native_base(&ep.provider))?,
-    )
+/// A URL's ORIGIN — scheme, lowercased host and effective port (the scheme's
+/// default when none is written) — or None for anything that does not parse
+/// as an absolute URL with a host. Two URLs on one machine at different
+/// ports, or one over http and one over https, are different origins: a key
+/// saved for one is not sent to the other.
+pub fn url_origin(raw: &str) -> Option<(String, String, u16)> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some((parsed.scheme().to_string(), host, port))
 }
 
-/// Does this endpoint fall under `rule`?
+/// Is `target` under `base` — the same origin, and a path at or below the
+/// base's own? `https://h/api/v1/chat/completions` is under
+/// `https://h/api/v1/`; `https://h/other` and `https://h:8443/api/v1/x` are
+/// not.
+pub fn url_under(target: &str, base: &str) -> bool {
+    let (Ok(u), Ok(b)) = (url::Url::parse(target.trim()), url::Url::parse(base.trim())) else {
+        return false;
+    };
+    if url_origin(u.as_str()).is_none() || url_origin(u.as_str()) != url_origin(b.as_str()) {
+        return false;
+    }
+    let bp = b.path().trim_end_matches('/');
+    let up = u.path();
+    up == bp || up.starts_with(&format!("{bp}/"))
+}
+
+/// Where an endpoint's calls go: its own base URL, else its provider's native
+/// base — the same order the relay builds the request in.
+pub fn endpoint_base(ep: &crate::registry::LlmEndpoint) -> Option<&str> {
+    ep.base_url
+        .as_deref()
+        .filter(|b| !b.trim().is_empty())
+        .or_else(|| native_base(&ep.provider))
+}
+
+/// The host an endpoint's calls go to (`endpoint_base`'s host).
+pub fn endpoint_host(ep: &crate::registry::LlmEndpoint) -> Option<String> {
+    url_host(endpoint_base(ep)?)
+}
+
+/// The origin an endpoint's calls go to (`endpoint_base`'s origin).
+pub fn endpoint_origin(ep: &crate::registry::LlmEndpoint) -> Option<(String, String, u16)> {
+    url_origin(endpoint_base(ep)?)
+}
+
+/// Does this endpoint fall under `rule`? By where it calls: a base on one of
+/// the rule's hosts, or no base of its own and a provider slug the rule
+/// names (the native base is then where its key goes). A slug alone never
+/// lends a key whose endpoint is pointed somewhere else.
 pub fn lends_under(ep: &crate::registry::LlmEndpoint, rule: &Borrow<'_>) -> bool {
-    rule.provider_slugs
-        .iter()
-        .any(|s| ep.provider.eq_ignore_ascii_case(s))
+    let own_base = ep.base_url.as_deref().is_some_and(|b| !b.trim().is_empty());
+    let by_slug = !own_base
+        && rule
+            .provider_slugs
+            .iter()
+            .any(|s| ep.provider.eq_ignore_ascii_case(s));
+    by_slug
         || endpoint_host(ep).is_some_and(|h| rule.hosts.iter().any(|r| r.eq_ignore_ascii_case(&h)))
 }
 
@@ -1101,6 +1147,114 @@ pub fn http() -> reqwest::Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn endpoint(provider: &str, base: Option<&str>) -> crate::registry::LlmEndpoint {
+        crate::registry::LlmEndpoint {
+            id: "e1".into(),
+            name: "e".into(),
+            provider: provider.into(),
+            base_url: base.map(String::from),
+            class: "cloud".into(),
+            api_key_env: None,
+            context_length: None,
+            models: Vec::new(),
+            price_in_per_mtok: None,
+            price_out_per_mtok: None,
+            model_prices: serde_json::Value::Null,
+            auto_prices: serde_json::Value::Null,
+            request_defaults: serde_json::Value::Null,
+            model_efforts: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn a_key_is_lent_only_where_its_endpoint_already_calls() {
+        // The slug with no base of its own: the native base is OpenRouter's.
+        assert!(lends_under(
+            &endpoint("openrouter", None),
+            &OPENROUTER_BORROW
+        ));
+        assert!(lends_under(
+            &endpoint("openrouter", Some("")),
+            &OPENROUTER_BORROW
+        ));
+        // A base on openrouter.ai lends whatever the slug says.
+        assert!(lends_under(
+            &endpoint("openrouter", Some("https://openrouter.ai/api/v1")),
+            &OPENROUTER_BORROW
+        ));
+        assert!(lends_under(
+            &endpoint("custom", Some("https://OpenRouter.ai/api/v1")),
+            &OPENROUTER_BORROW
+        ));
+        // AN OPENROUTER ENDPOINT ROUTED THROUGH A PROXY sends its key to the
+        // proxy, so it lends nothing to openrouter.ai.
+        assert!(!lends_under(
+            &endpoint("openrouter", Some("https://proxy.corp.example/api/v1")),
+            &OPENROUTER_BORROW
+        ));
+        // A slug-only rule lends only from a row with no base of its own.
+        let slug_only = Borrow {
+            provider_slugs: &["openai"],
+            hosts: &[],
+        };
+        assert!(lends_under(&endpoint("openai", None), &slug_only));
+        assert!(!lends_under(
+            &endpoint("openai", Some("https://api.openai.com/v1")),
+            &slug_only
+        ));
+        assert!(!lends_under(
+            &endpoint("anthropic", None),
+            &OPENROUTER_BORROW
+        ));
+    }
+
+    #[test]
+    fn an_origin_is_scheme_host_and_effective_port() {
+        assert_eq!(
+            url_origin("https://API.example.com/v1"),
+            Some(("https".into(), "api.example.com".into(), 443))
+        );
+        assert_eq!(
+            url_origin("https://api.example.com:443/x"),
+            url_origin("https://api.example.com/v1")
+        );
+        assert_ne!(
+            url_origin("http://api.example.com"),
+            url_origin("https://api.example.com")
+        );
+        assert_ne!(
+            url_origin("http://10.0.0.5:4000"),
+            url_origin("http://10.0.0.5:8080")
+        );
+        assert_eq!(url_origin("not a url"), None);
+        // Under a base: the same origin and a path at or below it.
+        assert!(url_under(
+            "https://h.example/api/v1/chat/completions",
+            "https://h.example/api/v1/"
+        ));
+        assert!(url_under("http://h:4000/chat/completions", "http://h:4000"));
+        assert!(!url_under(
+            "https://h.example/other",
+            "https://h.example/api/v1"
+        ));
+        assert!(!url_under(
+            "https://h.example/api/v10/x",
+            "https://h.example/api/v1"
+        ));
+        assert!(!url_under(
+            "https://h.example:8443/api/v1/x",
+            "https://h.example/api/v1"
+        ));
+        assert!(!url_under(
+            "http://h.example/api/v1/x",
+            "https://h.example/api/v1"
+        ));
+        assert_eq!(
+            endpoint_origin(&endpoint("openrouter", None)),
+            Some(("https".into(), "openrouter.ai".into(), 443))
+        );
+    }
 
     #[test]
     fn the_anthropic_reference_table_answers_the_known_providers() {

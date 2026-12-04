@@ -56,10 +56,26 @@ use talaria_error::{house_error, object_or_400};
 use talaria_session::{actor_of, require_admin};
 use talaria_state::AppState;
 
-/// Can the pick be asked as it stands? The panel's Test button and the v1
-/// `configured` both read this.
+/// Can the pick be asked as it stands? The Test action refuses with the
+/// sentence `pick_status` gives when it cannot.
 fn ready(s: &DecideState, eps: &Endpoints) -> bool {
     pick_status(s, eps)["state"] == "ready"
+}
+
+/// THE V1 `configured`, which the PR-2 panel enables Test and Detect on: v1's
+/// own rule — a pick on Your language models needs only a model named — and
+/// readiness for every other host. v1 never asked whether `endpoint:model`
+/// resolves before Test, and Test is where the answer is a sentence ("No
+/// registered endpoint matches …"); a `configured: false` there disabled the
+/// button that says why. `useStatus` is the whole answer.
+fn configured(s: &DecideState, eps: &Endpoints) -> bool {
+    match &s.pick {
+        Some(p) if p.host == BUILTIN_HOST => {
+            p.model.as_deref().is_some_and(|m| !m.trim().is_empty())
+        }
+        Some(_) => ready(s, eps),
+        None => false,
+    }
 }
 
 /// The v1 `config`, with an endpoint-form pick spelled `name:model`.
@@ -79,9 +95,9 @@ pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
         "useStatus": pick_status(&s, &eps),
         "timeoutMs": s.timeout_ms,
         "defaultTimeoutMs": decide::config::DEFAULT_TIMEOUT_MS,
-        // Whether the pick can be asked as it stands — computed from the
-        // registry, so it cannot drift from what `decide` itself will refuse.
-        "configured": ready(&s, &eps),
+        // Whether the panel may try the pick — v1's rule, computed from the
+        // registry; `useStatus` says whether it can be asked and why not.
+        "configured": configured(&s, &eps),
         // Cached only: the GET never asks a host anything.
         "catalogs": Value::Object(decide::catalog::cached(&state.pg).await),
         "probes": decide::probe::read_public(&state.pg).await,
@@ -340,6 +356,15 @@ pub async fn put(
         None => None,
     };
     let key_changed = sealed.is_some();
+    // Does the v1 body change what the picked host IS — its URL, wire or
+    // key? (A provider switch's nulls leave each host's own as it was.)
+    let edits_host = legacy_patch.as_ref().is_some_and(|p| {
+        let set = |f: &Option<Option<String>>| {
+            f.as_ref()
+                .is_some_and(|v| v.is_some() || p.provider.is_none())
+        };
+        p.api_key.is_some() || set(&p.url) || set(&p.wire)
+    });
     let endpoint_ids: Vec<String> =
         talaria_api_facades::gateway::registry::list_endpoints(&state.pg)
             .await
@@ -375,6 +400,15 @@ pub async fn put(
             ));
         }
     };
+    // What was read from the picked host as it was — its catalog and kept
+    // Test results — is not its answer now, as on the hosts route's PUT.
+    if edits_host
+        && let Some(host) = s.pick.as_ref().map(|p| p.host.clone())
+        && host != BUILTIN_HOST
+    {
+        decide::catalog::forget_host(&state.pg, &host).await;
+        decide::probe::forget_host(&state.pg, &host).await;
+    }
 
     // The audit carries the shape, never the secret.
     log_audit(
@@ -399,7 +433,7 @@ pub async fn put(
     Ok(Json(json!({
         "use": s.pick,
         "timeoutMs": s.timeout_ms,
-        "configured": ready(&s, &eps),
+        "configured": configured(&s, &eps),
         "config": legacy_config(&s, &eps),
     }))
     .into_response())
@@ -435,14 +469,10 @@ async fn legacy_models(
         .unwrap_or_default()
     } else {
         let listed = decide::catalog::host_models(state, http, s, &pick.host, false).await;
-        let rows = listed["models"].as_array().cloned().unwrap_or_default();
-        if rows.is_empty() {
-            let reason = listed["note"]
-                .as_str()
-                .unwrap_or("The endpoint did not list its models.")
-                .to_string();
+        if let Some(reason) = legacy_catalog_refusal(&listed) {
             return json!({"ok": false, "kind": "unreadable", "reason": reason});
         }
+        let rows = listed["models"].as_array().cloned().unwrap_or_default();
         rows.iter()
             .map(|r| {
                 let mut m = serde_json::Map::new();
@@ -457,6 +487,22 @@ async fn legacy_models(
             .collect()
     };
     json!({"ok": true, "models": names})
+}
+
+/// WHEN THE V1 `models` ANSWER IS A REFUSAL: anything but a clean live read.
+/// The panel reads `ok: true` as "this endpoint accepts these models" and
+/// warns that a configured model outside them will be refused — so the
+/// preset's documented ids, or a kept list beside the host's refusal, are
+/// not a detection. The host's own words (the cached note) are the reason,
+/// as v1 said them.
+fn legacy_catalog_refusal(listed: &Value) -> Option<String> {
+    let note = listed["note"].as_str().filter(|n| !n.is_empty());
+    let live = listed["source"].as_str() == Some("live");
+    let empty = listed["models"].as_array().is_none_or(|a| a.is_empty());
+    (note.is_some() || !live || empty).then(|| {
+        note.unwrap_or("The endpoint did not list its models.")
+            .to_string()
+    })
 }
 
 /// The probe question. Deliberately one a PERSON can check at a glance: the
@@ -708,6 +754,63 @@ mod tests {
                 p.id
             );
         }
+    }
+
+    #[test]
+    fn the_v1_models_answer_is_a_detection_only_when_the_host_listed_its_models() {
+        let live = json!({"models": [{"id": "jev-latest"}], "source": "live", "fetchedAt": 1});
+        assert_eq!(legacy_catalog_refusal(&live), None);
+        // The documented ids when the read failed: the host's words, not a
+        // list the panel would warn against.
+        let documented = json!({"models": [{"id": "jev-latest"}, {"id": "jev-preview"}],
+            "source": "documented", "note": "403: Must supply an API key!"});
+        assert_eq!(
+            legacy_catalog_refusal(&documented).as_deref(),
+            Some("403: Must supply an API key!")
+        );
+        // The last good list kept beside a refusal: the refusal.
+        let kept = json!({"models": [{"id": "m"}], "source": "live", "note": "the host timed out"});
+        assert_eq!(
+            legacy_catalog_refusal(&kept).as_deref(),
+            Some("the host timed out")
+        );
+        // Nothing listed at all.
+        assert_eq!(
+            legacy_catalog_refusal(&json!({"models": [], "source": "live"})).as_deref(),
+            Some("The endpoint did not list its models.")
+        );
+        assert!(legacy_catalog_refusal(&json!({"models": [], "source": null})).is_some());
+    }
+
+    #[test]
+    fn the_v1_configured_follows_v1s_rule_so_test_can_say_why() {
+        let eps = Endpoints {
+            list: Vec::new(),
+            lending: Default::default(),
+        };
+        let mut s = DecideState::default();
+        assert!(!configured(&s, &eps), "off");
+        // A v1 gateway pick naming an endpoint nobody has: configured (Test
+        // then says "No registered endpoint matches …"), though not ready.
+        s.pick = Some(Pick {
+            host: BUILTIN_HOST.into(),
+            endpoint: None,
+            model: Some("gone:judge".into()),
+        });
+        assert!(configured(&s, &eps));
+        assert!(!ready(&s, &eps));
+        s.pick.as_mut().unwrap().model = Some(" ".into());
+        assert!(!configured(&s, &eps), "no model named");
+        // Any other host: readiness — a TypeSafe pick with no key is not.
+        let mut s = state_with(&[("typesafe", "typesafe")]);
+        s.pick = Some(Pick {
+            host: "typesafe".into(),
+            endpoint: None,
+            model: Some("jev-latest".into()),
+        });
+        assert!(!configured(&s, &eps));
+        s.keys.insert("typesafe".into(), "seal".into());
+        assert!(configured(&s, &eps));
     }
 
     fn state_with(hosts: &[(&str, &str)]) -> DecideState {

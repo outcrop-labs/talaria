@@ -41,6 +41,22 @@ describe('cascadeMessage', () => {
     expect(m).not.toContain('Decisions turn off')
   })
 
+  it('says decisions stop answering when the decision model runs on a borrowing host', () => {
+    // The host stays picked and needs a key: decisions are on and failing,
+    // not off.
+    const m = cascadeMessage({ affected: [], decide: { pick: false, hosts: ['Lab', 'Other'], pickHost: 'Lab' } })
+    expect(m).toBe(
+      [
+        'Still used by:',
+        '  • decision host Lab (loses its key; the decision model runs there)',
+        '  • decision host Other (loses its key)',
+        '',
+        'A decision host that borrows its key needs a key of its own. Decisions stop answering until Lab has one: every site runs its own path meanwhile.',
+      ].join('\n'),
+    )
+    expect(m).not.toContain('Decisions turn off')
+  })
+
   it('keeps the agents-only message as it was', () => {
     expect(cascadeMessage({ affected: [agent] })).toBe(
       'Still used by:\n  • scout (tiers: fast)\n\nRemove it from those agents too? Each gets a new config version (revertible); running managed agents restart, and a stopped one picks it up when it next starts.',

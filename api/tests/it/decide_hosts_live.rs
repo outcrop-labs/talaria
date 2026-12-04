@@ -1,10 +1,12 @@
 // Live-DB + live-Redis proof of the decision hosts: the v1 row upgraded on
-// the first save with its ciphertext byte for byte, a legacy built-in pick and
-// a borrowing host reaching a loopback stand-in with the right key and the
-// right bytes, Test answering every primitive and quoting a refusal word for
-// word, a provider removal that names the decision model, a cleared host key
-// that reads "Needs a key", a forced host removal that records nothing, and a
-// Test that outlives its client.
+// the first save with its ciphertext byte for byte, a legacy built-in pick, an
+// endpoint-form pick and a borrowing host reaching a loopback stand-in with
+// the right key and the right bytes, Test answering every primitive and
+// quoting a refusal word for word, a host edit that forgets its kept Test and
+// drops its key at another origin, a provider removal that names the decision
+// model and leaves a borrowing host needing a key, a cleared host key that
+// reads "Needs a key", a forced host removal that records nothing, and a Test
+// that outlives its client.
 //
 // THE STAND-IN IS ONE LOOPBACK LISTENER per test, answering every POST with
 // whatever the test set and recording what it was sent. A loopback port can
@@ -588,8 +590,41 @@ async fn test_answers_every_primitive_and_quotes_a_refusal_word_for_word() {
         .await
         .unwrap()
         .unwrap_or(Value::Null);
+    // An edit to what the host is forgets what was read from it: a new path
+    // on the same origin keeps the key, and the kept Test goes.
+    let host_path = format!("/api/admin/decide/hosts/{id}");
+    let (_, path_edit) = admin(
+        &state,
+        &cookie,
+        "PUT",
+        &host_path,
+        Some(json!({"path": "/v2/decisions"})),
+    )
+    .await;
+    let after_edit = talaria_settings::try_get_setting(&pg, "decide_probe")
+        .await
+        .unwrap()
+        .unwrap_or(Value::Null);
+    // A URL at another origin (the same port under another host name) drops
+    // the host's own key: it was saved for the address the host had.
+    let (_, url_edit) = admin(
+        &state,
+        &cookie,
+        "PUT",
+        &host_path,
+        Some(json!({"url": si.base.replace("127.0.0.1", "localhost")})),
+    )
+    .await;
     restore(&pg, saved).await;
     cleanup(&pg).await;
+
+    assert_eq!(path_edit["host"]["hasKey"], json!(true), "{path_edit}");
+    assert_eq!(
+        after_edit.get(format!("{id}||m").as_str()),
+        None,
+        "the Test kept for the old path is gone"
+    );
+    assert_eq!(url_edit["host"]["hasKey"], json!(false), "{url_edit}");
 
     assert_eq!(status, StatusCode::OK, "{answered}");
     assert_eq!(answered["ok"], json!(true), "{answered}");
@@ -622,6 +657,26 @@ async fn test_answers_every_primitive_and_quotes_a_refusal_word_for_word() {
     assert!(!kept.to_string().contains(host_key));
 }
 
+/// The audit row a forced endpoint removal writes, polled: it is spawned.
+async fn removal_audit(pg: &PgPool, ep: &str) -> Option<Value> {
+    for _ in 0..30 {
+        let audit = sqlx::query_scalar::<_, Option<Value>>(
+            "select after from audit_log where target_type = 'endpoint' and target_id = $1 \
+             and action = 'endpoint.delete'",
+        )
+        .bind(ep)
+        .fetch_optional(pg)
+        .await
+        .unwrap()
+        .flatten();
+        if audit.is_some() {
+            return audit;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
+}
+
 #[tokio::test]
 #[ignore = "needs a live dev database and redis (source ui/.env)"]
 async fn removing_a_provider_names_the_decision_model_and_force_lets_it_go() {
@@ -632,13 +687,16 @@ async fn removing_a_provider_names_the_decision_model_and_force_lets_it_go() {
     cleanup(&pg).await;
     let cookie = minted_admin(&state).await;
     let si = stand_in().await;
+    let http = talaria_retrieval_http::real_http();
+    // An endpoint serving a model whose id has a colon, with the no-train
+    // toggle on.
     let (ep, _) = endpoint(
         &state,
         "custom",
         &format!("{}/v1", si.base),
-        &["judge-model"],
+        &["llama3:8b"],
         "ep-key-for-the-removal-test-0123456789",
-        json!({}),
+        json!({"provider": {"data_collection": "deny"}}),
     )
     .await;
     let host_label = label();
@@ -652,38 +710,84 @@ async fn removing_a_provider_names_the_decision_model_and_force_lets_it_go() {
     pick(
         &state,
         &cookie,
-        json!({"host": "providers", "endpoint": ep, "model": "judge-model"}),
+        json!({"host": "providers", "endpoint": ep, "model": "llama3:8b"}),
     )
     .await;
+    // THE ENDPOINT FORM ON THE WIRE: the endpoint's route, its key, the
+    // model id whole and the endpoint's defaults.
+    si.answer(
+        200,
+        r#"{"id":"chatcmpl-3","object":"chat.completion","created":1,"model":"llama3:8b","choices":[{"index":0,"message":{"role":"assistant","content":"YES"},"logprobs":{"content":[{"token":"YES","logprob":-0.05,"top_logprobs":[{"token":"YES","logprob":-0.05},{"token":"NO","logprob":-3.0}]}]},"finish_reason":"stop"}]}"#,
+        0,
+    );
+    let ask = Ask::new(json!({"report": "the deploy is failing"}))
+        .q("q", Question::noul("Is this urgent?"));
+    let endpoint_form = talaria_decide::try_decide(&state, &http, &ask).await;
+    let endpoint_form_posts = si.posts("/v1/chat/completions");
     let path = format!("/api/fleet/endpoints/{ep}");
     let (blocked, conflict) = admin(&state, &cookie, "DELETE", &path, None).await;
     let (forced, done) = admin(&state, &cookie, "DELETE", &format!("{path}?force=1"), None).await;
     let (_, after) = admin(&state, &cookie, "GET", "/api/admin/decide", None).await;
     let host_after = host_view(&state, &cookie, &id).await;
-    let mut audit: Option<Value> = None;
-    for _ in 0..30 {
-        audit = sqlx::query_scalar::<_, Option<Value>>(
-            "select after from audit_log where target_type = 'endpoint' and target_id = $1 \
-             and action = 'endpoint.delete'",
-        )
-        .bind(&ep)
-        .fetch_optional(&pg)
-        .await
-        .unwrap()
-        .flatten();
-        if audit.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    // The endpoint is gone, so the shared cleanup no longer finds its rows.
-    sqlx::query("delete from audit_log where target_type = 'endpoint' and target_id = $1")
-        .bind(&ep)
+    let audit = removal_audit(&pg, &ep).await;
+
+    // A SECOND ENDPOINT, lending its key to the host the decision model runs
+    // on: removing it leaves the pick on and failing, not Off.
+    let (ep2, _) = endpoint(
+        &state,
+        "custom",
+        &format!("{}/v2", si.base),
+        &[],
+        "ep2-key-for-the-removal-test-0123456789",
+        json!({}),
+    )
+    .await;
+    let label2 = label();
+    let id2 = add_host(
+        &state,
+        &cookie,
+        json!({"preset": "custom", "label": label2, "url": si.base, "wire": "chat", "keyFrom": ep2}),
+    )
+    .await;
+    pick(
+        &state,
+        &cookie,
+        json!({"host": id2, "model": "judge-model"}),
+    )
+    .await;
+    let path2 = format!("/api/fleet/endpoints/{ep2}");
+    let (_, conflict2) = admin(&state, &cookie, "DELETE", &path2, None).await;
+    let (forced2, done2) =
+        admin(&state, &cookie, "DELETE", &format!("{path2}?force=1"), None).await;
+    let (_, after2) = admin(&state, &cookie, "GET", "/api/admin/decide", None).await;
+    let host2_after = host_view(&state, &cookie, &id2).await;
+    let _ = removal_audit(&pg, &ep2).await;
+    // The endpoints are gone, so the shared cleanup no longer finds their rows.
+    sqlx::query("delete from audit_log where target_type = 'endpoint' and target_id = any($1)")
+        .bind(vec![ep.clone(), ep2.clone()])
         .execute(&pg)
         .await
         .unwrap();
     restore(&pg, saved).await;
     cleanup(&pg).await;
+
+    assert!(
+        endpoint_form.expect("the endpoint-form pick answers")["q"].calibrated,
+        "a real distribution"
+    );
+    assert_eq!(endpoint_form_posts.len(), 1, "{endpoint_form_posts:?}");
+    let sent = &endpoint_form_posts[0];
+    assert_eq!(
+        sent.auth.as_deref(),
+        Some("Bearer ep-key-for-the-removal-test-0123456789")
+    );
+    assert_eq!(
+        sent.body["model"],
+        json!("llama3:8b"),
+        "the id is sent whole"
+    );
+    assert_eq!(sent.body["provider"]["data_collection"], json!("deny"));
+    assert_eq!(sent.body["temperature"], json!(0), "decide's own keys win");
 
     assert_eq!(
         borrowing["status"]["word"],
@@ -694,21 +798,46 @@ async fn removing_a_provider_names_the_decision_model_and_force_lets_it_go() {
     assert_eq!(conflict["affected"], json!([]), "no agent uses it");
     assert_eq!(
         conflict["decide"],
-        json!({"pick": true, "hosts": [host_label]}),
+        json!({"pick": true, "hosts": [host_label], "pickHost": null}),
         "the confirm has something to name"
     );
     assert_eq!(forced, StatusCode::OK, "{done}");
     assert_eq!(after["use"], json!(null), "decisions turned off");
+    // THE BORROWING HOST NEEDS A KEY NOW — and says why — rather than
+    // reading "No key required" and calling out with none.
     assert_eq!(
-        host_after["keyFrom"],
-        json!(null),
-        "the host stopped borrowing"
+        host_after["status"]["word"],
+        json!("Needs a key"),
+        "{host_after}"
     );
+    assert_eq!(
+        host_after["status"]["note"],
+        json!(talaria_decide::hosts::BORROW_GONE)
+    );
+    assert_eq!(host_after["keyFrom"]["exists"], json!(false));
     assert_eq!(host_after["hasKey"], json!(false));
     assert_eq!(
         audit.expect("the removal is audited")["decide"],
-        json!({"pick": true, "hosts": [host_label]})
+        json!({"pick": true, "hosts": [host_label], "pickHost": null})
     );
+
+    assert_eq!(
+        conflict2["decide"],
+        json!({"pick": false, "hosts": [label2], "pickHost": label2}),
+        "the confirm says decisions stop answering"
+    );
+    assert_eq!(forced2, StatusCode::OK, "{done2}");
+    assert_eq!(
+        after2["use"],
+        json!({"host": id2, "model": "judge-model"}),
+        "the pick stays: on and failing"
+    );
+    assert_eq!(
+        after2["useStatus"],
+        json!({"state": "unusable", "reason": talaria_decide::hosts::BORROW_GONE})
+    );
+    assert_eq!(after2["configured"], json!(false));
+    assert_eq!(host2_after["status"]["word"], json!("Needs a key"));
 }
 
 #[tokio::test]
