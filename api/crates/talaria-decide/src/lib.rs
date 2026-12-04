@@ -808,13 +808,17 @@ mod tests {
         let one = Ask::new(serde_json::json!("x")).q("a", Question::noul("one"));
         assert!(servable("Custom endpoint", config::WIRE_PREDICT, &one).is_ok());
 
-        // The same custom entry declaring systemone or chat serves all three
-        // primitives, several at once — every wire, not a sample.
+        // The same custom entry declaring systemone, decisions or chat serves
+        // all three primitives, several at once — every wire, not a sample.
         let all = Ask::new(serde_json::json!("x"))
             .q("n", Question::noul("one"))
             .q("c", Question::choice("pick", opts()))
             .q("s", Question::score("how much", levels()));
-        for wire in [config::WIRE_SYSTEMONE, config::WIRE_CHAT] {
+        for wire in [
+            config::WIRE_SYSTEMONE,
+            config::WIRE_DECISIONS,
+            config::WIRE_CHAT,
+        ] {
             assert!(servable("Custom endpoint", wire, &all).is_ok(), "{wire}");
         }
         // And a wire this build does not speak serves nothing.

@@ -265,6 +265,9 @@ describe('searchSettings', () => {
       'OpenRouter decisions',
       'requesty decisions',
       'deepinfra decisions',
+      'openai decisions',
+      'OpenAI Decisions',
+      'vercel decisions',
     ]) {
       expect(searchSettings(groups, TABS, q), q).toEqual([
         { to: '/models/decision', label: 'Decision models', parent: 'Models', icon: 'models', rowTo: '/models', group: 'workspace' },
@@ -275,7 +278,7 @@ describe('searchSettings', () => {
   it('sends a bare router name to Language models first, where that provider is added', () => {
     // "openrouter" is inside the tab keyword "openrouter decisions", so it
     // also finds Decision models, but second.
-    for (const q of ['openrouter', 'OpenRouter', 'requesty', 'deepinfra']) {
+    for (const q of ['openrouter', 'OpenRouter', 'requesty', 'deepinfra', 'openai', 'OpenAI', 'vercel']) {
       expect(found(q), q).toEqual(['Models', 'Models › Decision models'])
     }
   })

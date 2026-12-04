@@ -61,16 +61,24 @@ use talaria_gateway::settings::{UpdateError, get_setting, get_setting_hot, updat
 
 /// Which protocol an endpoint speaks. A preset id names a SERVICE; a wire
 /// names the bytes. They are separate because `custom` is one service nobody
-/// has built yet speaking one of three shapes we already know.
+/// has built yet speaking one of four shapes we already know.
+///
+/// A WIRE IS NAMED FOR ITS SHAPE, NEVER FOR A PATH. `decisions` is OpenAI's
+/// Decisions shape (`input` and an ordered `questions` array, answered in
+/// that order) wherever it is posted; Perplexity's `/v1/decisions` and
+/// OpenRouter's `/api/alpha/decisions` take the System One body and are
+/// `systemone`, whatever their route says.
 pub const WIRE_SYSTEMONE: &str = "systemone";
+pub const WIRE_DECISIONS: &str = "decisions";
 pub const WIRE_PREDICT: &str = "predict";
 pub const WIRE_CHAT: &str = "chat";
 
-pub const ALL_WIRES: [&str; 3] = [WIRE_SYSTEMONE, WIRE_PREDICT, WIRE_CHAT];
+pub const ALL_WIRES: [&str; 4] = [WIRE_SYSTEMONE, WIRE_DECISIONS, WIRE_PREDICT, WIRE_CHAT];
 
 /// The route each wire posts to when nothing more specific names one.
 pub fn wire_path(wire: &str) -> &'static str {
     match wire {
+        WIRE_DECISIONS => "/v1/decisions",
         WIRE_PREDICT => "/predict",
         WIRE_CHAT => "/chat/completions",
         _ => "/v1/systemone",
@@ -95,6 +103,14 @@ pub struct Sheet {
     ///   `logprobs`   derived from a text model's token logprobs, and absent
     ///                entirely on an endpoint that does not serve them
     pub calibration: &'static str,
+    /// DOES EVERY REQUEST ON THIS WIRE HAVE TO NAME A MODEL, whoever hosts
+    /// it? OpenAI Decisions does: its create reference lists `model` with no
+    /// "optional" beside it, and Vercel answers a body without one 400
+    /// `model: Invalid input: expected string, received undefined` (observed;
+    /// talaria-gateway's table of captured refusals). The other wires leave
+    /// it to the preset: a custom endpoint speaking one of them may serve the
+    /// one model it was started with, so it may be picked with no model.
+    pub model_required: bool,
 }
 
 impl Sheet {
@@ -103,6 +119,7 @@ impl Sheet {
         primitives: &[],
         fans_out: false,
         calibration: "none",
+        model_required: false,
     };
 }
 
@@ -113,12 +130,24 @@ impl Sheet {
 /// `chat` fans out by making one call per question — the first content token
 /// is the whole answer, and two answers cannot both be the first token — so it
 /// is "several questions per ask", honest about costing several requests.
+///
+/// `decisions` is System One's sheet in another shape: a predicate is a Noul,
+/// and one request carries up to 400 questions (OpenAI's create reference),
+/// each answered with the model's own probabilities — and, unlike System
+/// One, never without a model named.
 pub fn sheet(wire: &str) -> Sheet {
     match wire {
         WIRE_SYSTEMONE => Sheet {
             primitives: &["noul", "choice", "score"],
             fans_out: true,
             calibration: "native",
+            model_required: false,
+        },
+        WIRE_DECISIONS => Sheet {
+            primitives: &["noul", "choice", "score"],
+            fans_out: true,
+            calibration: "native",
+            model_required: true,
         },
         WIRE_PREDICT => Sheet {
             // `score` is out because a classification head over ordered
@@ -126,11 +155,13 @@ pub fn sheet(wire: &str) -> Sheet {
             primitives: &["noul", "choice"],
             fans_out: false,
             calibration: "classifier",
+            model_required: false,
         },
         WIRE_CHAT => Sheet {
             primitives: &["noul", "choice", "score"],
             fans_out: true,
             calibration: "logprobs",
+            model_required: false,
         },
         _ => Sheet::NONE,
     }
@@ -281,7 +312,8 @@ pub struct DecideProviderMeta {
     pub needs_wire: bool,
     /// Must the pick name a model? The wires that carry a model id do; a
     /// classifier serves whatever it was started with, and a custom endpoint
-    /// decides for itself.
+    /// decides for itself — unless the wire it declares requires one
+    /// (`pick_needs_model`, the rule every check reads).
     pub needs_model: bool,
     /// The decide route appended to the base; empty = the wire's own.
     pub path: &'static str,
@@ -466,6 +498,37 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         docs: "https://docs.fireworks.ai/api-reference/post-systemone",
         builtin: false,
     },
+    // OpenAI's own Decisions API: the OpenAI Decisions shape at
+    // `/v1/decisions`. Its reference names one model ("Only `gpt-6-luna` is
+    // supported"), and its `/v1/models` needs a key and marks no decision
+    // model, so the documented id is offered and any other is typed.
+    // DOCS-SOURCED: no decision reply was observed (`sources.rs`). An OpenAI
+    // endpoint on Language models lends its key — by its provider slug with
+    // no base URL of its own, or by a base URL at this origin.
+    DecideProviderMeta {
+        id: "openai",
+        label: "OpenAI",
+        sub: "OpenAI Decisions · documented model",
+        country: "US",
+        hosting: Hosting::Cloud,
+        base: Some("https://api.openai.com"),
+        default_url: None,
+        key: KeyNeed::Required,
+        borrow_slugs: &["openai"],
+        borrow_by_origin: true,
+        wire: WIRE_DECISIONS,
+        needs_wire: false,
+        needs_model: true,
+        path: "/v1/decisions",
+        catalog: None,
+        fallback_models: &["gpt-6-luna"],
+        fallback_source: Some(
+            "https://developers.openai.com/api/reference/resources/decisions/methods/create",
+        ),
+        logo: Some("openai"),
+        docs: "https://developers.openai.com/api/reference/resources/decisions/methods/create",
+        builtin: false,
+    },
     // OpenRouter's decision API. Its PUBLIC catalog lists the decision models
     // (`output_modalities=decisions`), and each row names the routes that
     // serve it in `endpoints`. The route is the entry that names decisions —
@@ -606,6 +669,50 @@ pub const DECIDE_PROVIDERS: &[DecideProviderMeta] = &[
         fallback_source: Some("https://api.typesafe.ai/openapi.json"),
         logo: None,
         docs: "https://api.typesafe.ai/openapi.json",
+        builtin: false,
+    },
+    // Vercel AI Gateway: the OpenAI Decisions shape at `/v1/decisions` ("the
+    // same request and response shapes as the OpenAI Decisions API"), with
+    // any decision model on the gateway answering — Jev among them. Its
+    // PUBLIC `/v1/models` lists every model the gateway routes and marks a
+    // decision model by `type` "evaluation" (what Vercel called decision
+    // models before), each row with the regions it runs in and whether its
+    // providers keep the data (`zdr`) or train on it (`no_training`), carried
+    // as facts. The catalog was observed; a decision reply was not (no key),
+    // so the wire's reader is docs-sourced (`sources.rs`). Language models has
+    // no Vercel provider: a custom endpoint at `https://ai-gateway.vercel.sh/v1`
+    // lends its key here by origin.
+    DecideProviderMeta {
+        id: "vercel",
+        label: "Vercel AI Gateway",
+        sub: "OpenAI Decisions · public decision catalog",
+        country: "per model (its regions)",
+        hosting: Hosting::Cloud,
+        base: Some("https://ai-gateway.vercel.sh"),
+        default_url: None,
+        key: KeyNeed::Required,
+        borrow_slugs: &[],
+        borrow_by_origin: true,
+        wire: WIRE_DECISIONS,
+        needs_wire: false,
+        needs_model: true,
+        path: "/v1/decisions",
+        catalog: Some(CatalogSpec {
+            url: CatalogUrl::Relative("/v1/models"),
+            auth: CatalogAuth::Public,
+            read: CatalogRead::List {
+                container: Container::Data,
+                id_field: Some("id"),
+                filter: Some(CatalogFilter::FieldEq("type", "evaluation")),
+                route_field: None,
+                facts: &["regions", "zdr", "no_training"],
+            },
+            fixture: "tests/fixtures/catalog/vercel-models.json",
+        }),
+        fallback_models: &[],
+        fallback_source: None,
+        logo: None,
+        docs: "https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-decisions",
         builtin: false,
     },
     // LM Studio's local server (0.4 and later). Its `/api/v1/models` lists
@@ -875,6 +982,7 @@ pub fn presets_public() -> Vec<Value> {
                 "primitives": sheet.primitives,
                 "fansOut": sheet.fans_out,
                 "calibration": sheet.calibration,
+                "modelRequired": sheet.model_required,
             })
         })
         .collect()
@@ -1014,6 +1122,14 @@ pub fn host_wire(host: &Host, meta: &DecideProviderMeta) -> Option<&'static str>
     }
     let declared = host.wire.as_deref()?;
     ALL_WIRES.into_iter().find(|w| *w == declared)
+}
+
+/// MUST A PICK ON THIS HOST NAME A MODEL? Its preset says so, or the wire it
+/// speaks does: a custom endpoint declaring OpenAI Decisions takes no pick
+/// without one, since every request on that wire must carry `model`. A pick
+/// that fails this reads "No model is named." and is never sent.
+pub fn pick_needs_model(host: &Host, meta: &DecideProviderMeta) -> bool {
+    meta.needs_model || host_wire(host, meta).is_some_and(|w| sheet(w).model_required)
 }
 
 /// IS THE PORT SWITCHED OFF — no pick at all? That and nothing else.
@@ -1494,9 +1610,15 @@ mod tests {
             .filter(|p| !p.fallback_models.is_empty())
         {
             let cited = p.fallback_source.expect("a page");
+            // The page as a person opens it, committed as the markdown its
+            // site serves for it: `<page>.md`, or `<page>/index.md`.
             let row = crate::sources::SOURCES
                 .iter()
-                .find(|s| s.url == cited || s.url == format!("{cited}.md"))
+                .find(|s| {
+                    s.url == cited
+                        || s.url == format!("{cited}.md")
+                        || s.url == format!("{cited}/index.md")
+                })
                 .unwrap_or_else(|| panic!("{}: {cited} is not committed", p.id));
             let page = crate::sources::tests::fixture_text(row.fixture);
             for id in p.fallback_models {
@@ -1510,14 +1632,15 @@ mod tests {
     }
 
     /// One router preset, as pinned: its hosting, its fixed base or the
-    /// prefill for the operator's URL, its route, its key and borrow rule, its
-    /// catalog (URL, auth, and whether a host's reply was observed), and its
-    /// documented ids.
+    /// prefill for the operator's URL, the wire it speaks and its route, its
+    /// key and borrow rule, its catalog (URL, auth, and whether a host's reply
+    /// was observed), and its documented ids.
     struct Pinned {
         id: &'static str,
         hosting: Hosting,
         base: Option<&'static str>,
         default_url: Option<&'static str>,
+        wire: &'static str,
         path: &'static str,
         key: KeyNeed,
         slugs: &'static [&'static str],
@@ -1527,7 +1650,7 @@ mod tests {
 
     #[test]
     fn every_router_preset_states_its_base_route_borrow_rule_and_catalog() {
-        // EVERY ONE OF THE NINE, field for field. A catalog that is only
+        // EVERY ONE OF THE ELEVEN, field for field. A catalog that is only
         // documented (no host's reply observed) says so: `observed` false.
         let all = [
             Pinned {
@@ -1535,6 +1658,7 @@ mod tests {
                 hosting: Hosting::Cloud,
                 base: Some("https://openrouter.ai"),
                 default_url: None,
+                wire: WIRE_SYSTEMONE,
                 path: "/api/v1/systemone",
                 key: KeyNeed::Required,
                 slugs: &["openrouter"],
@@ -1550,6 +1674,7 @@ mod tests {
                 hosting: Hosting::Cloud,
                 base: Some("https://router.requesty.ai"),
                 default_url: None,
+                wire: WIRE_SYSTEMONE,
                 path: "/v1/systemone",
                 key: KeyNeed::Required,
                 slugs: &[],
@@ -1561,6 +1686,7 @@ mod tests {
                 hosting: Hosting::Cloud,
                 base: Some("https://api.deepinfra.com"),
                 default_url: None,
+                wire: WIRE_SYSTEMONE,
                 path: "/v1/systemone",
                 key: KeyNeed::Required,
                 slugs: &[],
@@ -1572,6 +1698,7 @@ mod tests {
                 hosting: Hosting::Cloud,
                 base: Some("https://api.fireworks.ai/inference"),
                 default_url: None,
+                wire: WIRE_SYSTEMONE,
                 path: "/v1/systemone",
                 key: KeyNeed::Required,
                 slugs: &[],
@@ -1583,6 +1710,7 @@ mod tests {
                 hosting: Hosting::Cloud,
                 base: Some("https://inference.baseten.co"),
                 default_url: None,
+                wire: WIRE_SYSTEMONE,
                 path: "/v1/systemone",
                 key: KeyNeed::Required,
                 slugs: &[],
@@ -1600,6 +1728,9 @@ mod tests {
                 hosting: Hosting::Cloud,
                 base: Some("https://api.perplexity.ai"),
                 default_url: None,
+                // The System One body, on a route named `decisions`: the
+                // wire is the shape, never the path.
+                wire: WIRE_SYSTEMONE,
                 path: "/v1/decisions",
                 key: KeyNeed::Required,
                 slugs: &[],
@@ -1607,10 +1738,35 @@ mod tests {
                 fallback: &["pplx-decider-v1.3", "pplx-decider-flash-v1.3"],
             },
             Pinned {
+                id: "openai",
+                hosting: Hosting::Cloud,
+                base: Some("https://api.openai.com"),
+                default_url: None,
+                wire: WIRE_DECISIONS,
+                path: "/v1/decisions",
+                key: KeyNeed::Required,
+                slugs: &["openai"],
+                catalog: None,
+                fallback: &["gpt-6-luna"],
+            },
+            Pinned {
+                id: "vercel",
+                hosting: Hosting::Cloud,
+                base: Some("https://ai-gateway.vercel.sh"),
+                default_url: None,
+                wire: WIRE_DECISIONS,
+                path: "/v1/decisions",
+                key: KeyNeed::Required,
+                slugs: &[],
+                catalog: Some(("/v1/models", CatalogAuth::Public, true)),
+                fallback: &[],
+            },
+            Pinned {
                 id: "ollama",
                 hosting: Hosting::Inferred,
                 base: None,
                 default_url: Some("http://localhost:11434"),
+                wire: WIRE_SYSTEMONE,
                 path: "/v1/systemone",
                 key: KeyNeed::Optional,
                 slugs: &[],
@@ -1624,6 +1780,7 @@ mod tests {
                 hosting: Hosting::SelfHosted,
                 base: None,
                 default_url: Some("http://localhost:1234"),
+                wire: WIRE_SYSTEMONE,
                 path: "/v1/systemone",
                 key: KeyNeed::Optional,
                 slugs: &[],
@@ -1635,6 +1792,7 @@ mod tests {
                 hosting: Hosting::Inferred,
                 base: None,
                 default_url: Some("http://localhost:8000"),
+                wire: WIRE_SYSTEMONE,
                 path: "/v1/systemone",
                 key: KeyNeed::Optional,
                 slugs: &[],
@@ -1650,7 +1808,7 @@ mod tests {
             assert_eq!(p.default_url, want.default_url, "{}", want.id);
             assert_eq!(p.needs_url(), want.base.is_none(), "{}", want.id);
             assert_eq!(p.path, want.path, "{}", want.id);
-            assert_eq!(p.wire, WIRE_SYSTEMONE, "{}", want.id);
+            assert_eq!(p.wire, want.wire, "{}", want.id);
             assert!(!p.needs_wire && p.needs_model && !p.builtin, "{}", want.id);
             assert_eq!(p.key, want.key, "{}", want.id);
             // Borrowing: the named slugs, and by origin — never a hostname.
@@ -1670,6 +1828,31 @@ mod tests {
             // The admin GET says the same, docs-sourced catalogs included.
             let shown = public.iter().find(|v| v["id"] == want.id).expect("listed");
             assert_eq!(shown["path"], json!(want.path), "{}", want.id);
+            assert_eq!(shown["wire"], json!(want.wire), "{}", want.id);
+            // The sheet is the wire's: what it answers, several per request,
+            // the model's own probabilities.
+            assert_eq!(
+                (
+                    &shown["primitives"],
+                    &shown["fansOut"],
+                    &shown["calibration"]
+                ),
+                (
+                    &json!(["noul", "choice", "score"]),
+                    &json!(true),
+                    &json!("native")
+                ),
+                "{}",
+                want.id
+            );
+            // And whether its wire takes no request without a model — read by
+            // the tab for a custom endpoint declaring that wire.
+            assert_eq!(
+                shown["modelRequired"],
+                json!(want.wire == WIRE_DECISIONS),
+                "{}",
+                want.id
+            );
             assert_eq!(shown["borrows"], json!(true), "{}", want.id);
             assert_eq!(
                 shown["catalog"]["observed"],
@@ -1753,10 +1936,12 @@ mod tests {
                 "baseten",
                 "deepinfra",
                 "fireworks",
+                "openai",
                 "openrouter",
                 "perplexity",
                 "requesty",
                 "typesafe",
+                "vercel",
                 "lmstudio",
                 "ollama",
                 "tei",
@@ -1779,7 +1964,35 @@ mod tests {
         assert!(!sheet(WIRE_PREDICT).fans_out);
         assert_eq!(sheet(WIRE_SYSTEMONE).calibration, "native");
         assert_eq!(sheet(WIRE_CHAT).calibration, "logprobs");
+        // OpenAI Decisions: every primitive, every question in one request,
+        // the model's own probabilities — System One's sheet in another
+        // shape, except that every request on it names a model.
+        assert_eq!(
+            sheet(WIRE_DECISIONS),
+            Sheet {
+                model_required: true,
+                ..sheet(WIRE_SYSTEMONE)
+            }
+        );
+        // The one wire whose docs make `model` required on every request.
+        let required: Vec<&str> = ALL_WIRES
+            .into_iter()
+            .filter(|w| sheet(w).model_required)
+            .collect();
+        assert_eq!(required, vec![WIRE_DECISIONS]);
+        let page =
+            crate::sources::tests::fixture_text("tests/fixtures/docs/openai-decisions-create.txt");
+        assert!(page.contains("- `model: string`\n\n  The model to use."));
         assert_eq!(sheet("grpc"), Sheet::NONE);
+        // Each wire's usual route, and the one a custom host of it posts to.
+        for (w, path) in [
+            (WIRE_SYSTEMONE, "/v1/systemone"),
+            (WIRE_DECISIONS, "/v1/decisions"),
+            (WIRE_PREDICT, "/predict"),
+            (WIRE_CHAT, "/chat/completions"),
+        ] {
+            assert_eq!(wire_path(w), path, "{w}");
+        }
     }
 
     #[test]
@@ -2103,6 +2316,8 @@ mod tests {
         assert_eq!(host_wire(&host, custom), None, "no wire declared");
         host.wire = Some("predict".into());
         assert_eq!(host_wire(&host, custom), Some(WIRE_PREDICT));
+        host.wire = Some("decisions".into());
+        assert_eq!(host_wire(&host, custom), Some(WIRE_DECISIONS));
         host.wire = Some("grpc".into());
         assert_eq!(host_wire(&host, custom), None);
         // A preset that knows its own wire ignores a declared one.
