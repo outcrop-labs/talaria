@@ -16,8 +16,10 @@ import {
   removedLedgers,
   repricedLine,
   settingLabel,
+  showsPricing,
   tokensLine,
   unpricedCount,
+  usableRate,
   type PriceSetting,
   type UnpricedModel,
   type UnpricedOverview,
@@ -207,12 +209,20 @@ describe("a provider's pricing rows", () => {
     ...over,
   })
   const pub = (model: string, variant = '') => ({ model, variant, in: 1, out: 4, source: 'openrouter', fetchedAt: '2026-12-01T00:00:00Z' })
+  // A catalog hit as the oracle stores it: under the ledger's own model id,
+  // model-level, with how it matched and what (registry.rs lists both).
+  const guessed = (model: string, matchedId: string, matchKind = 'alias') => ({
+    ...pub(model),
+    source: 'openrouter.catalog',
+    matchedId,
+    matchKind,
+  })
 
   it('says what each listed model is priced by, in the order the api decides it', () => {
     const rows = pricingRows({
       endpoint: 'zai',
       models: ['glm-4.6', 'glm-4.5', 'glm-air', 'gpt-4o-2024', 'glm-new', 'glm-plain'],
-      published: [pub('glm-4.5'), pub('glm-4.6')],
+      published: [pub('glm-4.5'), pub('glm-4.6'), guessed('gpt-4o-2024', 'openai/gpt-4o')],
       overview: {
         unpriced: [unpriced('glm-new')],
         prices: [setting('glm-4.6', 'included'), setting('glm-air', 'manual')],
@@ -230,6 +240,65 @@ describe("a provider's pricing rows", () => {
     ])
     expect(rows.every((r) => r.listed)).toBe(true)
     expect(rows[0]!.setting).toMatchObject({ mode: 'included', rowsPriced: 3, setBy: 'jon@example.com' })
+    expect(rows[3]).toMatchObject({ closeMatch: 'openai/gpt-4o', published: { matchKind: 'alias' } })
+    expect(rows[1]!.closeMatch).toBeNull()
+  })
+
+  it('ranks a manual rate above a close match and below a match by the model\'s own id, as the api does', () => {
+    const rows = pricingRows({
+      endpoint: 'zai',
+      models: ['gpt-4o-2024', 'llama-v3p1', 'gpt-4o', 'claude-x'],
+      published: [
+        guessed('gpt-4o-2024', 'openai/gpt-4o'),
+        guessed('llama-v3p1', 'meta-llama/llama-3.1', 'segment'),
+        guessed('gpt-4o', 'openai/gpt-4o', 'exact'),
+        { ...pub('claude-x'), matchKind: null },
+      ],
+      overview: {
+        unpriced: [],
+        prices: [setting('gpt-4o-2024', 'manual'), setting('gpt-4o', 'manual', { shadowed: true, rowsPriced: 0 })],
+        // The window lists no fuzzy row for gpt-4o-2024: the manual rate
+        // prices its calls.
+        fuzzy: [{ endpoint: 'zai', model: 'llama-v3p1', matchedId: 'meta-llama/llama-3.1', matchKind: 'segment', generations: 2, tokens: 40, cost: 0.01 }],
+      },
+    })
+    expect(rows.map((r) => [r.model, r.state, r.closeMatch])).toEqual([
+      // The admin's rate overrides the guess, and the row still names it.
+      ['gpt-4o-2024', 'manual', 'openai/gpt-4o'],
+      ['llama-v3p1', 'fuzzy', 'meta-llama/llama-3.1'],
+      // Found by its own id: the published rate wins, the manual one waits.
+      ['gpt-4o', 'published', null],
+      // A provider's own listing records no match kind: exact.
+      ['claude-x', 'published', null],
+    ])
+  })
+
+  it('reads a close match from the registry alone, before the overview answers or with no calls in the window', () => {
+    const [row] = pricingRows({ endpoint: 'zai', models: ['gpt-4o-2024'], published: [guessed('gpt-4o-2024', 'openai/gpt-4o', 'segment')] })
+    expect(row).toMatchObject({ state: 'fuzzy', closeMatch: 'openai/gpt-4o', fuzzy: null })
+  })
+
+  it('skips a published rate the api cannot price with, so a manual rate prices the calls', () => {
+    const unusable = [
+      { ...pub('a'), in: null },
+      { ...pub('b'), out: null },
+      { ...pub('c'), in: -1 },
+    ]
+    for (const p of unusable) expect(usableRate(p), p.model).toBe(false)
+    expect(usableRate(pub('d'))).toBe(true)
+    expect(usableRate({ in: 0, out: 0 })).toBe(true)
+    const rows = pricingRows({
+      endpoint: 'zai',
+      models: ['a', 'b', 'c'],
+      published: unusable,
+      overview: { unpriced: [], prices: [setting('a', 'manual'), setting('b', 'manual')] },
+    })
+    expect(rows.map((r) => [r.model, r.state])).toEqual([
+      ['a', 'manual'],
+      ['b', 'manual'],
+      ['c', 'none'],
+    ])
+    expect(rows.every((r) => r.published === null && r.publishedCount === 1)).toBe(true)
   })
 
   it('calls a model unpriced while the ledger says so, even with a published rate for another variant', () => {
@@ -276,6 +345,30 @@ describe("a provider's pricing rows", () => {
     expect(rows).toEqual([expect.objectContaining({ model: 'glm-4.6', state: 'included', setting: expect.objectContaining({ note: 'Coding Plan' }) })])
     const other = pricingRows({ endpoint: 'zai', models: [], overview: { unpriced: [unpriced('x', 'openai')], prices: [setting('y', 'manual', { endpoint: 'openai' })] } })
     expect(other).toEqual([])
+  })
+
+  it('lists Pricing on every cloud provider, and on a self-hosted one only while cloud history is under its name', () => {
+    const cloud = { name: 'zai', class: 'cloud' as const, adminPrices: [] }
+    const local = { name: 'zai', class: 'local' as const, adminPrices: [] }
+    expect(showsPricing(cloud, undefined)).toBe(true)
+    expect(showsPricing(local, undefined)).toBe(false)
+    expect(showsPricing(local, { unpriced: [], prices: [] })).toBe(false)
+    // Calls booked while it was Cloud stay cloud calls to price.
+    expect(showsPricing(local, { unpriced: [unpriced('glm-4.6')], prices: [] })).toBe(true)
+    expect(showsPricing(local, { unpriced: [], prices: [setting('glm-4.6', 'included')] })).toBe(true)
+    expect(
+      showsPricing(local, {
+        unpriced: [],
+        prices: [],
+        fuzzy: [{ endpoint: 'zai', model: 'm', matchedId: 'x/m', matchKind: 'segment', generations: 1, tokens: 1, cost: 0 }],
+      }),
+    ).toBe(true)
+    // A setting the registry lists counts before the overview answers.
+    expect(
+      showsPricing({ ...local, adminPrices: [{ model: 'm', mode: 'manual', in: 1, out: 2, cacheWrite: null, cacheRead: null, note: null }] }, undefined),
+    ).toBe(true)
+    // Another provider's history, or a row no fix can reach, is not this one's.
+    expect(showsPricing(local, { unpriced: [unpriced('m', 'openai'), unpriced('', 'zai')], prices: [] })).toBe(false)
   })
 
   it('counts the models a fix can reach for the provider row', () => {

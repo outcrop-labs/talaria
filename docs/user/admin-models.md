@@ -34,12 +34,15 @@ used in the last 30 days and have no price says how many, as **N unpriced**.
 - **Available models** — trim the list to what you actually carry; add from the provider's
   live catalog.
 - **Reasoning effort** — declare the levels each model accepts; they're sent verbatim.
-- **Pricing** — cloud only. One row per model, saying what its calls are priced by now:
+- **Pricing** — cloud providers. One row per model, saying what its calls are priced by now:
   *Included*, *Published* (the rate and its source), *Manual*, *Close match*, or why it has no
   price. Each row has the **Included in a plan** switch and the fixes below. Published rates come
   from the provider and are read-only; **Every published price** lists them all, with
   OpenRouter's per-endpoint prices. A model the provider no longer lists still has a row while
-  usage or a setting is booked under the provider's name.
+  usage or a setting is booked under the provider's name. A provider switched from Cloud to
+  Self-hosted keeps a Pricing section while calls it served as Cloud, or a setting, are under its
+  name: those calls keep the class they were booked with, so they still need a price. Its own
+  models are $0 and get no rows, and no lookup can be retried there.
 
 ### When usage has no price
 
@@ -80,7 +83,8 @@ cloud usage** alert update for history as well as new usage. The order is fixed:
    **Included in a plan** off undoes that.
 5. A published price found by a fuzzy match (a stripped date or tag, or a path's last segment).
    The model's row says *Close match* with the entry it was priced as, and the cost page's legend
-   says "priced as … (fuzzy match)". Set a manual rate to override one.
+   says "priced as … (fuzzy match)". Set a manual rate to override one: the row then says
+   *Manual* and names the close match it is used instead of.
 
 Usage booked under a provider that is gone — removed or renamed — or under none can still be
 priced. **Removed providers**, under the provider lists on Language models, shows each such name

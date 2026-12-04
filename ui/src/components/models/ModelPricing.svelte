@@ -69,7 +69,9 @@
     models: readonly string[]
     published?: readonly PublishedPrice[]
     adminPrices?: readonly AdminPrice[]
-    /** A configured cloud provider, which a retried lookup can ask. */
+    /** A configured cloud provider, which a retried lookup can ask. A
+     *  removed provider's usage, and a self-hosted one's cloud history, have
+     *  none. */
     live: boolean
     /** A model whose row to bring into view: the `?model=` of a link. */
     focus?: string | null
@@ -229,7 +231,7 @@
       ...(r.unpriced
         ? [
             {
-              label: busy === r.model ? 'Looking up' : live && canRetry(r.unpriced) ? 'Retry lookup' : 'Retry lookup (no provider to ask)',
+              label: busy === r.model ? 'Looking up' : live && canRetry(r.unpriced) ? 'Retry lookup' : 'Retry lookup (no cloud provider to ask)',
               disabled: !live || !canRetry(r.unpriced) || busy !== null,
               onSelect: () => void retry(r),
             },
@@ -333,10 +335,16 @@
                   {/if}
                 {:else if r.state === 'manual' && r.setting}
                   <p class="tabular-nums">{settingLabel(r.setting)}{#if r.setting.note} · {r.setting.note}{/if}</p>
-                {:else if r.state === 'fuzzy' && r.fuzzy}
+                  {#if r.closeMatch}<p>Used instead of the close match, <span class="font-mono text-xs">{r.closeMatch}</span>.</p>{/if}
+                {:else if r.state === 'fuzzy'}
+                  <!-- From the window's fuzzy row when there are calls, else from
+                       the published rate alone: either names what it matched. -->
                   <p class="tabular-nums">
-                    {sentence(pricedAsLabel(r.fuzzy.matchedId))} · {formatTokens(r.fuzzy.tokens)} tokens in {calls(r.fuzzy.generations)}, last 30 days
+                    {r.closeMatch ? sentence(pricedAsLabel(r.closeMatch)) : 'Priced by a close match'}{#if r.published} · {publishedLabel(r.published)}{/if}
                   </p>
+                  {#if r.fuzzy}
+                    <p class="tabular-nums">{formatTokens(r.fuzzy.tokens)} tokens in {calls(r.fuzzy.generations)}, last 30 days</p>
+                  {/if}
                 {:else}
                   <p>No published price. A call is priced by the provider's own charge when it sends one.</p>
                 {/if}
