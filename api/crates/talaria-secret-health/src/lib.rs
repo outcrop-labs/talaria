@@ -506,6 +506,7 @@ pub async fn secret_health(
         "email_config".to_string(),
         "storage_config".to_string(),
         "rag_rerank_config".to_string(),
+        "decide_config".to_string(),
         "app_db_passwords".to_string(),
         "app_llm_keys".to_string(),
         "agent_web_search".to_string(),
@@ -703,6 +704,13 @@ pub async fn secret_health(
         rows.push(row(f));
     }
 
+    // The decision model's keys: one row per host that holds one of its own
+    // (`keySealed.<host>`), and the single key of a row not yet upgraded from
+    // v1 (`keySealed`). A borrowed key is its endpoint's, listed above.
+    if let Some((val, at)) = settings.get("decide_config") {
+        rows.extend(decide_key_rows(sb, val, *at));
+    }
+
     // One row per vendor key the agent web-search setting holds — the
     // setting keeps a key only for a vendor that is picked.
     let web = settings.get("agent_web_search");
@@ -851,6 +859,62 @@ pub async fn secret_health(
     }
 
     serde_json::json!({ "root": root, "rows": rows, "counts": counts })
+}
+
+/// THE DECISION MODEL'S KEY ROWS, out of its config row as stored. A v2 row
+/// keeps every host's key under the top-level `keySealed`, by host id, and
+/// labels it by the host; a v1 row (or one an older release saved a key into
+/// after a rollback) keeps one key there as a string. An emptied seal — what
+/// clearing writes — is no key and gets no row.
+fn decide_key_rows(
+    sb: &SecretBox,
+    val: &serde_json::Value,
+    at: Option<i64>,
+) -> Vec<serde_json::Value> {
+    let row_of = |id: String, label: String, href: String, cipher: &str| {
+        let mut f = serde_json::Map::new();
+        f.insert("id".into(), id.into());
+        f.insert("group".into(), "platform".into());
+        f.insert("label".into(), label.into());
+        f.insert(
+            "unlocks".into(),
+            "The decision model: Talaria's own yes-or-no, pick-one and how-much questions. Every site falls back to its own path without it".into(),
+        );
+        f.insert("surface".into(), "Models → Decision models".into());
+        f.insert("href".into(), href.into());
+        f.insert("state".into(), state_of(sb, Some(cipher), None).into());
+        f.insert("scope".into(), "instance".into());
+        f.insert("setAt".into(), opt_iso(at));
+        f.insert("clearable".into(), true.into());
+        row(f)
+    };
+    match val.get("keySealed") {
+        Some(serde_json::Value::String(c)) if !c.is_empty() => vec![row_of(
+            "setting:decide_config:keySealed".into(),
+            "Decision model API key".into(),
+            "/models/decision".into(),
+            c,
+        )],
+        Some(serde_json::Value::Object(keys)) => keys
+            .iter()
+            .filter_map(|(host, c)| {
+                let c = c.as_str().filter(|c| !c.is_empty())?;
+                let label = val
+                    .get("hosts")
+                    .and_then(|h| h.get(host))
+                    .and_then(|h| h.get("label"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(host);
+                Some(row_of(
+                    format!("setting:decide_config:keySealed.{host}"),
+                    format!("Decision host key: {label}"),
+                    format!("/models/decision?host={host}"),
+                    c,
+                ))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 // ── Clearing ─────────────────────────────────────────────────────────────────
@@ -1013,29 +1077,9 @@ async fn clear_setting_leaf(pg: &PgPool, key: &str, dotted: &str) -> Result<bool
     let Some((mut value,)) = current else {
         return Ok(false);
     };
-    // Walk to the parent, then null the leaf — '' for strings (several of
-    // these configs read presence), null for everything else.
-    let mut node: &mut serde_json::Value = &mut value;
-    for p in &path[..path.len() - 1] {
-        match node.get_mut(*p) {
-            Some(next) => node = next,
-            None => return Ok(false),
-        }
-    }
-    let leaf = path[path.len() - 1];
-    match node.get(leaf) {
-        None | Some(serde_json::Value::Null) => return Ok(false),
-        Some(serde_json::Value::String(s)) if s.is_empty() => return Ok(false),
-        _ => {}
-    }
-    let Some(obj) = node.as_object_mut() else {
+    if !clear_leaf(&mut value, &path) {
         return Ok(false);
-    };
-    let replacement = match obj.get(leaf) {
-        Some(serde_json::Value::String(_)) => serde_json::Value::String(String::new()),
-        _ => serde_json::Value::Null,
-    };
-    obj.insert(leaf.into(), replacement);
+    }
     sqlx::query("update app_settings set value = $1, updated_at = now() where key = $2")
         .bind(&value)
         .bind(key)
@@ -1043,7 +1087,39 @@ async fn clear_setting_leaf(pg: &PgPool, key: &str, dotted: &str) -> Result<bool
         .await
         .map_err(ClearError::from)?;
     tx.commit().await.map_err(ClearError::from)?;
+    // A key read through the settings serve window (the decision model's)
+    // must not outlive the seal it came from.
+    talaria_gateway::settings::forget_hot(key);
     Ok(true)
+}
+
+/// EMPTY ONE CIPHERTEXT LEAF, pure: walk to `path`'s parent and write `''`
+/// over a non-empty string there (several of these configs read presence, so
+/// the key stays and reads as no secret). Answers whether anything changed.
+///
+/// ONLY A STRING IS A CIPHERTEXT. Every leaf the inventory lists is one; an
+/// id that reaches an object or an array is a stale one — the decision
+/// model's v1 `keySealed`, cleared from a page loaded before a save turned it
+/// into the map of every host's key — and nulling it would delete every key
+/// under it. It changes nothing.
+fn clear_leaf(value: &mut serde_json::Value, path: &[&str]) -> bool {
+    let Some((leaf, parents)) = path.split_last() else {
+        return false;
+    };
+    let mut node: &mut serde_json::Value = value;
+    for p in parents {
+        match node.get_mut(*p) {
+            Some(next) => node = next,
+            None => return false,
+        }
+    }
+    match node.get_mut(*leaf) {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => {
+            s.clear();
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Clear every row the probe reports as unreadable. Re-probes first, so what
@@ -1084,4 +1160,105 @@ pub async fn clear_unreadable(
         }
     }
     (cleared, failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sb() -> SecretBox {
+        SecretBox::from_parts(
+            [7u8; 32],
+            std::collections::HashMap::from([(1u32, [9u8; 32])]),
+            Some(1),
+        )
+    }
+
+    #[test]
+    fn a_leaf_clear_empties_one_ciphertext_and_never_a_map_of_them() {
+        let mut v = json!({"v": 2, "keySealed": {"typesafe": "c1", "lab": "c2"}});
+        // The stale v1 id, against a row a save turned into the map: nothing.
+        assert!(!clear_leaf(&mut v, &["keySealed"]));
+        assert_eq!(v["keySealed"], json!({"typesafe": "c1", "lab": "c2"}));
+        // One host's key: that one, emptied, and the other untouched.
+        assert!(clear_leaf(&mut v, &["keySealed", "typesafe"]));
+        assert_eq!(v["keySealed"], json!({"typesafe": "", "lab": "c2"}));
+        // Already empty, absent, or under a missing parent: no change.
+        assert!(!clear_leaf(&mut v, &["keySealed", "typesafe"]));
+        assert!(!clear_leaf(&mut v, &["keySealed", "gone"]));
+        assert!(!clear_leaf(&mut v, &["nope", "x"]));
+        // A v1 row's one string key clears as before.
+        let mut v1 = json!({"provider": "jev", "keySealed": "c"});
+        assert!(clear_leaf(&mut v1, &["keySealed"]));
+        assert_eq!(v1["keySealed"], json!(""));
+        // Arrays and numbers are not ciphertexts either.
+        let mut odd = json!({"a": [1], "n": 3});
+        assert!(!clear_leaf(&mut odd, &["a"]));
+        assert!(!clear_leaf(&mut odd, &["n"]));
+        assert_eq!(odd, json!({"a": [1], "n": 3}));
+    }
+
+    #[test]
+    fn each_decision_host_key_is_its_own_row_and_links_to_its_host() {
+        let sb = sb();
+        let a = sb.seal("key-a").expect("seals");
+        let b = sb.seal("key-b").expect("seals");
+        let v2 = json!({"v": 2,
+            "hosts": {
+                "typesafe": {"preset": "typesafe", "label": "TypeSafe"},
+                "lab": {"preset": "custom", "label": "Lab box"},
+                "cleared": {"preset": "custom", "label": "Cleared"},
+            },
+            "keySealed": {"typesafe": a, "lab": b, "cleared": ""},
+            "use": null});
+        let rows = decide_key_rows(&sb, &v2, Some(1_000));
+        let got: Vec<(&str, &str, &str, &str)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["id"].as_str().unwrap(),
+                    r["label"].as_str().unwrap(),
+                    r["href"].as_str().unwrap(),
+                    r["state"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "setting:decide_config:keySealed.typesafe",
+                    "Decision host key: TypeSafe",
+                    "/models/decision?host=typesafe",
+                    "ok"
+                ),
+                (
+                    "setting:decide_config:keySealed.lab",
+                    "Decision host key: Lab box",
+                    "/models/decision?host=lab",
+                    "ok"
+                ),
+            ],
+            "an emptied seal is no key and has no row"
+        );
+        for r in &rows {
+            assert_eq!(r["surface"], json!("Models → Decision models"));
+            assert_eq!(r["clearable"], json!(true));
+        }
+        // A row not upgraded from v1 lists its one key until it is.
+        let v1 = json!({"provider": "jev", "model": "jev-latest", "keySealed": a});
+        let rows = decide_key_rows(&sb, &v1, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], json!("setting:decide_config:keySealed"));
+        assert_eq!(rows[0]["label"], json!("Decision model API key"));
+        // No key, no row; a seal that does not open reads unreadable.
+        assert!(decide_key_rows(&sb, &json!({"provider": "off"}), None).is_empty());
+        let broken =
+            json!({"v": 2, "hosts": {"t": {"label": "T"}}, "keySealed": {"t": "v1:not:a:seal"}});
+        assert_eq!(
+            decide_key_rows(&sb, &broken, None)[0]["state"],
+            json!("unreadable")
+        );
+    }
 }

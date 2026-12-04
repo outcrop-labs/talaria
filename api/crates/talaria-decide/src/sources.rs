@@ -38,6 +38,18 @@ pub const SOURCES: &[Source] = &[
         taken: "verbatim — TypeSafe's own OpenAPI document. Its schema `examples` are the documented answers: ScoreAnswer's probabilities {\"0\":0.1,\"1\":0.1,\"2\":0.8} with score 1.7, and ModelMetadataList's catalog keyed by `name`",
     },
     Source {
+        fixture: "tests/fixtures/tei-openapi.json",
+        url: "https://huggingface.github.io/text-embeddings-inference/openapi.json",
+        captured: "2026-12-03",
+        taken: "verbatim — Text Embeddings Inference's own OpenAPI document. GET /info answers its `Info` schema; each property carries its own `example` (model_id thenlper/gte-base) and `ClassifierModel` gives id2label {\"0\": \"LABEL\"}. The document has no whole-reply example, so the tests assemble one from those",
+    },
+    Source {
+        fixture: "tests/fixtures/answers/typesafe-models-403.json",
+        url: "https://api.typesafe.ai/v1/models",
+        captured: "2026-12-03",
+        taken: "verbatim — the body of a GET sent with no key, which TypeSafe answers 403 (application/json)",
+    },
+    Source {
         fixture: "tests/fixtures/catalog/openrouter.json",
         url: "https://openrouter.ai/api/v1/models?output_modalities=decisions",
         captured: "2026-12-03",

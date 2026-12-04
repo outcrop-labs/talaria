@@ -218,6 +218,35 @@ async fn a_well_formed_id_that_names_nothing_is_a_404_and_never_the_database() {
                 Some(cookie.as_str()),
             ),
         ]);
+        // A decision host's id is a slug, not a uuid: a lowercase uuid is a
+        // well-formed one that names no host, and every other spelling is
+        // no slug at all. A miss either way.
+        cases.extend([
+            (
+                "PUT",
+                format!("/api/admin/decide/hosts/{id}"),
+                Some(json!({ "label": "renamed" })),
+                Some(cookie.as_str()),
+            ),
+            (
+                "DELETE",
+                format!("/api/admin/decide/hosts/{id}"),
+                None,
+                Some(cookie.as_str()),
+            ),
+            (
+                "GET",
+                format!("/api/admin/decide/hosts/{id}/models"),
+                None,
+                Some(cookie.as_str()),
+            ),
+            (
+                "POST",
+                format!("/api/admin/decide/hosts/{id}/test"),
+                Some(json!({ "model": "m" })),
+                Some(cookie.as_str()),
+            ),
+        ]);
         for (method, uri, body, cookie) in cases {
             let (status, answer) = call_json(&state, method, &uri, cookie, body).await;
             if status != StatusCode::NOT_FOUND || names_the_database(&answer) {

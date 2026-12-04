@@ -68,7 +68,7 @@ pub fn noul_agrees(answer: &Answer, baseline: &str) -> bool {
 /// can act on it.
 ///
 /// A no-op when the port is off, which is the default — so wiring a site for
-/// shadow costs an unconfigured install one `get_decide_config` read and
+/// shadow costs an unconfigured install one `get_state_hot` read and
 /// nothing else. No request, and no row: a silence is a measurement of a port
 /// that was on (see `Measured`).
 pub fn compare(state: &AppState, cmp: Compare, ask: Ask) {

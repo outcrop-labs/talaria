@@ -20,7 +20,7 @@
   import { showsPricing, useUnpriced } from '@/components/models/pricing'
   import SealedKeyField from '@/components/models/SealedKeyField.svelte'
   import { useModelNames } from '@/components/models/model-names.svelte'
-  import { describeAffected } from './models'
+  import { cascadeMessage } from './models'
 
   // The provider's full surface: models (add/remove with catalog search), pricing,
   // class, privacy routing, and removal.
@@ -71,10 +71,10 @@
   const runCascading = async (op: (force: boolean) => Promise<EndpointOpResult>): Promise<EndpointOpResult> => {
     err = null
     let r = await op(false)
-    if (r.needsForce && r.affected) {
+    if (r.needsForce && (r.affected || r.decide)) {
       const go = await confirm({
         title: 'Still in use',
-        message: `Still used by:\n${describeAffected(r.affected)}\n\nRemove it from those agents too? Each gets a new config version (revertible); running managed agents restart, and a stopped one picks it up when it next starts.`,
+        message: cascadeMessage(r),
         confirmLabel: 'Remove everywhere',
         danger: true,
       })

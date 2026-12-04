@@ -5,11 +5,11 @@
 // protocols, and the only honest record of what they return is a recorded
 // reply with an assertion next to it.
 //
-//   systemone  POST {base}/v1/systemone   state + named questions → named
+//   systemone  POST {host's route}        state + named questions → named
 //              answers. The only wire that answers several questions in one
 //              round trip, and the only one whose probabilities the model
 //              itself was trained to calibrate.
-//   predict    POST {base}/predict        a classification head. One forward
+//   predict    POST {url}/predict         a classification head. One forward
 //              pass per question; a Choice batches its options into one call.
 //              Probabilities are a real softmax, over labels rather than over
 //              our question.
@@ -48,18 +48,17 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
+use talaria_gateway::upstream::deep_merge;
 use talaria_gateway::vault::{SecretVault, seal_content};
 use talaria_retrieval_http::HttpFetch;
 use talaria_state::AppState;
 
-use crate::config::{
-    DecideConfig, DecideProviderMeta, WIRE_CHAT, WIRE_PREDICT, WIRE_SYSTEMONE, configured,
-};
+use crate::config::{WIRE_CHAT, WIRE_PREDICT, WIRE_SYSTEMONE};
+use crate::hosts::Target;
 use crate::{Answer, Ask, Judgment, NoAnswer, Opt, Question};
 
-/// TypeSafe's documented base. Only the `jev` provider uses it; `custom`
-/// speaking the same wire brings its own URL.
-const JEV_BASE: &str = "https://api.typesafe.ai";
+/// The chat wire's `top_logprobs` ceiling where no host documents a lower one.
+pub(crate) const DEFAULT_LOGPROB_CEILING: usize = 20;
 
 /// The single-token alphabet the chat wire offers a Choice. 26 options is well
 /// past what any call site in this repo asks, and a letter is one token in
@@ -77,22 +76,33 @@ type Read = (Answer, bool);
 pub(crate) async fn dispatch(
     state: &AppState,
     http: &HttpFetch,
-    cfg: &DecideConfig,
-    meta: &'static DecideProviderMeta,
+    t: &Target,
     ask: &Ask,
 ) -> Result<BTreeMap<String, Judgment>, NoAnswer> {
-    if !configured(cfg) {
-        return Err(NoAnswer::NotConfigured);
-    }
-    // `configured` already demanded a known wire, so this is belt and braces
-    // rather than a reachable branch.
-    let wire = cfg.wire_of(meta).ok_or(NoAnswer::NotConfigured)?;
+    let wire = t.wire;
     let started = std::time::Instant::now();
-    let (base, key, model) = target(state, cfg, meta).await?;
-    let timeout = cfg.timeout();
-    let url = format!("{}{}", base.trim_end_matches('/'), path_of(wire));
-    // Built, sealed, before anything is sent — see `outbound`.
-    let requests = outbound(wire, model.as_deref(), ask).ok_or(NoAnswer::Unreadable)?;
+    let (url, key, model, timeout) = (&t.url, &t.key, &t.model, t.timeout_ms);
+    // Built, sealed and shaped for this target before anything is sent — see
+    // `outbound` and `outbound_for`.
+    let mut requests = outbound_for(t, ask).ok_or(NoAnswer::Unreadable)?;
+    // AN ENDPOINT-FORM PICK (or a chat host borrowing an endpoint's key at
+    // that endpoint's own base) CALLS ONE OF THE GATEWAY'S OWN ENDPOINTS, and
+    // the gateway already knows which parameters it rejects: the learned
+    // store (`gateway_unsupported_params`) is pre-stripped here exactly as the
+    // relay pre-strips it, and a new rejection is remembered below. A model
+    // that rejects `logprobs` then answers uncalibrated — honest — rather
+    // than 400 on every decision. A borrowing host anywhere else is not that
+    // endpoint (`EndpointCall::at_base`): it neither reads the store nor
+    // teaches it, so another service's 400 never strips a parameter from the
+    // relay's calls.
+    let learned = t.endpoint.as_ref().filter(|ep| ep.at_base);
+    if let (Some(ep), Some(m)) = (learned, model.as_deref()) {
+        for req in requests.iter_mut() {
+            if let Some(obj) = req.body.as_object_mut() {
+                talaria_gateway::params::prestrip_learned(&state.pg, &ep.name, m, obj).await;
+            }
+        }
+    }
 
     // The provider's own account of the request — tokens billed and which
     // model actually answered. A wire that reports nothing leaves it empty
@@ -110,9 +120,21 @@ pub(crate) async fn dispatch(
     // and not a fault. Reported only when nothing else came back.
     let mut declined: Option<String> = None;
     for req in &requests {
-        let reply = match send(http, "POST", &url, Some(&req.body), key.as_deref(), timeout).await {
+        let reply = match send(http, "POST", url, Some(&req.body), key.as_deref(), timeout).await {
             Ok(v) => v,
             Err(e) => {
+                if let (
+                    Some(ep),
+                    Some(m),
+                    NoAnswer::Refused {
+                        status: 400,
+                        message,
+                    },
+                ) = (learned, model.as_deref(), &e)
+                    && let Some(param) = talaria_gateway::params::rejected_param(message)
+                {
+                    talaria_gateway::params::remember_param(&state.pg, &ep.name, m, &param);
+                }
                 refused = refused.or(Some(e));
                 continue;
             }
@@ -189,7 +211,7 @@ pub(crate) async fn dispatch(
                 Judgment {
                     answer,
                     calibrated,
-                    provider: meta.id.to_string(),
+                    provider: t.preset.clone(),
                     model: answered_by.clone(),
                     latency_ms,
                     tokens_in: report.tokens_in,
@@ -199,15 +221,6 @@ pub(crate) async fn dispatch(
             )
         })
         .collect())
-}
-
-/// The route each wire posts to, appended to the endpoint's base.
-fn path_of(wire: &str) -> &'static str {
-    match wire {
-        WIRE_PREDICT => "/predict",
-        WIRE_CHAT => "/chat/completions",
-        _ => "/v1/systemone",
-    }
 }
 
 // ── What leaves this process ─────────────────────────────────────────────────
@@ -256,6 +269,57 @@ pub(crate) fn outbound(wire: &str, model: Option<&str>, ask: &Ask) -> Option<Vec
         ),
         _ => None,
     }
+}
+
+/// EVERY BODY THIS ASK BECOMES FOR THIS TARGET: `outbound`'s bodies, shaped
+/// by what the target is.
+///
+///   chat       the host's documented `top_logprobs` ceiling, on every pick.
+///              An endpoint-form pick, and a chat host that borrows an
+///              endpoint's key, also get that endpoint's request
+///              defaults merged UNDER the body (decide's keys win) with the
+///              relay's own `deep_merge` — so a nested `provider` keeps the
+///              no-train toggle (`data_collection: deny`, the live US pool)
+///              beside anything decide adds — and, on OpenRouter,
+///              `provider.require_parameters`, without which OpenRouter
+///              silently drops a parameter its routed provider does not take
+///              and `logprobs` vanishes with no error. A legacy (v1) pick
+///              sends exactly the bytes it always sent, ceiling aside.
+///   systemone  a host that borrows an OpenRouter endpoint's key carries that
+///              endpoint's `provider` preferences in the request's own
+///              `provider` field, so its no-train toggle reaches decisions
+///              too.
+pub(crate) fn outbound_for(t: &Target, ask: &Ask) -> Option<Vec<Outbound>> {
+    let mut requests = if t.wire == WIRE_CHAT && t.ceiling != DEFAULT_LOGPROB_CEILING {
+        let ask = sealed(ask);
+        ask.questions
+            .iter()
+            .map(|(id, question)| Outbound {
+                question: Some(id.clone()),
+                body: chat_request_capped(t.model.as_deref(), &ask.state, question, t.ceiling),
+            })
+            .collect()
+    } else {
+        outbound(t.wire, t.model.as_deref(), ask)?
+    };
+    for req in requests.iter_mut() {
+        if t.wire == WIRE_CHAT
+            && let Some(ep) = &t.endpoint
+        {
+            let mut body = deep_merge(&ep.defaults, &req.body);
+            if ep.openrouter {
+                body = deep_merge(&body, &json!({"provider": {"require_parameters": true}}));
+            }
+            req.body = body;
+        }
+        if t.wire == WIRE_SYSTEMONE
+            && let Some(prefs) = &t.provider_prefs
+            && let Some(obj) = req.body.as_object_mut()
+        {
+            obj.insert("provider".into(), prefs.clone());
+        }
+    }
+    Some(requests)
 }
 
 /// THE ASK AS IT LEAVES THIS PROCESS. Every string leaf of the state — a
@@ -351,94 +415,6 @@ fn add(a: Option<u32>, b: Option<u32>) -> Option<u32> {
     }
 }
 
-/// Where to send the request, what to authenticate with, and which model to
-/// name — resolved per provider, because the three answers come from three
-/// different places: a documented base, an operator's URL, or an endpoint row
-/// the operator already filled in on /models.
-async fn target(
-    state: &AppState,
-    cfg: &DecideConfig,
-    meta: &'static DecideProviderMeta,
-) -> Result<(String, Option<String>, Option<String>), NoAnswer> {
-    match meta.id {
-        "jev" => Ok((
-            JEV_BASE.to_string(),
-            open_key(state, cfg).await,
-            cfg.model.clone(),
-        )),
-        "tei" | "custom" => Ok((
-            cfg.url.clone().ok_or(NoAnswer::NotConfigured)?,
-            open_key(state, cfg).await,
-            cfg.model.clone(),
-        )),
-        // REUSE THE ENDPOINT, DO NOT RE-ASK FOR ITS KEY. The operator already
-        // registered this model with a sealed key on /models; asking for it a
-        // second time here would be a second copy of the same secret to
-        // rotate.
-        "gateway" => {
-            let ep = gateway_endpoint(state, cfg).await?;
-            let model = gateway_spec(cfg)?.1.to_string();
-            let base = ep
-                .base_url
-                .clone()
-                .or_else(|| {
-                    talaria_gateway::provider::native_base(&ep.provider).map(String::from)
-                })
-                .ok_or_else(|| {
-                    NoAnswer::Unusable(format!(
-                        "The endpoint \"{}\" has no base URL and none is known for the {} provider.",
-                        ep.name, ep.provider
-                    ))
-                })?;
-            let key = talaria_gateway::provider::resolve_endpoint_key(state, &ep).await;
-            Ok((base, key, Some(model)))
-        }
-        _ => Err(NoAnswer::NotConfigured),
-    }
-}
-
-/// `model` on the `gateway` provider is `endpoint:model` or a bare model id —
-/// split once, so a model id containing a colon still resolves by its
-/// endpoint hint.
-fn gateway_spec(cfg: &DecideConfig) -> Result<(Option<&str>, &str), NoAnswer> {
-    let spec = cfg.model.as_deref().ok_or(NoAnswer::NotConfigured)?;
-    Ok(match spec.split_once(':') {
-        Some((ep, m)) => (Some(ep), m),
-        None => (None, spec),
-    })
-}
-
-/// The registered endpoint this config names. Its failure is the one an
-/// operator most needs spelled out: a model id that no registered endpoint
-/// serves looks exactly like a working config until the first call.
-async fn gateway_endpoint(
-    state: &AppState,
-    cfg: &DecideConfig,
-) -> Result<talaria_gateway::registry::LlmEndpoint, NoAnswer> {
-    let (ep_hint, model) = gateway_spec(cfg)?;
-    let eps = talaria_gateway::registry::list_endpoints(&state.pg)
-        .await
-        .map_err(|e| NoAnswer::Unusable(format!("The endpoint list could not be read: {e}")))?;
-    eps.into_iter()
-        .find(|e| match ep_hint {
-            Some(h) => e.id == h || e.name == h || e.provider == h,
-            None => e.models.iter().any(|m| m == model),
-        })
-        .ok_or_else(|| match ep_hint {
-            Some(h) => NoAnswer::Unusable(format!(
-                "No registered endpoint matches \"{h}\". Use the endpoint's name, id or provider."
-            )),
-            None => NoAnswer::Unusable(format!(
-                "No registered endpoint serves \"{model}\". Name one as endpoint:model, or refresh that endpoint's catalog on /models."
-            )),
-        })
-}
-
-async fn open_key(state: &AppState, cfg: &DecideConfig) -> Option<String> {
-    let sealed = cfg.key_sealed.as_deref()?;
-    state.secretbox().await.ok()?.open(sealed).ok()
-}
-
 fn bearer(key: Option<&str>) -> Vec<(String, String)> {
     match key {
         Some(k) => vec![("authorization".into(), format!("Bearer {k}"))],
@@ -475,6 +451,17 @@ async fn send(
         return Err(NoAnswer::Refused { status, message });
     }
     serde_json::from_str(&text).map_err(|_| NoAnswer::Unreadable)
+}
+
+/// A GET of a JSON document — a catalog, TEI's `/info` — through the same
+/// door as every request: the key struck from any refusal it quotes.
+pub(crate) async fn get_json(
+    http: &HttpFetch,
+    url: &str,
+    key: Option<&str>,
+    timeout_ms: u64,
+) -> Result<Value, NoAnswer> {
+    send(http, "GET", url, None, key, timeout_ms).await
 }
 
 /// A 2xx THAT IS A FAILURE IN ITS OWN WORDS.
@@ -526,156 +513,6 @@ pub(crate) fn refusal_in_body(reply: &Value, sent_key: Option<&str>) -> Option<N
             sent_key,
         ),
     })
-}
-
-// ── Asking the endpoint which models it accepts ──────────────────────────────
-
-/// One model an endpoint says it will take in `model`.
-///
-/// WHY THIS IS DETECTED RATHER THAN TYPED. The registry carries each
-/// provider's documented ids as a fallback, and a `<datalist>` offers them —
-/// but a datalist suggests, it does not constrain, and the shortest thing to
-/// type for TypeSafe's Jev is `jev`, which is not a model id. The endpoint
-/// knows the answer; asking it is strictly better than any list we maintain,
-/// and it keeps working when a provider ships a model after we shipped.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelInfo {
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    /// YYYY-MM-DD where the provider publishes it. Useful on a list of
-    /// aliases: it is how you tell which one `-latest` currently points at.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub released: Option<String>,
-}
-
-/// What this configuration's endpoint says it accepts.
-///
-/// Per wire, and the differences are not cosmetic:
-///
-///   systemone  `GET {base}/v1/models` → `{"models":[{name,description,
-///              release_date}]}`. Those field names are TypeSafe's own, from
-///              its OpenAPI document — NOT the OpenAI convention, so a reader
-///              that looked for `data[].id` would have found an empty list and
-///              reported "no models" against a working endpoint.
-///   chat       `GET {base}/models` → the OpenAI catalog shape, with the same
-///              three containers `talaria_gateway` already tolerates in the
-///              field (`data`, `models`, or a bare array — Together returns
-///              the last one).
-///   predict    nothing is asked. A classifier sidecar serves the single model
-///              it was started with and `needs_model` is false for it, so
-///              there is no field to fill and nothing to detect; inventing a
-///              `/info` read we have never seen a reply from would be exactly
-///              the guess this function exists to replace.
-///
-/// And the `gateway` provider is answered WITHOUT A REQUEST: the operator
-/// already registered that endpoint and refreshed its catalog on /models, so
-/// that row IS the detection. Asking the endpoint again would be a second
-/// source of truth for one answer, and the two would disagree the first time a
-/// refresh failed.
-pub(crate) async fn list_models(
-    state: &AppState,
-    http: &HttpFetch,
-    cfg: &DecideConfig,
-    meta: &'static DecideProviderMeta,
-) -> Result<Vec<ModelInfo>, NoAnswer> {
-    if !configured(cfg) {
-        return Err(NoAnswer::NotConfigured);
-    }
-    if meta.id == "gateway" {
-        let ep = gateway_endpoint(state, cfg).await?;
-        return Ok(ep
-            .models
-            .iter()
-            .map(|m| ModelInfo {
-                // Spelled the way the config field wants it, so the panel can
-                // offer the value verbatim instead of the operator having to
-                // know the convention.
-                name: format!("{}:{}", ep.name, m),
-                description: None,
-                released: None,
-            })
-            .collect());
-    }
-    let wire = cfg.wire_of(meta).ok_or(NoAnswer::NotConfigured)?;
-    if wire == WIRE_PREDICT {
-        return Err(NoAnswer::Unusable(
-            "This endpoint serves one model, chosen when it was started — there is no model id to detect or to set.".into(),
-        ));
-    }
-    let (base, key, _) = target(state, cfg, meta).await?;
-    let base = base.trim_end_matches('/');
-    let url = match wire {
-        WIRE_SYSTEMONE => format!("{base}/v1/models"),
-        WIRE_CHAT => format!("{base}/models"),
-        _ => return Err(NoAnswer::NotConfigured),
-    };
-    let reply = send(http, "GET", &url, None, key.as_deref(), cfg.timeout()).await?;
-    let models = read_models(&reply);
-    if models.is_empty() {
-        return Err(NoAnswer::Unreadable);
-    }
-    Ok(models)
-}
-
-/// Read a model catalog out of whatever of the known shapes came back. One
-/// reader for both wires on purpose: the container (`models`, `data`, or the
-/// bare array) and the name key (`id` or `name`) vary independently across the
-/// services this port is pointed at, and a reader per vendor is how the two
-/// come to disagree.
-///
-/// `id` BEFORE `name`, because where a catalog carries both, `name` is a
-/// DISPLAY name. OpenRouter's decision catalog lists `typesafe/jev-1.14` as
-/// `{"id":"typesafe/jev-1.14","name":"TypeSafe: Jev 1.14"}`, and a request
-/// naming "TypeSafe: Jev 1.14" is refused. TypeSafe's own catalog has only
-/// `name`, which is its request id — so it still reads.
-fn read_models(v: &Value) -> Vec<ModelInfo> {
-    let rows: &[Value] = match v {
-        Value::Array(a) => a,
-        Value::Object(o) => match o
-            .get("models")
-            .or_else(|| o.get("data"))
-            .and_then(Value::as_array)
-        {
-            Some(a) => a,
-            None => return Vec::new(),
-        },
-        _ => return Vec::new(),
-    };
-    let mut out: Vec<ModelInfo> = Vec::new();
-    for row in rows {
-        // A bare list of strings is a legitimate answer and the simplest thing
-        // a custom endpoint is likely to return.
-        let name = match row {
-            Value::String(s) => s.trim().to_string(),
-            Value::Object(_) => row
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.trim().is_empty())
-                .or_else(|| row.get("name").and_then(Value::as_str))
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
-            _ => String::new(),
-        };
-        if name.is_empty() || out.iter().any(|m| m.name == name) {
-            continue;
-        }
-        let text = |k: &str| {
-            row.get(k)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        };
-        out.push(ModelInfo {
-            name,
-            description: text("description"),
-            released: text("release_date").or_else(|| text("created_at")),
-        });
-    }
-    out
 }
 
 // ── What the reply says about itself ─────────────────────────────────────────
@@ -1010,6 +847,20 @@ pub(crate) fn predict_request(state: &Value, question: &Question) -> Option<Valu
     Some(json!({"inputs": pairs, "truncate": true}))
 }
 
+/// The labels `predict_yes` reads as yes, and as no — lowercased.
+pub(crate) const YES_LABELS: [&str; 5] = ["entailment", "yes", "true", "label_1", "positive"];
+pub(crate) const NO_LABELS: [&str; 5] = ["contradiction", "no", "false", "label_0", "negative"];
+
+/// WILL THE PREDICT WIRE READ THIS HEAD'S ANSWERS? Only a head with a label
+/// it reads as yes: a sentiment or topic classifier answers labels like
+/// `admiration` or `sports`, and every question asked of it would come back
+/// unreadable. Read off TEI's `/info` before anyone picks it.
+pub(crate) fn reads_labels(labels: &[String]) -> bool {
+    labels
+        .iter()
+        .any(|l| YES_LABELS.contains(&l.trim().to_lowercase().as_str()))
+}
+
 /// p(yes) out of one classification head's label set.
 ///
 /// THREE LABEL VOCABULARIES, because that is what is actually deployed: an NLI
@@ -1025,8 +876,8 @@ fn predict_yes(labels: &[(String, f64)]) -> Option<f64> {
             .find(|(l, _)| names.contains(&l.trim().to_lowercase().as_str()))
             .map(|(_, s)| *s)
     };
-    let yes = find(&["entailment", "yes", "true", "label_1", "positive"]);
-    let no = find(&["contradiction", "no", "false", "label_0", "negative"]);
+    let yes = find(&YES_LABELS);
+    let no = find(&NO_LABELS);
     match (yes, no) {
         (Some(y), Some(n)) => normalize(&[y, n]).map(|ps| ps[0]),
         // A single-label head reports only the positive score; it is already a
@@ -1123,6 +974,16 @@ fn chat_alphabet(question: &Question) -> Vec<(String, String)> {
 }
 
 pub(crate) fn chat_request(model: Option<&str>, state: &Value, question: &Question) -> Value {
+    chat_request_capped(model, state, question, DEFAULT_LOGPROB_CEILING)
+}
+
+/// `chat_request` under a host's documented `top_logprobs` ceiling.
+pub(crate) fn chat_request_capped(
+    model: Option<&str>,
+    state: &Value,
+    question: &Question,
+    ceiling: usize,
+) -> Value {
     let alphabet = chat_alphabet(question);
     let instructions = match question {
         Question::Noul { instructions, .. }
@@ -1154,8 +1015,8 @@ pub(crate) fn chat_request(model: Option<&str>, state: &Value, question: &Questi
         "max_tokens": 4,
         "logprobs": true,
         // Enough of the distribution to cover every token we offered, within
-        // the ceiling providers commonly impose.
-        "top_logprobs": 20usize.min(tokens.len().max(2) * 2),
+        // the ceiling the host documents.
+        "top_logprobs": ceiling.min(tokens.len().max(2) * 2),
         "stream": false,
     });
     if let Some(m) = model {
@@ -1824,100 +1685,36 @@ mod tests {
         assert_eq!(message, "rejected Bearer [redacted key]");
     }
 
+    #[tokio::test]
+    async fn typesafes_own_refusal_is_quoted_word_for_word() {
+        // The body TypeSafe answers a request with no key, captured: its
+        // `detail.message` is the whole refusal, and nothing of ours replaces
+        // it.
+        let body = fixture("tests/fixtures/answers/typesafe-models-403.json").to_string();
+        let http: HttpFetch = std::sync::Arc::new(
+            move |_m: &str, _u: &str, _b: Option<&Value>, _h: &[(&str, &str)], _t: u64| {
+                let body = body.clone();
+                Box::pin(async move { Ok::<(u16, String), String>((403, body)) })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<(u16, String), String>> + Send>,
+                    >
+            },
+        );
+        let got = get_json(&http, "https://api.typesafe.ai/v1/models", None, 1_000).await;
+        assert_eq!(
+            got,
+            Err(NoAnswer::Refused {
+                status: 403,
+                message: "Must supply an API key! Check your request and try again.".into(),
+            })
+        );
+    }
+
     #[test]
     fn the_state_flattens_to_text_for_the_wires_that_take_one_string() {
         assert_eq!(state_text(&json!("plain")), "plain");
         assert_eq!(state_text(&json!(["a", "b"])), "a\nb");
         assert!(state_text(&json!({"k": "v"})).contains("\"k\""));
-    }
-
-    // ── The catalog ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn the_systemone_catalog_is_read_by_typesafes_own_field_names_not_openais() {
-        // `ModelMetadataList`'s own example, out of TypeSafe's OpenAPI
-        // document. `models[].name`, NOT `data[].id`: a reader written to the
-        // OpenAI convention alone finds nothing here and reports "no models"
-        // against an endpoint that works.
-        let doc = fixture("tests/fixtures/typesafe-openapi.json");
-        let list = &doc["components"]["schemas"]["ModelMetadataList"]["properties"]["models"]["examples"]
-            [0];
-        assert!(list.is_array(), "the documented example is where it was");
-        let got = read_models(&json!({ "models": list }));
-        assert_eq!(
-            got,
-            vec![ModelInfo {
-                name: "jev-latest".into(),
-                description: Some("General-purpose system one model.".into()),
-                released: Some("2026-09-15".into()),
-            }]
-        );
-    }
-
-    #[test]
-    fn a_catalog_id_is_the_request_id_and_a_display_name_never_stands_in_for_it() {
-        // OpenRouter's public decision catalog, verbatim. Every row carries
-        // BOTH an `id` (what a request must name) and a `name` (what a person
-        // reads). Reading `name` first offered "TypeSafe: Jev 1.14" as a
-        // model id, which no request accepts.
-        let catalog = fixture("tests/fixtures/catalog/openrouter.json");
-        let rows = catalog["data"].as_array().expect("a data array");
-        let got = read_models(&catalog);
-        // EVERY ROW, not a sample: each reads as its own id.
-        assert_eq!(got.len(), rows.len());
-        for (m, row) in got.iter().zip(rows) {
-            assert_eq!(Some(m.name.as_str()), row["id"].as_str());
-            assert_ne!(Some(m.name.as_str()), row["name"].as_str());
-        }
-        let jev = got
-            .iter()
-            .find(|m| m.name == "typesafe/jev-1.14")
-            .expect("Jev 1.14 is in the captured catalog");
-        assert!(jev.description.is_some(), "its description rides along");
-        assert!(!got.iter().any(|m| m.name == "TypeSafe: Jev 1.14"));
-        // A blank id is no id: the name is the next best thing, as before.
-        let fallback = read_models(&json!({"data": [{"id": "  ", "name": "only-a-name"}]}));
-        assert_eq!(fallback[0].name, "only-a-name");
-    }
-
-    #[test]
-    fn the_chat_catalog_is_read_in_all_three_containers_the_gateway_already_meets() {
-        // `data` — OpenAI, and every compatible endpoint.
-        let openai = read_models(&json!({"data": [{"id": "gpt-4o-mini", "object": "model"}]}));
-        assert_eq!(openai.len(), 1);
-        assert_eq!(openai[0].name, "gpt-4o-mini");
-        assert_eq!(openai[0].description, None, "it publishes none");
-
-        // A bare array of objects — Together's shape, which
-        // talaria_gateway::provider already tolerates for the same reason.
-        let together = read_models(&json!([{"id": "a/b-7b"}, {"id": "a/c-13b"}]));
-        assert_eq!(
-            together.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
-            vec!["a/b-7b", "a/c-13b"]
-        );
-
-        // A bare array of strings — the simplest thing a custom endpoint is
-        // likely to return, and no reason to refuse it.
-        let plain = read_models(&json!(["one", "two"]));
-        assert_eq!(plain.len(), 2);
-        assert_eq!(plain[1].name, "two");
-    }
-
-    #[test]
-    fn a_catalog_with_nothing_usable_in_it_reads_as_empty_rather_than_as_blank_rows() {
-        // Empty reads become `Unreadable` one frame up, which is the honest
-        // answer: the call succeeded and told us nothing we can put in a
-        // field. A blank row in a model picker is worse than no picker.
-        assert!(read_models(&json!({"data": []})).is_empty());
-        assert!(read_models(&json!({"object": "list"})).is_empty());
-        assert!(read_models(&json!("models")).is_empty());
-        assert!(read_models(&json!({"models": [{"id": "   "}, {}, 7]})).is_empty());
-        // Duplicates collapse, first spelling wins — a catalog that lists an
-        // alias twice must not offer it twice.
-        let dup =
-            read_models(&json!({"models": [{"name": "x", "description": "first"}, {"name": "x"}]}));
-        assert_eq!(dup.len(), 1);
-        assert_eq!(dup[0].description, Some("first".into()));
     }
 
     // ── What hosts actually send ─────────────────────────────────────────────
@@ -2472,6 +2269,150 @@ mod tests {
         assert_eq!(sealed(&plain).questions, plain.questions);
     }
 
+    fn target(wire: &'static str, url: &str) -> Target {
+        Target {
+            host: "h".into(),
+            preset: "custom".into(),
+            label: "H".into(),
+            wire,
+            url: url.into(),
+            key: None,
+            model: Some("m".into()),
+            timeout_ms: 4_000,
+            ceiling: crate::hosts::logprob_ceiling(url),
+            endpoint: None,
+            provider_prefs: None,
+        }
+    }
+
+    #[test]
+    fn a_legacy_built_in_pick_sends_todays_exact_body() {
+        // PINNED BYTE FOR BYTE. A v1 `gateway` row (`endpoint:model`, no
+        // endpoint id) gets none of the endpoint form's extras: the body is the
+        // one this wire has always sent, key order included.
+        let t = target(WIRE_CHAT, "https://api.openai.com/v1/chat/completions");
+        let ask = Ask::new(json!("the deploy is failing")).q("q", Question::noul("is this urgent"));
+        let sent = outbound_for(&t, &ask).expect("a body");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].body.to_string(),
+            r#"{"messages":[{"role":"system","content":"You answer a single question about the material below with exactly one token and nothing else.\nTHE QUESTION: is this urgent\nANSWER WITH EXACTLY ONE OF: YES NO\nYES = the condition holds\nNO = it does not\nReply with that one token only. No punctuation, no explanation, no quotes."},{"role":"user","content":"the deploy is failing"}],"temperature":0,"max_tokens":4,"logprobs":true,"top_logprobs":4,"stream":false,"model":"m"}"#
+        );
+        // The same ask through `outbound` — the bytes `decide` built before
+        // hosts existed.
+        assert_eq!(
+            sent[0].body,
+            outbound(WIRE_CHAT, Some("m"), &ask).expect("a body")[0].body
+        );
+    }
+
+    #[test]
+    fn top_logprobs_never_exceeds_the_hosts_documented_ceiling() {
+        let ten: Vec<String> = (0..10).map(|i| format!("level {i}")).collect();
+        let ask = Ask::new(json!("x"))
+            .q("c", Question::choice("which team", opts()))
+            .q("s", Question::score("how much", ten));
+        let asked = |url: &str| -> Vec<u64> {
+            outbound_for(&target(WIRE_CHAT, url), &ask)
+                .expect("bodies")
+                .iter()
+                .map(|r| r.body["top_logprobs"].as_u64().expect("a number"))
+                .collect()
+        };
+        // Three options ask 6 and ten levels 20; Hugging Face's router and
+        // Fireworks document 5.
+        assert_eq!(
+            asked("https://openrouter.ai/api/v1/chat/completions"),
+            vec![6, 20]
+        );
+        assert_eq!(
+            asked("https://router.huggingface.co/v1/chat/completions"),
+            vec![5, 5]
+        );
+        assert_eq!(
+            asked("https://api.fireworks.ai/inference/v1/chat/completions"),
+            vec![5, 5]
+        );
+    }
+
+    #[test]
+    fn require_parameters_and_request_defaults_ride_only_the_endpoint_form() {
+        let ask = Ask::new(json!("x")).q("q", Question::noul("is this urgent"));
+        // The endpoint's defaults as the no-train toggle writes them, the live
+        // US pool injected, and a default decide overrides.
+        let defaults = json!({
+            "provider": {"data_collection": "deny", "allow_fallbacks": true, "only": ["us-a", "us-b"]},
+            "temperature": 0.7,
+            "transforms": ["middle-out"],
+        });
+        let mut t = target(WIRE_CHAT, "https://openrouter.ai/api/v1/chat/completions");
+        t.endpoint = Some(crate::hosts::EndpointCall {
+            name: "openrouter".into(),
+            defaults: defaults.clone(),
+            openrouter: true,
+            at_base: true,
+        });
+        let body = &outbound_for(&t, &ask).expect("a body")[0].body;
+        // THE NO-TRAIN RULE SURVIVES the require_parameters merge, key for key.
+        assert_eq!(
+            body["provider"],
+            json!({"data_collection": "deny", "allow_fallbacks": true, "only": ["us-a", "us-b"], "require_parameters": true})
+        );
+        assert_eq!(body["transforms"], json!(["middle-out"]));
+        // Decide's own keys win: a decision is asked at temperature 0.
+        assert_eq!(body["temperature"], json!(0));
+        assert_eq!(body["logprobs"], json!(true));
+        // Not OpenRouter: the defaults, and no require_parameters.
+        t.endpoint = Some(crate::hosts::EndpointCall {
+            name: "ollama".into(),
+            defaults: json!({"provider": {"data_collection": "deny"}}),
+            openrouter: false,
+            at_base: true,
+        });
+        let body = &outbound_for(&t, &ask).expect("a body")[0].body;
+        assert_eq!(body["provider"], json!({"data_collection": "deny"}));
+        // The legacy form: none of it.
+        t.endpoint = None;
+        let body = &outbound_for(&t, &ask).expect("a body")[0].body;
+        assert!(body.get("provider").is_none());
+        assert!(body.get("transforms").is_none());
+    }
+
+    #[test]
+    fn a_system_one_request_through_a_borrowed_openrouter_key_carries_its_no_train_preferences() {
+        let ask = Ask::new(json!("x")).q("q", Question::noul("is this urgent"));
+        let mut t = target(WIRE_SYSTEMONE, "https://openrouter.ai/api/alpha/decisions");
+        let plain = &outbound_for(&t, &ask).expect("a body")[0].body;
+        assert!(
+            plain.get("provider").is_none(),
+            "nothing borrowed, nothing added"
+        );
+        t.provider_prefs = Some(json!({"data_collection": "deny", "only": ["us-a"]}));
+        let body = &outbound_for(&t, &ask).expect("a body")[0].body;
+        assert_eq!(
+            body["provider"],
+            json!({"data_collection": "deny", "only": ["us-a"]})
+        );
+        assert_eq!(
+            body["questions"], plain["questions"],
+            "the question is untouched"
+        );
+    }
+
+    #[test]
+    fn a_head_is_readable_only_when_it_answers_a_label_read_as_yes() {
+        let labels = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(reads_labels(&labels(&[
+            "ENTAILMENT",
+            "neutral",
+            "contradiction"
+        ])));
+        assert!(reads_labels(&labels(&["LABEL_0", "LABEL_1"])));
+        // TEI's own documented example head, and a topic classifier.
+        assert!(!reads_labels(&labels(&["LABEL"])));
+        assert!(!reads_labels(&labels(&["sports", "politics"])));
+    }
+
     #[test]
     fn each_wire_becomes_the_requests_its_sheet_says_it_makes() {
         let ask = Ask::new(json!("x"))
@@ -2497,8 +2438,8 @@ mod tests {
         let scored = Ask::new(json!("x")).q("s", score(&["a", "b"]));
         assert_eq!(outbound(WIRE_PREDICT, None, &scored), None);
         // And the routes they post to.
-        assert_eq!(path_of(WIRE_SYSTEMONE), "/v1/systemone");
-        assert_eq!(path_of(WIRE_PREDICT), "/predict");
-        assert_eq!(path_of(WIRE_CHAT), "/chat/completions");
+        assert_eq!(crate::config::wire_path(WIRE_SYSTEMONE), "/v1/systemone");
+        assert_eq!(crate::config::wire_path(WIRE_PREDICT), "/predict");
+        assert_eq!(crate::config::wire_path(WIRE_CHAT), "/chat/completions");
     }
 }

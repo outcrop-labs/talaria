@@ -328,6 +328,10 @@ async fn an_off_port_records_nothing_and_a_chosen_but_broken_one_records_its_sil
         .execute(&pg)
         .await
         .expect("the config row goes");
+    // The port reads its row through the settings serve window, and a raw
+    // delete does not drop it: without this the absent case would read the
+    // off row still in the window.
+    talaria_settings::forget_hot("decide_config");
     let absent_run = run("absent");
     let _ = enough(absent_run.clone()).await;
     let absent_enough = rows_for(&pg, talaria_decide::enough::SITE, &absent_run).await;
