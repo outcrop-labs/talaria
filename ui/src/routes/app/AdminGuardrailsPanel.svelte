@@ -21,7 +21,9 @@
     config: { mode: string; checks: Record<string, boolean>; minConfidence: number; policedHosts: string[]; coach: boolean }
     stats: { total: number; byCheck: Record<string, number> }
     findings: Array<{ id: string; caller: string; model: string; check: string; severity: string; confidence: number; message: string; snippet: string; createdAt: string }>
-    rules: Array<{ id: string; label: string; severity: string; defaultOn: boolean }>
+    /** `semantic`: the decision model judges the rule rather than a pattern
+     *  matching it — its row links to that model's tab. */
+    rules: Array<{ id: string; label: string; severity: string; defaultOn: boolean; semantic?: boolean }>
   }
 
   // Confab guardrail — a structural check on model output at the gateway. Observe
@@ -78,6 +80,13 @@
   }
 </script>
 
+<!-- A judged rule's row says who judges it. The model and its census
+     ("Semantic guardrails") live on Models › Decision models, the toggle stays
+     here, and the census row names this section in turn. -->
+{#snippet judgedHint()}
+  Judged by the decision model · <a href="/models/decision?site=guard-semantic" class="text-accent hover:underline">Models › Decision models</a>
+{/snippet}
+
 <SettingsSection
   title="Guardrails"
   description="Checks every model reply for made-up tool results, invented links and leaked secrets."
@@ -128,7 +137,7 @@
         </SettingsHeaderRow>
         {#each rules as c (c.id)}
           {@const r = ruleParts(c.label)}
-          <SettingsRow saved={autosave.saved(c.id)} class="min-h-11 py-1.5">
+          <SettingsRow saved={autosave.saved(c.id)} hint={c.semantic ? judgedHint : undefined} class="min-h-11 py-1.5">
             {#snippet label()}<span class="text-[13px]">{r.name}</span>{/snippet}
             <span class="{CATCHES} {cell} text-muted" title={r.catches}>{r.catches}</span>
             <span class={cn(NUM, cell, 'tabular-nums', d.stats.byCheck[c.id] ? 'text-fg' : 'text-muted')}>

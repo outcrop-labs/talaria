@@ -106,7 +106,10 @@ code has to read back. It is off until you choose one, and Talaria recommends no
   asked the same question with nobody listening, so you can turn one on when its agreement says
   so. **Details** opens a decision with its recent cases, and
   `/models/decision?site=<id>` links straight to one: a channel's settings link to
-  **Unprompted agent replies** this way.
+  **Unprompted agent replies** this way, and Guardrails' judged checks to **Semantic
+  guardrails**. Two decisions are switched where they act instead: Semantic guardrails by those
+  checks' own switches on **Agent policy → Oversight → Guardrails**, and retrieval reranking on
+  the reranker picker on **Agent policy → Knowledge search**.
 
 The decision model used to lead **Agent policy → Oversight** (`/admin/agents`), which says where
 it went for one release.

@@ -286,7 +286,7 @@ Three panels in the Admin area's **Agents** tab govern every agent at once:
 | Panel | Controls |
 | :--- | :--- |
 | **QA judge** | Run the judge on quality review, **Enforcing** or **Advisory**; each board can override (enforcing / advisory / off), and boards on "inherit" follow this stance |
-| **Confab guard** | Mode — `Off` / `Observe` / `Annotate` / `Strict` — plus minimum confidence, coaching agents from findings, and the findings feed |
+| **Confab guard** | Mode — `Off` / `Observe` / `Annotate` / `Strict` — plus minimum confidence, coaching agents from findings, the findings feed, and a switch per check. A check marked **Judged by the decision model** (Implied completion) is answered by the model on **Models → Decision models**, which the mark links to |
 | **Proactive outreach** | Periodic check-ins (every N minutes), a DM cap per day, and which agents are proactive |
 
 One more lives under **Admin → Security → Agent toolsets**: the org-wide toolset floor. It is
