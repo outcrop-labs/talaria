@@ -109,6 +109,10 @@ pub enum JobName {
     UpdateReconcile,
     BlurbRewrite,
     McpPkgReconcile,
+    /// Installed package servers checked for newer releases (talaria-mcp
+    /// `upkeep`): the admins told once per release, and the servers set to
+    /// update automatically updated. Every six hours, leased.
+    McpUpkeepCheck,
     AgentResourceSample,
     WorkbenchJobSweep,
     WorkbenchQueueSweep,
@@ -163,6 +167,7 @@ impl JobName {
             JobName::UpdateReconcile => "update-reconcile",
             JobName::BlurbRewrite => "blurb-rewrite",
             JobName::McpPkgReconcile => "mcp-pkg-reconcile",
+            JobName::McpUpkeepCheck => "mcp-upkeep-check",
             JobName::AgentResourceSample => "agent-resource-sample",
             JobName::WorkbenchJobSweep => "workbench-job-sweep",
             JobName::WorkbenchQueueSweep => "workbench-queue-sweep",

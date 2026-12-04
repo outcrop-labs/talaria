@@ -444,6 +444,8 @@ talaria-mcp-probe = { path = "crates/talaria-mcp-probe" }
 
 talaria-mcp-service = { path = "crates/talaria-mcp-service" }
 
+talaria-mcp-source = { path = "crates/talaria-mcp-source" }
+
 talaria-me = { path = "crates/talaria-me" }
 
 talaria-mentions = { path = "crates/talaria-mentions" }

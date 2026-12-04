@@ -1043,6 +1043,11 @@ pub async fn delete_mcp_server(pg: &PgPool, id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if let Some((name,)) = pkg_row {
         crate::pkg::stop_pkg(&name).await;
+        // Its images go with it (the sweep keeps what another row still
+        // names, and anything built within the hour — the next pass takes
+        // those).
+        let pg = pg.clone();
+        tokio::spawn(async move { crate::pkg::gc_images(&pg).await });
     }
     Ok(())
 }
@@ -1694,7 +1699,7 @@ pub async fn refresh_mcp_tools(
     }
     if let Some(spec) = server.package.as_ref().and_then(crate::pkg::PkgSpec::of) {
         if spec.transport == "http" {
-            let url = crate::pkg::ensure_http(sb, &server, &spec).await?;
+            let url = crate::pkg::ensure_http(pg, sb, &server, &spec).await?;
             server = McpServer { url, ..server };
         } else {
             let init = crate::pkg::pkg_call(

@@ -33,6 +33,34 @@ describe('serverStatus', () => {
     expect(serverStatus(row({ package: {}, pkgStatus: 'error' })).tone).toBe('danger')
   })
 
+  it('a repository build reads as building, and its failure says why', () => {
+    expect(serverStatus(row({ package: {}, pkgStatus: 'building' }))).toMatchObject({ kind: 'building', label: 'Building', tone: 'muted' })
+    expect(serverStatus(row({ enabled: false, package: {}, pkgStatus: 'building' })).kind).toBe('disabled')
+    const why = 'docker build failed: npm ERR! missing script: build'
+    expect(serverStatus(row({ package: { pull: { state: 'error', error: why } }, pkgStatus: 'error' })).detail).toBe(why)
+    // The build's own failure outranks an older discovery verdict, which
+    // says nothing about why the image is missing.
+    expect(serverStatus(row({ package: { pull: { error: why } }, pkgStatus: 'error', probe: { state: 'ok', detail: '3 tool(s)', at: '' } })).detail).toBe(why)
+    // With no build error stored, discovery's words are all there is.
+    expect(serverStatus(row({ package: { pull: {} }, pkgStatus: 'error', probe: { state: 'error', detail: 'exited', at: '' } })).detail).toBe('exited')
+  })
+
+  it('an update, rebuild or roll back in flight reads first after the admin’s own switch', () => {
+    const run = { kind: 'update' as const, phase: 'preparing' as const, target: 'main@def5678', startedAt: 1 }
+    expect(serverStatus(row({ package: {}, pkgStatus: 'ready', upkeep: { run }, tools: [{ name: 'x' }] }))).toMatchObject({
+      kind: 'updating',
+      label: 'Updating',
+      tone: 'muted',
+      detail: 'Getting main@def5678 ready. The current version keeps serving until it is.',
+    })
+    expect(serverStatus(row({ package: {}, pkgStatus: 'building', upkeep: { run: { ...run, kind: 'rebuild' } } })).label).toBe('Rebuilding')
+    expect(serverStatus(row({ package: {}, upkeep: { run: { ...run, kind: 'rollback', phase: 'verifying' } } })).label).toBe('Rolling back')
+    expect(serverStatus(row({ enabled: false, package: {}, upkeep: { run } })).kind).toBe('disabled')
+    // A finished run leaves the ordinary verdict.
+    expect(serverStatus(row({ package: {}, pkgStatus: 'ready', upkeep: { run: { ...run, phase: 'done' } }, tools: [{ name: 'x' }] })).kind).toBe('ready')
+    expect(serverStatus(row({ package: {}, pkgStatus: 'ready', upkeep: { run: { ...run, phase: 'failed', rolledBack: true } }, tools: [{ name: 'x' }] })).kind).toBe('ready')
+  })
+
   it('an app server whose app cannot serve says so, after the admin’s own switch', () => {
     const why = 'the app failed to build or load: mcp.ts: SyntaxError'
     const off = serverStatus(row({ appSlug: 'crm', appOff: why, probe: { state: 'error', detail: '1 tool; 1 left out', at: '' } }))

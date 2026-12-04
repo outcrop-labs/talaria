@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
-import { deal, pickInline, resolveSite } from './rotation'
+import { deal, dealFrom, pickInline, resolveSite } from './rotation'
 import { WAITING_SITES, WAITING_SITE_KEYS, type WaitingSiteKey } from './sites'
 import {
   ROLE_RANGE,
@@ -9,6 +9,7 @@ import {
   speedFor,
   waitingState,
   type WaitingRole,
+  type WaitingSlot,
 } from './registry'
 
 // The dealer is the whole randomisation, and it is the kind of code that is
@@ -65,27 +66,42 @@ test('button sites never get the grid family or a wide field', () => {
   }
 })
 
-test('the deck is spent before anything repeats', () => {
-  // The reason to deal rather than hash per site. Sites outnumber states, so
-  // SOME reuse is forced — but no state may be used twice while another that
-  // fits the same slot is still untouched.
-  for (const seed of seeds) {
-    const hand = deal(seed)
-    const uses = new Map<string, number>()
-    for (const key of WAITING_SITE_KEYS) uses.set(hand[key], (uses.get(hand[key]) ?? 0) + 1)
-
-    for (const key of WAITING_SITE_KEYS) {
-      const slot = WAITING_SITES[key].slot
-      const mine = uses.get(hand[key])!
-      if (mine < 2) continue
-      for (const alt of statesForSlot(slot)) {
-        assert.ok(
-          (uses.get(alt.slug) ?? 0) >= mine - 1,
-          `seed ${seed}: ${hand[key]} used ${mine}x while ${alt.slug} sat at ${uses.get(alt.slug) ?? 0}`,
-        )
-      }
+/**
+ * Every break of the rotation rule in one hand: a state used twice or more
+ * while another state that fits the same site's slot sits at least two uses
+ * behind it. Sites outnumber states, so SOME reuse is forced — but the deck is
+ * meant to be spent before anything repeats.
+ */
+function rotationBreaks<K extends string>(
+  hand: Readonly<Record<K, string>>,
+  keys: readonly K[],
+  slotOf: (key: K) => WaitingSlot,
+): string[] {
+  const uses = new Map<string, number>()
+  for (const key of keys) uses.set(hand[key], (uses.get(hand[key]) ?? 0) + 1)
+  const breaks: string[] = []
+  for (const key of keys) {
+    const mine = uses.get(hand[key])!
+    if (mine < 2) continue
+    for (const alt of statesForSlot(slotOf(key))) {
+      const theirs = uses.get(alt.slug) ?? 0
+      if (theirs < mine - 1) breaks.push(`${key}: ${hand[key]} used ${mine}x while ${alt.slug} sat at ${theirs}`)
     }
   }
+  return breaks
+}
+
+const slotOf = (key: WaitingSiteKey): WaitingSlot => WAITING_SITES[key].slot
+
+test('the deck is spent before anything repeats', () => {
+  // The reason to deal rather than hash per site — on every seed, not a sample
+  // that happens to pass: dealt in plain sorted-key order, about one seed in
+  // five broke this rule.
+  for (let seed = 0; seed < 2000; seed++) {
+    const breaks = rotationBreaks(deal(seed), WAITING_SITE_KEYS, slotOf)
+    assert.deepEqual(breaks, [], `seed ${seed}`)
+  }
+  for (const seed of seeds) assert.deepEqual(rotationBreaks(deal(seed), WAITING_SITE_KEYS, slotOf), [], `seed ${seed}`)
 })
 
 test('a hand covers most of the catalogue', () => {
@@ -101,13 +117,38 @@ test('a hand covers most of the catalogue', () => {
   }
 })
 
-test('adding a site does not re-deal the sites before it', () => {
-  // Sorted-key iteration means a new row only disturbs sites that sort after
-  // it AND compete for the same cards. Asserted by simulating the two keys
-  // that bracket the table.
-  const hand = deal(42)
-  const first = WAITING_SITE_KEYS[0]!
-  assert.equal(deal(42)[first], hand[first])
+// A synthetic inline site, sorting before, among, and after the real keys —
+// `mcp/added` sorts where `mcp/repo`, the addition that used to break seed
+// 42, sorts (it is a real site now, so it cannot be the synthetic one).
+const ADDED = ['aaa/first', 'fleet/added', 'mcp/added', 'nav/added', 'zzz/last'] as const
+
+test('adding an inline site does not re-deal any tab or button site', () => {
+  for (const extra of ADDED) {
+    const keys = [...WAITING_SITE_KEYS, extra].sort() as string[]
+    const slotOfAny = (key: string): WaitingSlot => (key === extra ? 'inline' : slotOf(key as WaitingSiteKey))
+    for (let seed = 0; seed < 500; seed++) {
+      const before = deal(seed)
+      const after = dealFrom(keys, slotOfAny, seed)
+      for (const key of WAITING_SITE_KEYS) {
+        if (slotOf(key) === 'inline' || slotOf(key) === 'status') continue
+        assert.equal(after[key], before[key], `seed ${seed}: adding ${extra} re-dealt ${key}`)
+      }
+    }
+  }
+})
+
+test('the rotation rule holds with a site added, wherever its key sorts', () => {
+  for (const extra of ADDED) {
+    const keys = [...WAITING_SITE_KEYS, extra].sort() as string[]
+    const slotOfAny = (key: string): WaitingSlot => (key === extra ? 'inline' : slotOf(key as WaitingSiteKey))
+    for (let seed = 0; seed < 500; seed++) {
+      assert.deepEqual(rotationBreaks(dealFrom(keys, slotOfAny, seed), keys, slotOfAny), [], `seed ${seed} + ${extra}`)
+    }
+  }
+})
+
+test('deal is dealFrom over the table', () => {
+  for (const seed of seeds) assert.deepEqual(deal(seed), dealFrom(WAITING_SITE_KEYS, slotOf, seed))
 })
 
 test('a pin overrides every site, and a bad pin is ignored', () => {

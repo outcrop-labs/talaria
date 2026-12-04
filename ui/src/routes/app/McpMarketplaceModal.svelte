@@ -130,9 +130,13 @@
     syncing = false
   }
 
+  /** The install's own refusal, shown in the install dialog beside the
+   *  field that fixes it ("that name is taken"). */
+  let installError = $state<string | null>(null)
   const register = async (l: LibraryServerRow, opts: InstallOpts) => {
     busyAdd = l.registryName
     error = null
+    installError = null
     try {
       const out = await installLibraryServer(l, opts)
       installing = null
@@ -149,6 +153,7 @@
       return true
     } catch (e) {
       error = errorMessage(e)
+      installError = error
       return false
     } finally {
       busyAdd = null
@@ -356,7 +361,11 @@
       <McpInstallDialog
         server={cur}
         busy={busyAdd === cur.registryName}
-        onCancel={() => (installing = null)}
+        error={installError}
+        onCancel={() => {
+          installing = null
+          installError = null
+        }}
         onInstall={(opts) => void register(cur, opts)}
       />
     {/if}

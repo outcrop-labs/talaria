@@ -286,6 +286,71 @@ fn package_member(obj: &Map<String, Value>) -> Result<Option<Value>, String> {
         normalized.insert("declaredEnv".into(), Value::Array(Vec::new()));
     }
     normalized.insert("runArgs".into(), Value::Array(run_args));
+    // What describes a package's upkeep rather than what it runs is the
+    // api's to write, never a client's: the pull's progress, a roll back
+    // target, an update run, a digest the install did not pull.
+    for key in ["pull", "previous", "upkeep", "imageDigest"] {
+        normalized.remove(key);
+    }
+    // Where a repository install came from (POST /api/mcp/library/repo
+    // answers it with the entry) — what an update asks again.
+    match doc.get("source") {
+        None | Some(Value::Null) => {
+            normalized.remove("source");
+        }
+        Some(src) => {
+            let src = talaria_api_facades::mcp::source::Source::from_value(src)
+                .map_err(|e| format!("Invalid input: package.source: {e}"))?;
+            normalized.insert(
+                "source".into(),
+                serde_json::to_value(&src).map_err(|e| e.to_string())?,
+            );
+        }
+    }
+    match doc.get("autoUpdate") {
+        None | Some(Value::Null) => {
+            normalized.remove("autoUpdate");
+        }
+        Some(Value::Bool(_)) => {}
+        Some(other) => {
+            return Err(format!(
+                "Invalid input: expected boolean, received {}",
+                zod_type_name(other)
+            ));
+        }
+    }
+    // A repository install (POST /api/mcp/library/repo): the recipe is
+    // checked, and the image it names is derived here from the recipe —
+    // never taken from the body — so the tag always says what was built.
+    if let Some(b) = doc.get("build").filter(|b| !b.is_null()) {
+        if kind != "oci" {
+            return Err("Invalid input: a package built from a repository is an oci image".into());
+        }
+        let mut build = talaria_api_facades::mcp::source::RepoBuild::from_value(b)?;
+        // What the build completes (the pinned base, the generated
+        // Dockerfile, a rebuild stamp) is written by the build itself, never
+        // taken from the body.
+        build.base = None;
+        build.dockerfile_text = None;
+        build.rebuilt = None;
+        let image = build.image();
+        normalized.insert("identifier".into(), Value::String(image.clone()));
+        normalized.insert("image".into(), Value::String(image));
+        normalized.insert("version".into(), Value::Null);
+        // A heartbeat from the start: the build the POST starts renews it,
+        // and the package pass resumes only a build whose beat went quiet.
+        normalized.insert(
+            "pull".into(),
+            json!({
+                "state": "building", "error": null, "digest": null,
+                "heartbeatAt": talaria_agent_auth::now_ms(),
+            }),
+        );
+        normalized.insert(
+            "build".into(),
+            serde_json::to_value(&build).map_err(|e| e.to_string())?,
+        );
+    }
     Ok(Some(Value::Object(normalized)))
 }
 
@@ -387,7 +452,8 @@ pub async fn get(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Result<Response, Response> {
-    let _user = require_perm(&state, &headers, "agents.manage").await?;
+    let user = require_perm(&state, &headers, "agents.manage").await?;
+    let admin = user.role == "admin";
     let sb = secretbox_or_500(&state, "[mcp] secretbox unavailable").await?;
     // The legacy sweep, again: boot seals every pre-sealing row once the old
     // slot has drained, and this re-runs the same idempotent pass so a row
@@ -468,6 +534,24 @@ pub async fn get(
                 Value::Null
             };
             o.insert("pkgStatus".into(), pkg_status);
+            // What a package runs and follows, the last check for a newer
+            // release, the update in flight (talaria-mcp `upkeep`); null for
+            // a hosted server.
+            o.insert(
+                "upkeep".into(),
+                talaria_api_facades::mcp::upkeep::upkeep_wire(s.package.as_ref()),
+            );
+            // The NAMES of a package's sealed env, for the configure form —
+            // an admin's (the form is theirs); never a value.
+            if admin && s.is_package() {
+                o.insert(
+                    "envKeys".into(),
+                    json!(talaria_api_facades::mcp::upkeep::env_keys(
+                        &sb,
+                        s.env_enc.as_deref()
+                    )),
+                );
+            }
         }
         detail.push(wire);
     }
@@ -639,16 +723,39 @@ pub async fn post(
         Err(e) => return Ok(bad_request(&e)),
     };
     // A package install's image pull runs behind the response — the row's
-    // pull.state is the progress the card reads.
-    if let Some(doc) = &server.package {
+    // pull.state is the progress the card reads. A repository install builds
+    // its image instead, then lists the tools the install could not ask for
+    // while there was nothing to run.
+    let built = server
+        .package
+        .as_ref()
+        .is_some_and(|d| d.get("build").is_some_and(|b| !b.is_null()));
+    if built {
+        let (pg, sb, id) = (state.pg.clone(), sb.clone(), server.id.clone());
+        let actor = created_by.clone();
+        let installer = user.id.clone();
+        tokio::spawn(async move {
+            talaria_api_facades::mcp::pkg::build_and_pin(
+                &pg,
+                &sb,
+                &id,
+                &actor,
+                Some(&installer),
+                true,
+            )
+            .await;
+        });
+    } else if let Some(doc) = &server.package {
         let pg = state.pg.clone();
         let id = server.id.clone();
         let image = match doc.get("kind").and_then(Value::as_str) {
-            Some("oci") => doc
-                .get("image")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            // The image at the version the install named — the library
+            // keeps a registry image's tag as its version, and the bare
+            // image would pull `latest`.
+            Some("oci") => talaria_api_facades::mcp::pkg::oci_ref(
+                doc.get("image").and_then(Value::as_str).unwrap_or_default(),
+                doc.get("version").and_then(Value::as_str),
+            ),
             Some(kind) => talaria_api_facades::mcp::pkg::runtime_image(kind).to_string(),
             None => String::new(),
         };
@@ -771,6 +878,15 @@ fn spawn_audit_and_render(
     let audit_name = server.name.clone();
     let audit_url = server.url.clone();
     let audit_auth_mode = server.auth_mode.clone();
+    // A package names what it runs, and a repository install where from.
+    let audit_package = server.package.as_ref().map(|p| {
+        json!({
+            "kind": p.get("kind"),
+            "identifier": p.get("identifier"),
+            "version": p.get("version"),
+            "source": p.get("source"),
+        })
+    });
     tokio::spawn(async move {
         log_audit(
             &pg,
@@ -785,6 +901,7 @@ fn spawn_audit_and_render(
                     "url": audit_url,
                     "authMode": audit_auth_mode,
                     "headers": header_names,
+                    "package": audit_package,
                 })),
             },
         )
@@ -849,6 +966,35 @@ mod tests {
             Value::Null,
             "absent fields serialize null so the wire shape never shifts"
         );
+    }
+
+    #[test]
+    fn a_posted_package_never_brings_the_apis_own_bookkeeping() {
+        let body = json!({ "package": {
+            "kind": "npm", "identifier": "x", "version": "1.0.0", "transport": "stdio",
+            "pull": { "state": "ready" },
+            "previous": { "kind": "npm", "identifier": "evil" },
+            "upkeep": { "run": { "id": "r", "phase": "verifying" } },
+            "imageDigest": "x@sha256:1",
+            "autoUpdate": true,
+        }});
+        let doc = package_member(body.as_object().unwrap())
+            .expect("parses")
+            .expect("present");
+        for gone in ["pull", "previous", "upkeep", "imageDigest"] {
+            assert!(doc.get(gone).is_none(), "{gone} kept from the body");
+        }
+        assert_eq!(doc["autoUpdate"], json!(true));
+        // A source that does not read is refused, not stored.
+        let bad = json!({ "package": {
+            "kind": "npm", "identifier": "x", "transport": "stdio",
+            "source": { "url": "not a repository", "sha": "nope", "how": "npm" },
+        }});
+        assert!(package_member(bad.as_object().unwrap()).is_err());
+        let not_bool = json!({ "package": {
+            "kind": "npm", "identifier": "x", "transport": "stdio", "autoUpdate": "yes",
+        }});
+        assert!(package_member(not_bool.as_object().unwrap()).is_err());
     }
 
     #[test]

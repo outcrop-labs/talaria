@@ -31,7 +31,7 @@
 // socket), a publish may only bind loopback, and `--mount`/`--add-host`
 // are refused outright (`check_run_flag`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -363,6 +363,9 @@ pub struct PkgSpec {
     pub image_digest: Option<String>,
     pub run_args: Vec<Value>,
     pub pull_state: String,
+    /// A repository install's recipe: the image is built here from one
+    /// commit (talaria-mcp-source), never pulled.
+    pub build: Option<talaria_mcp_source::RepoBuild>,
 }
 
 impl PkgSpec {
@@ -416,16 +419,95 @@ impl PkgSpec {
                 .and_then(Value::as_str)
                 .unwrap_or("pulling")
                 .to_string(),
+            // A stored recipe is read leniently (`from_stored`): a later
+            // release that tightens what an install may post must not turn a
+            // row it already built into "not a package". One that does not
+            // read at all is a broken document — not a package, rather than
+            // an image nobody can build.
+            build: match obj.get("build") {
+                None | Some(Value::Null) => None,
+                Some(b) => Some(talaria_mcp_source::RepoBuild::from_stored(b)?),
+            },
         })
     }
 
     /// The image reference spawns pin to — the RepoDigest when the pull
-    /// captured one (the app-db rule), the tag until then.
+    /// captured one (the app-db rule), the tagged reference until then.
     fn pinned_image(&self) -> String {
         self.image_digest
             .clone()
-            .unwrap_or_else(|| self.image.clone())
+            .unwrap_or_else(|| oci_ref(&self.image, self.version.as_deref()))
     }
+
+    /// What this spec runs, as a short hash: everything a spawn reads from
+    /// the document (the image or package and its version, the transport,
+    /// the declared run flags) and the sealed env it was given. A child
+    /// carries the fingerprint it was spawned with, and an http container
+    /// wears it as a label (`LABEL_SPEC`): a call whose spec no longer
+    /// matches restarts what runs. That is how an update, a roll back or a
+    /// changed credential reaches every api, not only the one that made it.
+    /// Pure, pinned by tests.
+    pub fn fingerprint(&self, env_enc: Option<&str>) -> String {
+        use sha2::{Digest, Sha256};
+        let run_args = serde_json::to_string(&self.run_args).unwrap_or_default();
+        let port = self
+            .container_port
+            .map(|p| p.to_string())
+            .unwrap_or_default();
+        let pinned = self.pinned_image();
+        let mut h = Sha256::new();
+        for part in [
+            self.kind.as_str(),
+            self.identifier.as_str(),
+            self.version.as_deref().unwrap_or(""),
+            self.runtime_hint.as_deref().unwrap_or(""),
+            self.transport.as_str(),
+            port.as_str(),
+            self.transport_path.as_deref().unwrap_or(""),
+            pinned.as_str(),
+            run_args.as_str(),
+            env_enc.unwrap_or(""),
+        ] {
+            h.update(part.as_bytes());
+            h.update([0u8]);
+        }
+        h.finalize()
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
+
+/// The reference an oci package pulls: the image as stored when it already
+/// names a tag or a digest, else the image at the declared version. The
+/// library stores a registry image WITHOUT its tag (`ghcr.io/x/y`) and the
+/// tag as the version (`v1.2.0`); pulling the bare image would take
+/// `latest`, whatever the install said. Pure.
+pub fn oci_ref(image: &str, version: Option<&str>) -> String {
+    let last = image.rsplit('/').next().unwrap_or(image);
+    if last.contains(':') || image.contains('@') {
+        return image.to_string();
+    }
+    match version.filter(|v| !v.trim().is_empty()) {
+        Some(v) => format!("{image}:{v}"),
+        None => image.to_string(),
+    }
+}
+
+/// The label an http package container wears with its spec's fingerprint.
+pub const LABEL_SPEC: &str = "talaria.mcp.spec";
+
+/// The label a built image wears with when it was built (epoch ms): the
+/// image sweep (`gc_images`) leaves anything younger than an hour alone.
+pub const LABEL_BUILT: &str = "talaria.mcp.built";
+
+/// The labels a repository build gives its image: this api's owner labels
+/// (so the sweep of a removed worktree finds it) and its build time.
+pub fn build_labels() -> Vec<String> {
+    let mut labels = owner_labels();
+    labels.push(format!("{LABEL_BUILT}={}", now_ms()));
+    labels
 }
 
 // args: {"<runArg index>": "value"}}`.
@@ -678,6 +760,8 @@ struct PkgChild {
     pending: Arc<tokio::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Value>>>>,
     next_id: std::sync::atomic::AtomicU64,
     initialize: tokio::sync::RwLock<Option<Value>>,
+    /// The spec it was spawned with (`PkgSpec::fingerprint`).
+    fingerprint: String,
 }
 
 fn children() -> &'static Mutex<HashMap<String, Arc<PkgChild>>> {
@@ -686,9 +770,52 @@ fn children() -> &'static Mutex<HashMap<String, Arc<PkgChild>>> {
     &KIDS
 }
 
-fn spawn_ms() -> &'static Mutex<HashMap<String, u64>> {
-    static MS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Each server's last spawn: when, and the fingerprint it spawned. The
+/// respawn debounce holds back a crash loop of ONE spec; a spawn of a
+/// different spec (an update, a roll back, new credentials) is not a loop.
+fn spawn_ms() -> &'static Mutex<HashMap<String, (u64, String)>> {
+    static MS: LazyLock<Mutex<HashMap<String, (u64, String)>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
     &MS
+}
+
+/// Remove a package container and wait until its name is free. A `--rm`
+/// container whose client just went away is already being removed by the
+/// daemon: a `docker rm -f` then answers "removal already in progress" at
+/// once, and a `docker run` with the same name in that window fails with
+/// "Conflict. The container name … is already in use". Waits at most 15 s.
+async fn remove_container(name: &str) {
+    let _ = talaria_fleet_docker::docker(&["rm", "-f", name], Duration::from_secs(30)).await;
+    for _ in 0..60 {
+        let gone = talaria_fleet_docker::docker(
+            &["inspect", "-f", "{{.Id}}", name],
+            Duration::from_secs(10),
+        )
+        .await
+        .is_err();
+        if gone {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    tracing::warn!("[mcp/pkg] {name} was still there 15 s after its removal");
+}
+
+/// Take `kid` out of service: out of the live map (only if it is still the
+/// one there) and its container removed. Its reader then sees EOF and fails
+/// what it had in flight.
+async fn retire_child(server_name: &str, kid: &Arc<PkgChild>) {
+    {
+        let mut map = children().lock().unwrap_or_else(|p| p.into_inner());
+        if map
+            .get(server_name)
+            .is_some_and(|cur| Arc::ptr_eq(cur, kid))
+        {
+            map.remove(server_name);
+        }
+    }
+    let container = container_name(server_name);
+    remove_container(&container).await;
 }
 
 fn rpc_error(code: i64, message: &str, id: Value) -> Value {
@@ -704,10 +831,11 @@ async fn spawn_stdio_child(
     spec: &PkgSpec,
     sealed: &SealedDoc,
     timeout_secs: i64,
+    fingerprint: String,
 ) -> Result<Arc<PkgChild>, String> {
     let container = container_name(server_name);
     // A stray from a previous api life would steal the name.
-    let _ = talaria_fleet_docker::docker(&["rm", "-f", &container], Duration::from_secs(30)).await;
+    remove_container(&container).await;
     let dns = pinned_dns().await;
     let argv = pkg_argv(spec, sealed, &container, &dns, None, &owner_labels())?;
     let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -727,14 +855,24 @@ async fn spawn_stdio_child(
         .stdout
         .take()
         .ok_or_else(|| "docker run gave no stdout".to_string())?;
+    // The child's last words: a server that dies before it answers the
+    // handshake is reported in its own (redacted) stderr, not as a bare
+    // "exited" — an image that assumes root says "permission denied" here.
+    let last_words: Arc<Mutex<std::collections::VecDeque<String>>> = Arc::default();
     if let Some(stderr) = child.stderr.take() {
         let log_prefix = format!("[talaria-mcp/{server_name}]");
+        let last_words = last_words.clone();
         tokio::spawn(async move {
             use tokio::io::AsyncBufReadExt;
             let mut lines = tokio::io::BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if !line.trim().is_empty() {
                     tracing::error!("{log_prefix} {}", line.trim());
+                    let mut words = last_words.lock().unwrap_or_else(|p| p.into_inner());
+                    if words.len() == 6 {
+                        words.pop_front();
+                    }
+                    words.push_back(line.trim().chars().take(300).collect());
                 }
             }
         });
@@ -746,6 +884,7 @@ async fn spawn_stdio_child(
         pending: pending.clone(),
         next_id: std::sync::atomic::AtomicU64::new(1),
         initialize: tokio::sync::RwLock::new(None),
+        fingerprint,
     });
     {
         let reader_pending = pending.clone();
@@ -779,17 +918,24 @@ async fn spawn_stdio_child(
                 }
             }
             // EOF/exit: fail everything in flight, evict so the next call
-            // respawns, drop the cached handshake with the child.
+            // respawns, drop the cached handshake with the child. Evict THIS
+            // child only: a child retired for a new spec dies after its
+            // successor joined the map under the same name.
             let mut p = reader_pending.lock().await;
             for (_, tx) in p.drain() {
                 let _ = tx.send(rpc_error(-32000, "package server exited", Value::Null));
             }
             drop(p);
-            children()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&server_name);
             if let Some(k) = kid_weak.upgrade() {
+                {
+                    let mut map = children().lock().unwrap_or_else(|p| p.into_inner());
+                    if map
+                        .get(&server_name)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &k))
+                    {
+                        map.remove(&server_name);
+                    }
+                }
                 *k.initialize.write().await = None;
             }
             tracing::error!("[talaria-mcp/{server_name}] exited — will respawn on next use");
@@ -816,12 +962,22 @@ async fn spawn_stdio_child(
     )
     .await?;
     if init.get("error").is_some() {
+        // Give the stderr reader a moment to catch the last line a dying
+        // process wrote.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let words: Vec<String> = last_words
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .cloned()
+            .collect();
         return Err(format!(
-            "package server refused the handshake: {}",
+            "package server refused the handshake: {}{}",
             init.get("error")
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
-                .unwrap_or("unknown error")
+                .unwrap_or("unknown error"),
+            said(&words, sealed)
         ));
     }
     // initialized is a notification — no reply to await.
@@ -834,6 +990,22 @@ async fn spawn_stdio_child(
     }
     *kid.initialize.write().await = Some(init);
     Ok(kid)
+}
+
+/// " — it said: …", the child's last stderr lines with every sealed value
+/// it was given cut out (a server that echoes its key must not put the key
+/// on the card), or nothing when it said nothing. Pure.
+fn said(words: &[String], sealed: &SealedDoc) -> String {
+    if words.is_empty() {
+        return String::new();
+    }
+    let mut text = words.join(" / ");
+    for secret in sealed.env.values().chain(sealed.args.values()) {
+        if secret.len() >= 4 {
+            text = text.replace(secret.as_str(), "<redacted>");
+        }
+    }
+    format!(" — it said: {text}")
 }
 
 async fn raw_request(
@@ -877,13 +1049,118 @@ async fn raw_request(
 }
 
 async fn fresh_spec(pg: &PgPool, server_id: &str) -> Result<Option<PkgSpec>, String> {
-    let row: Option<(Option<Value>,)> =
-        sqlx::query_as("select package from mcp_servers where id::text = $1")
+    Ok(fresh_row(pg, server_id).await?.map(|(spec, _)| spec))
+}
+
+/// The row's spec and sealed env as they are NOW — an update, a roll back or
+/// a credential change may have landed since the caller read the row.
+async fn fresh_row(
+    pg: &PgPool,
+    server_id: &str,
+) -> Result<Option<(PkgSpec, Option<String>)>, String> {
+    let row: Option<(Option<Value>, Option<String>)> =
+        sqlx::query_as("select package, env_enc from mcp_servers where id::text = $1")
             .bind(server_id)
             .fetch_optional(pg)
             .await
             .map_err(|e| e.to_string())?;
-    Ok(row.and_then(|(p,)| p).as_ref().and_then(PkgSpec::of))
+    Ok(row.and_then(|(p, env)| p.as_ref().and_then(PkgSpec::of).map(|s| (s, env))))
+}
+
+/// Why a spec whose image is not ready cannot run yet — the sentence a call
+/// answers. None = it is ready.
+fn not_ready(spec: &PkgSpec) -> Option<String> {
+    match spec.pull_state.as_str() {
+        "ready" => None,
+        "building" => Some(match &spec.build {
+            Some(b) => format!(
+                "this server's image is still building from {}; try again in a few minutes",
+                b.describe()
+            ),
+            None => "this server's image is still building; try again in a few minutes".into(),
+        }),
+        "error" if spec.build.is_some() => {
+            Some("this server's image failed to build — check the server card".into())
+        }
+        "error" => Some("this package's image failed to pull — check the server card".into()),
+        _ => Some("this package's image is still pulling; try again shortly".into()),
+    }
+}
+
+/// Wait out a short image pull (up to 30 s) — never a build, which takes
+/// minutes, and never while holding the spawn lock, so the calls that pile
+/// up behind a pull wait side by side rather than 30 s each in turn.
+async fn wait_for_pull(pg: &PgPool, server_id: &str, spec: &PkgSpec) -> Result<(), String> {
+    if spec.pull_state != "pulling" {
+        return not_ready(spec).map_or(Ok(()), Err);
+    }
+    let mut waited = 0u64;
+    while waited < 30_000 {
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        waited += 1_000;
+        match fresh_spec(pg, server_id).await? {
+            Some(s) if s.pull_state == "pulling" => {}
+            Some(s) => return not_ready(&s).map_or(Ok(()), Err),
+            None => return Err("the package row vanished mid-call".into()),
+        }
+    }
+    Err("this package's image is still pulling; try again shortly".into())
+}
+
+/// One first spawn per server at a time. A child joins `children()` only
+/// once its handshake answers, and a slow start (npx fetching a package, a
+/// built image's first run on a busy disk) outlasts the respawn debounce: a
+/// second caller in that window ran its own `docker rm -f` + `docker run` on
+/// the same container name, and the two killed each other. Now the second
+/// caller waits for the first spawn and takes its child.
+fn spawn_lock(server_name: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    LOCKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(server_name.to_string())
+        .or_default()
+        .clone()
+}
+
+/// The servers whose first spawn is in flight — their containers exist
+/// before their child joins `children()`, and `reconcile` must not take
+/// them for strays and remove them mid-handshake.
+fn spawning() -> &'static Mutex<HashSet<String>> {
+    static SPAWNING: LazyLock<Mutex<HashSet<String>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    &SPAWNING
+}
+
+/// One server's mark in `spawning()`, cleared however the spawn ends.
+struct Spawning(String);
+
+impl Spawning {
+    fn mark(server_name: &str) -> Spawning {
+        spawning()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(server_name.to_string());
+        Spawning(server_name.to_string())
+    }
+}
+
+impl Drop for Spawning {
+    fn drop(&mut self) {
+        spawning()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
+}
+
+fn live_child(server_name: &str) -> Option<Arc<PkgChild>> {
+    children()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(server_name)
+        .cloned()
 }
 
 async fn ensure_child(
@@ -892,52 +1169,54 @@ async fn ensure_child(
     server: &McpServer,
     spec: &PkgSpec,
 ) -> Result<Arc<PkgChild>, String> {
-    if let Some(kid) = children()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&server.name)
+    let wanted = spec.fingerprint(server.env_enc.as_deref());
+    if let Some(kid) = live_child(&server.name)
+        && kid.fingerprint == wanted
     {
-        return Ok(kid.clone());
+        return Ok(kid);
     }
+    // A pull in flight is waited out here, BEFORE the spawn lock; a build
+    // is answered at once — it takes minutes, not a call's patience.
+    wait_for_pull(pg, &server.id, spec).await?;
+    let lock = spawn_lock(&server.name);
+    let _one = lock.lock().await;
+    // The row as it is now: the caller's copy may predate an update, a roll
+    // back or a credential change that landed while it waited.
+    let Some((spec, env_enc)) = fresh_row(pg, &server.id).await? else {
+        return Err("the package row vanished mid-call".into());
+    };
+    let wanted = spec.fingerprint(env_enc.as_deref());
+    if let Some(kid) = live_child(&server.name) {
+        // Spawned by the caller this one waited on.
+        if kid.fingerprint == wanted {
+            return Ok(kid);
+        }
+        // The spec moved under the running child — here, or on another api
+        // that ran the update: retire it and start what the row says now.
+        tracing::info!(
+            "[mcp/pkg] {} changed under its running child; restarting it",
+            server.name
+        );
+        retire_child(&server.name, &kid).await;
+    }
+    if let Some(why) = not_ready(&spec) {
+        return Err(why);
+    }
+    let _spawning = Spawning::mark(&server.name);
     {
+        // The debounce holds back a crash loop of one spec — a spawn of a
+        // different spec is a change, not a loop.
         let mut ms = spawn_ms().lock().unwrap_or_else(|p| p.into_inner());
-        let last = *ms.get(&server.name).unwrap_or(&0);
-        if (now_ms() as u64).saturating_sub(last) < RESPAWN_DEBOUNCE_MS {
+        if let Some((last, fp)) = ms.get(&server.name)
+            && *fp == wanted
+            && (now_ms() as u64).saturating_sub(*last) < RESPAWN_DEBOUNCE_MS
+        {
             return Err("package server is restarting; retry shortly".into());
         }
-        ms.insert(server.name.clone(), now_ms() as u64);
+        ms.insert(server.name.clone(), (now_ms() as u64, wanted.clone()));
     }
-    if spec.pull_state != "ready" {
-        let mut waited = 0u64;
-        while waited < 30_000 {
-            match fresh_spec(pg, &server.id).await?.map(|s| s.pull_state) {
-                Some(state) => match state.as_str() {
-                    "ready" => break,
-                    "error" => {
-                        return Err(
-                            "this package's image failed to pull — check the server card".into(),
-                        );
-                    }
-                    _ => {}
-                },
-                None => return Err("the package row vanished mid-call".into()),
-            }
-            tokio::time::sleep(Duration::from_millis(1_000)).await;
-            waited += 1_000;
-        }
-        if waited >= 30_000 {
-            return Err("this package's image is still pulling; try again shortly".into());
-        }
-    }
-    // The pull may have pinned a digest while we waited.
-    let spec = match fresh_spec(pg, &server.id).await {
-        Ok(Some(fresh)) => fresh,
-        _ => {
-            let _ = spec; // the row changed shape under us — say so
-            return Err("the package row changed mid-call".into());
-        }
-    };
-    let sealed = match &server.env_enc {
+    rebuild_if_gone(pg, sb, server, &spec).await?;
+    let sealed = match &env_enc {
         Some(enc) => SealedDoc::open(sb, enc).unwrap_or_default(),
         None => SealedDoc::default(),
     };
@@ -946,6 +1225,7 @@ async fn ensure_child(
         &spec,
         &sealed,
         server.timeout_secs.unwrap_or(120),
+        wanted,
     )
     .await?;
     children()
@@ -991,40 +1271,52 @@ pub async fn pkg_call(
 /// and return the URL this api relays to (container DNS from the image or a
 /// devbox, the loopback publish on the host; `dials_by_name`).
 pub async fn ensure_http(
+    pg: &PgPool,
     sb: &SecretBox,
     server: &McpServer,
     spec: &PkgSpec,
 ) -> Result<String, String> {
     let container = container_name(&server.name);
-    let port = spec.container_port.ok_or("this package declares no port")?;
-    let path = spec.transport_path.clone().unwrap_or_else(|| "/mcp".into());
-    let running = talaria_fleet_docker::docker(
-        &["inspect", "-f", "{{.State.Running}}", &container],
-        Duration::from_secs(10),
-    )
-    .await
-    .map(|(out, _)| out.trim() == "true")
-    .unwrap_or(false);
-    if !running {
-        let _ =
-            talaria_fleet_docker::docker(&["rm", "-f", &container], Duration::from_secs(30)).await;
-        let sealed = match &server.env_enc {
-            Some(enc) => SealedDoc::open(sb, enc).unwrap_or_default(),
-            None => SealedDoc::default(),
+    let wanted = spec.fingerprint(server.env_enc.as_deref());
+    let (running, worn) = http_state(&container).await;
+    let mut spec_now: Option<PkgSpec> = None;
+    if !(running && worn == wanted) {
+        wait_for_pull(pg, &server.id, spec).await?;
+        // One (re)create at a time, from the row as it is now: the caller's
+        // copy may be older than the update that moved the label.
+        let lock = spawn_lock(&server.name);
+        let _one = lock.lock().await;
+        let Some((fresh, env_enc)) = fresh_row(pg, &server.id).await? else {
+            return Err("the package row vanished mid-call".into());
         };
-        let dns = pinned_dns().await;
-        // Its own network, never the api's internal one (see the header).
-        let network = ensure_pkg_network().await?;
-        let argv = pkg_argv(
-            spec,
-            &sealed,
-            &container,
-            &dns,
-            Some(&network),
-            &owner_labels(),
-        )?;
-        let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        talaria_fleet_docker::docker(&argv_refs, Duration::from_secs(120)).await?;
+        let wanted = fresh.fingerprint(env_enc.as_deref());
+        let (running, worn) = http_state(&container).await;
+        if !(running && worn == wanted) {
+            if let Some(why) = not_ready(&fresh) {
+                return Err(why);
+            }
+            if running {
+                tracing::info!(
+                    "[mcp/pkg] {} changed under its running container; recreating it",
+                    server.name
+                );
+            }
+            rebuild_if_gone(pg, sb, server, &fresh).await?;
+            remove_container(&container).await;
+            let sealed = match &env_enc {
+                Some(enc) => SealedDoc::open(sb, enc).unwrap_or_default(),
+                None => SealedDoc::default(),
+            };
+            let dns = pinned_dns().await;
+            // Its own network, never the api's internal one (see the header).
+            let network = ensure_pkg_network().await?;
+            let mut labels = owner_labels();
+            labels.push(format!("{LABEL_SPEC}={wanted}"));
+            let argv = pkg_argv(&fresh, &sealed, &container, &dns, Some(&network), &labels)?;
+            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            talaria_fleet_docker::docker(&argv_refs, Duration::from_secs(120)).await?;
+        }
+        spec_now = Some(fresh);
     } else if join_before_relay(
         running,
         dials_by_name(),
@@ -1037,6 +1329,9 @@ pub async fn ensure_http(
         // (`joined_networks`): join before dialling it by name.
         ensure_pkg_network().await?;
     }
+    let spec = spec_now.as_ref().unwrap_or(spec);
+    let port = spec.container_port.ok_or("this package declares no port")?;
+    let path = spec.transport_path.clone().unwrap_or_else(|| "/mcp".into());
     if dials_by_name() {
         Ok(format!("http://{container}:{port}{path}"))
     } else {
@@ -1054,6 +1349,23 @@ pub async fn ensure_http(
     }
 }
 
+/// An http package container's (running, spec label) — `(false, "")` when
+/// there is none.
+async fn http_state(container: &str) -> (bool, String) {
+    let format = format!("{{{{.State.Running}}}} {{{{index .Config.Labels \"{LABEL_SPEC}\"}}}}");
+    talaria_fleet_docker::docker(
+        &["inspect", "-f", &format, container],
+        Duration::from_secs(10),
+    )
+    .await
+    .map(|(out, _)| {
+        let mut words = out.split_whitespace();
+        let running = words.next() == Some("true");
+        (running, words.next().unwrap_or_default().to_string())
+    })
+    .unwrap_or((false, String::new()))
+}
+
 // ── lifecycle ───────────────────────────────────────────────────────────────
 
 /// Stop whatever this server runs (disable, delete).
@@ -1062,62 +1374,734 @@ pub async fn stop_pkg(server_name: &str) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(server_name);
+    // A stop is on purpose (an update's switch, a settings change, a
+    // restart): the next start is not a crash loop for the debounce to hold
+    // back, even when it starts the very spec that ran a moment ago.
+    spawn_ms()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(server_name);
     let container = container_name(server_name);
-    let _ = talaria_fleet_docker::docker(&["rm", "-f", &container], Duration::from_secs(30)).await;
+    remove_container(&container).await;
+}
+
+/// How long a heartbeat may go unrenewed before the work it stood for is
+/// taken for dead — a build, or an update run (upkeep.rs). Four missed beats.
+pub const STALE_MS: i64 = 120_000;
+
+/// How often a build or an update run says it is still alive.
+pub(crate) const HEARTBEAT: Duration = Duration::from_secs(30);
+
+/// A background task that dies with its owner: the heartbeat of a build or
+/// an update run stops however the work ends.
+pub(crate) struct Beat(tokio::task::JoinHandle<()>);
+
+impl Beat {
+    pub(crate) fn spawn(fut: impl std::future::Future<Output = ()> + Send + 'static) -> Beat {
+        Beat(tokio::spawn(fut))
+    }
+}
+
+impl Drop for Beat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Pull the image (install time) and pin the RepoDigest into the row. Runs
 /// in the POST's background task — the row's `pull.state` is the progress
-/// the UI reads.
+/// the UI reads. The answer lands only on the document it was pulled for
+/// (`identity`): an update that replaced the package meanwhile keeps its own.
 pub async fn pull_and_pin(pg: &PgPool, server_id: &str, image: &str) {
-    let (state, digest, error) =
-        match talaria_fleet_docker::docker(&["pull", image], Duration::from_secs(600)).await {
-            Ok(_) => {
-                let digest = talaria_fleet_docker::docker(
-                    &["image", "inspect", "-f", "{{json .RepoDigests}}", image],
-                    Duration::from_secs(30),
-                )
-                .await
-                .ok()
-                .and_then(|(out, _)| serde_json::from_str::<Value>(out.trim()).ok())
-                .and_then(|v| {
-                    v.as_array()
-                        .and_then(|a| a.first())
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                });
-                ("ready", digest, None)
-            }
-            Err(e) => ("error", None, Some(e)),
-        };
-    let row = sqlx::query_as::<_, (Option<Value>,)>(
-        "select package from mcp_servers where id::text = $1",
+    let Some(ident) = current_identity(pg, server_id).await else {
+        return;
+    };
+    let (state, digest, error) = match pull_digest(image).await {
+        Ok(digest) => ("ready", digest, None),
+        Err(e) => ("error", None, Some(e)),
+    };
+    let pull = json!({ "state": state, "error": error, "digest": digest });
+    if let Err(e) = set_pull(pg, server_id, &ident, pull, digest.as_deref()).await {
+        tracing::warn!("[mcp/pkg] recording the pull of {image} failed: {e}");
+    }
+}
+
+/// `docker pull`, then the RepoDigest the daemon pinned (None when it names
+/// none — a locally built image).
+pub async fn pull_digest(image: &str) -> Result<Option<String>, String> {
+    talaria_fleet_docker::docker(&["pull", image], Duration::from_secs(600)).await?;
+    Ok(talaria_fleet_docker::docker(
+        &["image", "inspect", "-f", "{{json .RepoDigests}}", image],
+        Duration::from_secs(30),
     )
-    .bind(server_id)
-    .fetch_optional(pg)
     .await
     .ok()
-    .flatten();
-    // Merge into the stored document (raw-Value rule: read, modify, write —
-    // pg owns key order).
-    if let Some((Some(mut package),)) = row {
-        if let Some(obj) = package.as_object_mut() {
-            obj.insert(
-                "pull".into(),
-                json!({ "state": state, "error": error, "digest": digest }),
-            );
-            if let Some(d) = &digest {
-                obj.insert("imageDigest".into(), Value::String(d.clone()));
+    .and_then(|(out, _)| serde_json::from_str::<Value>(out.trim()).ok())
+    .and_then(|v| {
+        v.as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }))
+}
+
+/// What a package document IS, for the writes that describe it: a pull's
+/// or a build's answer lands only on the document it was started for. A
+/// built package is its recipe (the tag it builds is written back when the
+/// build ends, so the tag cannot be part of it); any other package is its
+/// kind, name, version and image. Pure, pinned by tests.
+pub fn identity(package: &Value) -> String {
+    package.as_object().map(identity_of).unwrap_or_default()
+}
+
+fn identity_of(doc: &Map<String, Value>) -> String {
+    let top = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("");
+    match doc.get("build").filter(|b| b.is_object()) {
+        Some(b) => {
+            let at = |k: &str| b.get(k).and_then(Value::as_str).unwrap_or("");
+            format!(
+                "build|{}|{}|{}|{}|{}|{}|{}",
+                at("url"),
+                at("sha"),
+                at("path"),
+                at("recipe"),
+                at("dockerfile"),
+                at("context"),
+                at("entry")
+            )
+        }
+        None => format!(
+            "{}|{}|{}|{}",
+            top("kind"),
+            top("identifier"),
+            top("version"),
+            top("image")
+        ),
+    }
+}
+
+async fn current_identity(pg: &PgPool, server_id: &str) -> Option<String> {
+    let row: Option<(Option<Value>,)> =
+        sqlx::query_as("select package from mcp_servers where id::text = $1")
+            .bind(server_id)
+            .fetch_optional(pg)
+            .await
+            .ok()?;
+    row.and_then(|(p,)| p).map(|p| identity(&p))
+}
+
+/// Change one row's package document under its row lock — read, decide and
+/// write in one transaction — so writers that overlap (a build ending, an
+/// update switching, the check job, a heartbeat) never write over each
+/// other's fields. `change` answers whether to write at all. Ok(Some(doc))
+/// is the document written; Ok(None) = nothing written (no such row, no
+/// package, or `change` declined).
+pub async fn mutate_package(
+    pg: &PgPool,
+    server_id: &str,
+    change: impl FnOnce(&mut Map<String, Value>) -> bool,
+) -> Result<Option<Value>, String> {
+    let mut tx = pg.begin().await.map_err(|e| e.to_string())?;
+    let row: Option<(Option<Value>,)> =
+        sqlx::query_as("select package from mcp_servers where id::text = $1 for update")
+            .bind(server_id)
+            .fetch_optional(tx.as_mut())
+            .await
+            .map_err(|e| e.to_string())?;
+    let Some((Some(Value::Object(mut doc)),)) = row else {
+        return Ok(None);
+    };
+    if !change(&mut doc) {
+        return Ok(None);
+    }
+    let doc = Value::Object(doc);
+    sqlx::query("update mcp_servers set package = $2, updated_at = now() where id::text = $1")
+        .bind(server_id)
+        .bind(&doc)
+        .execute(tx.as_mut())
+        .await
+        .map_err(|e| e.to_string())?;
+    tx.commit().await.map_err(|e| e.to_string())?;
+    Ok(Some(doc))
+}
+
+/// Write `pull` (and a pinned digest) into the package document — only
+/// while it is still the document `expect` names (`identity`). Ok(true) =
+/// written; Ok(false) = the row moved on (an update, a roll back, a delete)
+/// and this answer is about a package it no longer runs.
+pub async fn set_pull(
+    pg: &PgPool,
+    server_id: &str,
+    expect: &str,
+    pull: Value,
+    digest: Option<&str>,
+) -> Result<bool, String> {
+    let written = mutate_package(pg, server_id, |doc| {
+        if identity_of(doc) != expect {
+            return false;
+        }
+        doc.insert("pull".into(), pull);
+        if let Some(d) = digest {
+            doc.insert("imageDigest".into(), Value::String(d.to_string()));
+        }
+        true
+    })
+    .await?;
+    Ok(written.is_some())
+}
+
+/// Renew a build's heartbeat every `HEARTBEAT` while its document is still
+/// the one being built and still reads "building".
+fn build_heartbeat(pg: PgPool, server_id: String, ident: String) -> Beat {
+    Beat::spawn(async move {
+        loop {
+            tokio::time::sleep(HEARTBEAT).await;
+            let beat = mutate_package(&pg, &server_id, |doc| {
+                if identity_of(doc) != ident {
+                    return false;
+                }
+                let Some(pull) = doc.get_mut("pull").and_then(Value::as_object_mut) else {
+                    return false;
+                };
+                if pull.get("state").and_then(Value::as_str) != Some("building") {
+                    return false;
+                }
+                pull.insert("heartbeatAt".into(), json!(now_ms()));
+                true
+            })
+            .await;
+            if let Err(e) = beat {
+                tracing::warn!("[mcp/pkg] build heartbeat of {server_id} failed: {e}");
             }
         }
-        let _ = sqlx::query(
-            "update mcp_servers set package = $2, updated_at = now() where id::text = $1",
-        )
-        .bind(server_id)
-        .bind(&package)
-        .execute(pg)
-        .await;
+    })
+}
+
+/// Build a repository install's image (install time, or a resume after an
+/// api restart) — the build's counterpart of `pull_and_pin`, reporting
+/// through the same `pull.state` ("building" with a heartbeat, then "ready"
+/// or "error" with the build's last lines). The tag the build produced is
+/// written back with the recipe as built (its base image pinned, its
+/// generated Dockerfile kept), so a lost image is rebuilt to the same tag
+/// and never chased under another. With `discover`, a successful build goes
+/// on to list the server's tools, which the install could not do while
+/// there was nothing to run. `notify_to` hears how it ended (a user id;
+/// None = every admin).
+///
+/// Boxed, with its Send named: discovery reaches `ensure_child`, and a
+/// cycle of `async fn`s through the spawns below leaves the compiler unable
+/// to work out whether the spawned future is Send.
+pub fn build_and_pin<'a>(
+    pg: &'a PgPool,
+    sb: &'a SecretBox,
+    server_id: &'a str,
+    actor: &'a str,
+    notify_to: Option<&'a str>,
+    discover: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    Box::pin(async move {
+        let Some(_building) = Building::claim(server_id) else {
+            return; // this api is already building it
+        };
+        let Ok(Some(server)) = crate::registry::get_mcp_server(pg, server_id).await else {
+            return;
+        };
+        let Some(package) = server.package.clone() else {
+            return;
+        };
+        let Some(build) = PkgSpec::of(&package).and_then(|s| s.build) else {
+            return;
+        };
+        let ident = identity(&package);
+        let building = json!({
+            "state": "building", "error": null, "digest": null, "heartbeatAt": now_ms(),
+        });
+        match set_pull(pg, server_id, &ident, building, None).await {
+            Ok(true) => {}
+            _ => return, // the row moved on before the build began
+        }
+        let _beat = build_heartbeat(pg.clone(), server_id.to_string(), ident.clone());
+        let creds = talaria_apps::lifecycle::PlatformCredentials { pg, sb, actor };
+        let opts = talaria_mcp_source::BuildOpts {
+            fresh_base: false,
+            labels: build_labels(),
+        };
+        match talaria_mcp_source::build_image(&creds, &build, opts).await {
+            Ok(built) => {
+                let Ok(recipe) = serde_json::to_value(&built.build) else {
+                    return;
+                };
+                let image = built.image.clone();
+                let wrote = mutate_package(pg, server_id, |doc| {
+                    if identity_of(doc) != ident {
+                        return false;
+                    }
+                    doc.insert("build".into(), recipe);
+                    doc.insert("image".into(), Value::String(image.clone()));
+                    doc.insert("identifier".into(), Value::String(image));
+                    doc.remove("imageDigest");
+                    doc.insert(
+                        "pull".into(),
+                        json!({ "state": "ready", "error": null, "digest": null }),
+                    );
+                    true
+                })
+                .await;
+                if !matches!(wrote, Ok(Some(_))) {
+                    return; // replaced while it built — that row is not this build's
+                }
+                // The install could not list tools while there was nothing
+                // to run; this is that listing. Its verdict goes on the row,
+                // since nobody is waiting on this call to read it.
+                if discover {
+                    use crate::registry::{ProbeState, record_probe};
+                    let found = crate::registry::refresh_mcp_tools(pg, sb, server_id).await;
+                    match &found {
+                        Ok(tools) => {
+                            let detail = format!("{} tool(s)", tools.len());
+                            record_probe(pg, server_id, ProbeState::Ok, &detail).await;
+                        }
+                        Err(e) => {
+                            tracing::info!(
+                                "[mcp/pkg] discovery after building {}: {e}",
+                                build.describe()
+                            );
+                            record_probe(pg, server_id, ProbeState::Error, e).await;
+                        }
+                    }
+                    crate::upkeep::notify_built(pg, &server, notify_to, found.map(|t| t.len()))
+                        .await;
+                }
+            }
+            Err(failure) => {
+                tracing::warn!(
+                    "[mcp/pkg] building {} failed: {}",
+                    build.describe(),
+                    failure.message
+                );
+                let pull = json!({
+                    "state": "error",
+                    "error": failure.message,
+                    "digest": null,
+                    "log": failure.log,
+                });
+                let _ = set_pull(pg, server_id, &ident, pull, None).await;
+                crate::upkeep::notify_built(
+                    pg,
+                    &server,
+                    notify_to,
+                    Err(format!("the image build failed: {}", failure.message)),
+                )
+                .await;
+            }
+        }
+    })
+}
+
+/// The rows this api is building right now. A row that reads "building"
+/// with a heartbeat nobody renewed was left so by an api that stopped
+/// mid-build: `resume_builds` starts it again rather than let it read
+/// "building" forever.
+fn building() -> &'static Mutex<HashSet<String>> {
+    static BUILDING: LazyLock<Mutex<HashSet<String>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    &BUILDING
+}
+
+/// One row's claim on `building()`, released however the build ends.
+struct Building(String);
+
+impl Building {
+    fn claim(server_id: &str) -> Option<Building> {
+        let mut set = building().lock().unwrap_or_else(|p| p.into_inner());
+        set.insert(server_id.to_string())
+            .then(|| Building(server_id.to_string()))
     }
+}
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        building()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// The builds whose heartbeat went quiet before `now` - `STALE_MS`: left
+/// reading "building" by an api that stopped (a restart, a deploy) mid-build.
+/// A row the POST wrote carries a fresh beat from the start, so its own
+/// build is never taken for one of these.
+pub async fn stale_builds(pg: &PgPool, now: i64) -> Result<Vec<String>, String> {
+    sqlx::query_scalar(
+        "select id::text from mcp_servers \
+          where package->'build' is not null \
+            and package->'build' <> 'null'::jsonb \
+            and package->'pull'->>'state' = 'building' \
+            and (case when jsonb_typeof(package->'pull'->'heartbeatAt') = 'number' \
+                      then (package->'pull'->>'heartbeatAt')::numeric else 0 end) < $1::bigint \
+          order by id",
+    )
+    .bind(now - STALE_MS)
+    .fetch_all(pg)
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// A stale beat, claimed: the one api that renews it resumes the work;
+/// every other api running the same pass finds it fresh and leaves it.
+pub(crate) fn claim_stale_beat(beat: Option<&mut Map<String, Value>>, now: i64) -> bool {
+    let Some(beat) = beat else {
+        return false;
+    };
+    let last = beat.get("heartbeatAt").and_then(Value::as_i64).unwrap_or(0);
+    if now - last < STALE_MS {
+        return false;
+    }
+    beat.insert("heartbeatAt".into(), json!(now));
+    true
+}
+
+/// Start again every build an api left reading "building" when it stopped.
+/// The scheduled pass runs it (30 s after boot, then every 5 min).
+pub async fn resume_builds(pg: &PgPool, sb: &SecretBox) {
+    let now = now_ms();
+    let ids = match stale_builds(pg, now).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!("[mcp/pkg] build resume read failed: {e}");
+            return;
+        }
+    };
+    for id in ids {
+        if building()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&id)
+        {
+            continue;
+        }
+        let claimed = mutate_package(pg, &id, |doc| {
+            let Some(pull) = doc.get_mut("pull").and_then(Value::as_object_mut) else {
+                return false;
+            };
+            pull.get("state").and_then(Value::as_str) == Some("building")
+                && claim_stale_beat(Some(pull), now)
+        })
+        .await;
+        if matches!(claimed, Ok(Some(_))) {
+            tracing::info!(
+                "[mcp/pkg] resuming the image build of {id}, left building by an api that stopped"
+            );
+            let (pg, sb) = (pg.clone(), sb.clone());
+            tokio::spawn(async move { build_and_pin(&pg, &sb, &id, "talaria", None, true).await });
+        }
+    }
+}
+
+/// The images this api is rebuilding because its daemon lost them.
+fn local_rebuilds() -> &'static Mutex<HashSet<String>> {
+    static REBUILDS: LazyLock<Mutex<HashSet<String>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    &REBUILDS
+}
+
+/// A built image this daemon no longer has (pruned, or the deployment moved
+/// hosts) is rebuilt from its recipe in the background; the call that found
+/// it gone is told so rather than handed docker's "pull access denied". The
+/// rebuild is THIS host's: the row's shared pull state stays as it is, since
+/// another api on another daemon may hold the image and serve it.
+async fn rebuild_if_gone(
+    pg: &PgPool,
+    sb: &SecretBox,
+    server: &McpServer,
+    spec: &PkgSpec,
+) -> Result<(), String> {
+    let Some(build) = &spec.build else {
+        return Ok(());
+    };
+    if talaria_mcp_source::image_present(&spec.image).await {
+        return Ok(());
+    }
+    let first = local_rebuilds()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(spec.image.clone());
+    if first {
+        let (pg, sb, id) = (pg.clone(), sb.clone(), server.id.clone());
+        let (image, build) = (spec.image.clone(), build.clone());
+        tokio::spawn(async move {
+            rebuild_here(&pg, &sb, &id, &image, &build).await;
+            local_rebuilds()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&image);
+        });
+    }
+    Err(format!(
+        "this server's image is gone from this host; rebuilding it from {} — try again in a few minutes",
+        build.describe()
+    ))
+}
+
+/// Rebuild a lost image here from the stored recipe. A recipe stored before
+/// the generated Dockerfile was kept with it can come out under another tag
+/// (the generator moved on); the row then follows the tag that now exists,
+/// or every later call would find the old one gone again.
+async fn rebuild_here(
+    pg: &PgPool,
+    sb: &SecretBox,
+    server_id: &str,
+    image: &str,
+    build: &talaria_mcp_source::RepoBuild,
+) {
+    let creds = talaria_apps::lifecycle::PlatformCredentials {
+        pg,
+        sb,
+        actor: "talaria",
+    };
+    let opts = talaria_mcp_source::BuildOpts {
+        fresh_base: false,
+        labels: build_labels(),
+    };
+    match talaria_mcp_source::build_image(&creds, build, opts).await {
+        Ok(built) if built.image != image => {
+            tracing::warn!(
+                "[mcp/pkg] {} rebuilt as {} (it was {image}); the row follows",
+                build.describe(),
+                built.image
+            );
+            let Ok(recipe) = serde_json::to_value(&built.build) else {
+                return;
+            };
+            let next = built.image.clone();
+            let _ = mutate_package(pg, server_id, |doc| {
+                if doc.get("image").and_then(Value::as_str) != Some(image) {
+                    return false;
+                }
+                doc.insert("build".into(), recipe);
+                doc.insert("image".into(), Value::String(next.clone()));
+                doc.insert("identifier".into(), Value::String(next));
+                true
+            })
+            .await;
+        }
+        Ok(_) => tracing::info!("[mcp/pkg] rebuilt the lost image {image}"),
+        Err(failure) => {
+            tracing::warn!(
+                "[mcp/pkg] rebuilding the lost image {image} failed: {}",
+                failure.message
+            );
+            crate::registry::record_probe(
+                pg,
+                server_id,
+                crate::registry::ProbeState::Error,
+                &format!(
+                    "this host lost the server's image and could not rebuild it: {}",
+                    failure.message
+                ),
+            )
+            .await;
+        }
+    }
+}
+
+// ── the image sweep ─────────────────────────────────────────────────────────
+
+/// Remove the repository-built images THIS instance made (its owner label)
+/// that no row needs any more — not what a server runs, not what it would
+/// roll back to, not what an update in flight is building — once they are
+/// an hour old. Per host: the package pass runs it on each api, against its
+/// own daemon. `docker rmi` without force: an image a container still uses
+/// stays.
+pub async fn gc_images(pg: &PgPool) {
+    // Nothing is swept while this api builds or starts a package: a build
+    // re-tags images, and an install's final tag reaches its row only when
+    // the build ends.
+    if !building()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_empty()
+        || !spawning()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    {
+        return;
+    }
+    let instance_filter = format!("label={LABEL_INSTANCE}={}", instance());
+    let listing = match talaria_fleet_docker::docker(
+        &[
+            "images",
+            "--filter",
+            "label=talaria.mcp.source",
+            "--filter",
+            &instance_filter,
+            "--format",
+            "{{.Repository}}:{{.Tag}}\t{{.ID}}",
+        ],
+        Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok((out, _)) => out,
+        Err(e) => {
+            tracing::warn!("[mcp/pkg] image sweep listing failed: {e}");
+            return;
+        }
+    };
+    // `docker images` has no labels column: when each was built comes from
+    // one inspect of the images listed.
+    let ids: BTreeSet<&str> = listing
+        .lines()
+        .filter_map(|l| l.split('\t').nth(1))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let format = format!("{{{{.Id}}}}\t{{{{index .Config.Labels \"{LABEL_BUILT}\"}}}}");
+    let mut args = vec!["image", "inspect", "--format", format.as_str()];
+    args.extend(ids.iter().copied());
+    let inspected = match talaria_fleet_docker::docker(&args, Duration::from_secs(30)).await {
+        Ok((out, _)) => out,
+        Err(e) => {
+            tracing::warn!("[mcp/pkg] image sweep inspect failed: {e}");
+            return;
+        }
+    };
+    // The rows last, so a row written while docker answered still counts —
+    // and no sweep at all while any row, on any api, builds, pulls or runs.
+    let rows: Vec<(Option<Value>,)> =
+        match sqlx::query_as("select package from mcp_servers where package is not null")
+            .fetch_all(pg)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("[mcp/pkg] image sweep read failed: {e}");
+                return;
+            }
+        };
+    let packages: Vec<&Value> = rows.iter().filter_map(|(p,)| p.as_ref()).collect();
+    if packages.iter().any(|p| package_busy(p)) {
+        return;
+    }
+    let referenced: HashSet<String> = packages.iter().flat_map(|p| images_of(p)).collect();
+    let listing = with_built_labels(&listing, &inspected);
+    let id_of: HashMap<&str, &str> = listing
+        .lines()
+        .filter_map(|l| {
+            let mut cols = l.split('\t');
+            Some((cols.next()?.trim(), cols.next()?.trim()))
+        })
+        .collect();
+    for gone in gc_candidates(&listing, &referenced, now_ms(), 60 * 60_000) {
+        // By id, as listed: a tag a build has since moved to a new image
+        // keeps that image (only the old one, left untagged, can go).
+        let id = id_of.get(gone.as_str()).copied().unwrap_or(gone.as_str());
+        match talaria_fleet_docker::docker(&["rmi", id], Duration::from_secs(60)).await {
+            Ok(_) => tracing::info!("[mcp/pkg] removed the unused image {gone} ({id})"),
+            Err(e) => tracing::debug!("[mcp/pkg] kept {gone}: {e}"),
+        }
+    }
+}
+
+/// A package document with work in flight: a build or a pull, or an update
+/// run that has not ended. Pure.
+pub(crate) fn package_busy(package: &Value) -> bool {
+    let pull = package.pointer("/pull/state").and_then(Value::as_str);
+    let run = package.pointer("/upkeep/run/phase").and_then(Value::as_str);
+    matches!(pull, Some("building" | "pulling"))
+        || matches!(run, Some("preparing" | "switching" | "verifying"))
+}
+
+/// Every image a package document still needs: what it runs, what it rolls
+/// back to, and what an update in flight is building. Pure.
+pub(crate) fn images_of(package: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for doc in [Some(package), package.get("previous")]
+        .into_iter()
+        .flatten()
+    {
+        for key in ["image", "identifier"] {
+            if let Some(s) = doc.get(key).and_then(Value::as_str)
+                && !s.is_empty()
+            {
+                out.push(s.to_string());
+            }
+        }
+    }
+    if let Some(s) = package.pointer("/upkeep/run/image").and_then(Value::as_str) {
+        out.push(s.to_string());
+    }
+    out
+}
+
+/// The images to remove from a `docker images` listing (`repo:tag \t id \t
+/// labels`): unreferenced, or dangling, and built at least `min_age_ms`
+/// ago by the `LABEL_BUILT` label. An image whose age cannot be read stays.
+/// A dangling one goes by its id. Pure, pinned by tests.
+/// `docker images` lines (`ref<TAB>short id`) joined with an inspect's
+/// `sha256:<id><TAB><built>` lines into the listing `gc_candidates` reads
+/// (`ref<TAB>id<TAB>talaria.mcp.built=<ms>`). An image the inspect did not
+/// name keeps no build time, and `gc_candidates` leaves it alone. Pure.
+pub(crate) fn with_built_labels(listing: &str, inspected: &str) -> String {
+    let built: HashMap<&str, &str> = inspected
+        .lines()
+        .filter_map(|l| {
+            let (id, when) = l.split_once('\t')?;
+            let id = id.trim();
+            let id = id.strip_prefix("sha256:").unwrap_or(id);
+            let when = when.trim();
+            (!when.is_empty() && when != "<no value>").then_some((id, when))
+        })
+        .collect();
+    listing
+        .lines()
+        .filter_map(|l| {
+            let (reference, id) = l.split_once('\t')?;
+            let id = id.trim();
+            let when = built
+                .iter()
+                .find(|(full, _)| !id.is_empty() && full.starts_with(id))
+                .map(|(_, w)| *w);
+            Some(match when {
+                Some(w) => format!("{reference}\t{id}\t{LABEL_BUILT}={w}"),
+                None => format!("{reference}\t{id}\t"),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn gc_candidates(
+    listing: &str,
+    referenced: &HashSet<String>,
+    now: i64,
+    min_age_ms: i64,
+) -> Vec<String> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let reference = cols.next()?.trim();
+            let id = cols.next()?.trim();
+            let labels = cols.next().unwrap_or("");
+            let built = labels
+                .split(',')
+                .find_map(|kv| kv.trim().strip_prefix(&format!("{LABEL_BUILT}=")))
+                .and_then(|v| v.trim().parse::<i64>().ok())?;
+            if now - built < min_age_ms || reference.is_empty() || id.is_empty() {
+                return None;
+            }
+            if reference.starts_with("<none>") {
+                return Some(id.to_string());
+            }
+            (!referenced.contains(reference)).then(|| reference.to_string())
+        })
+        .collect()
 }
 
 /// Desired-state pass: remove strays a previous api life left (stdio
@@ -1137,13 +2121,21 @@ pub async fn reconcile(pg: &PgPool) {
             return;
         }
     };
-    // Containers still wanted: live stdio children, or enabled http rows.
+    // Containers still wanted: live stdio children, children still in their
+    // first handshake, or enabled http rows.
     let mut wanted: std::collections::HashSet<String> = children()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .keys()
         .map(|n| container_name(n))
         .collect();
+    wanted.extend(
+        spawning()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|n| container_name(n)),
+    );
     for (name, enabled, package) in &rows {
         let Some(spec) = package.as_ref().and_then(PkgSpec::of) else {
             continue;
@@ -1186,6 +2178,7 @@ pub async fn reconcile(pg: &PgPool) {
 pub async fn pkg_status(spec: &PkgSpec, server_name: &str) -> String {
     match spec.pull_state.as_str() {
         "pulling" => return "pulling".into(),
+        "building" => return "building".into(),
         "error" => return "error".into(),
         _ => {}
     }
@@ -1217,18 +2210,32 @@ pub async fn pkg_status(spec: &PkgSpec, server_name: &str) -> String {
 }
 
 /// The scheduled desired-state pass (5 min; per-instance — the containers
-/// being reconciled belong to this deployment's own daemon).
-pub fn register_pkg_reconcile_job(pg: PgPool) {
+/// and images being reconciled belong to this deployment's own daemon): the
+/// stray containers, the builds and update runs an api left half done when
+/// it stopped (`resume_builds`, `upkeep::resume_runs` — each claims what it
+/// resumes, so two apis never both take one), the images no row needs any
+/// more (`gc_images`), and the scratch checkouts a stopped api left in the
+/// temp dir.
+pub fn register_pkg_reconcile_job(pg: PgPool, sb: SecretBox) {
     talaria_scheduler::register_job(talaria_scheduler::JobSpec {
         name: talaria_scheduler::JobName::McpPkgReconcile,
         every_ms: 5 * 60_000,
         first_run_delay_ms: Some(30_000),
-        max_run_ms: Some(60_000),
+        max_run_ms: Some(4 * 60_000),
         per_instance: true,
         run: Arc::new(move || {
-            let pg = pg.clone();
+            let (pg, sb) = (pg.clone(), sb.clone());
             Box::pin(async move {
                 reconcile(&pg).await;
+                resume_builds(&pg, &sb).await;
+                crate::upkeep::resume_runs(&pg, &sb).await;
+                gc_images(&pg).await;
+                // A build or a resolve takes at most 30 minutes; a scratch
+                // checkout twice that old belongs to an api that stopped.
+                let _ = tokio::task::spawn_blocking(|| {
+                    talaria_mcp_source::sweep_scratch(Duration::from_secs(2 * 60 * 60))
+                })
+                .await;
                 Ok(None)
             })
         }),
@@ -1238,6 +2245,86 @@ pub fn register_pkg_reconcile_job(pg: PgPool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sweep_waits_while_any_package_builds_pulls_or_runs() {
+        let at = |pull: &str, run: Option<&str>| {
+            let mut doc = json!({ "kind": "oci", "pull": { "state": pull } });
+            if let Some(phase) = run {
+                doc["upkeep"] = json!({ "run": { "phase": phase } });
+            }
+            doc
+        };
+        assert!(package_busy(&at("building", None)));
+        assert!(package_busy(&at("pulling", None)));
+        assert!(package_busy(&at("ready", Some("verifying"))));
+        assert!(!package_busy(&at("ready", Some("done"))));
+        assert!(!package_busy(&at("error", Some("failed"))));
+    }
+
+    #[test]
+    fn the_sweep_reads_build_times_from_an_inspect_not_the_images_listing() {
+        let listing = "talaria-mcp-src/a:1\tabc123def456\ntalaria-mcp-src/b:2\t0123456789ab\n<none>:<none>\tfff000fff000";
+        let inspected = format!(
+            "sha256:abc123def456{}\t1000\nsha256:0123456789ab{}\t<no value>\n",
+            "0".repeat(52),
+            "1".repeat(52)
+        );
+        let joined = with_built_labels(listing, &inspected);
+        assert_eq!(
+            joined,
+            "talaria-mcp-src/a:1\tabc123def456\ttalaria.mcp.built=1000\n\
+             talaria-mcp-src/b:2\t0123456789ab\t\n\
+             <none>:<none>\tfff000fff000\t"
+        );
+        // Old enough and unreferenced: only the one with a build time goes.
+        let gone = gc_candidates(&joined, &HashSet::new(), 10_000_000, 1_000);
+        assert_eq!(gone, vec!["talaria-mcp-src/a:1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_on_purpose_clears_the_crash_loop_debounce() {
+        let name = "debounce-probe";
+        spawn_ms()
+            .lock()
+            .unwrap()
+            .insert(name.into(), (now_ms() as u64, "fp".into()));
+        stop_pkg(name).await;
+        assert!(!spawn_ms().lock().unwrap().contains_key(name));
+    }
+
+    #[tokio::test]
+    async fn a_second_first_call_waits_for_the_spawn_in_flight() {
+        let lock = spawn_lock("race-probe");
+        let held = lock.clone().lock_owned().await;
+        // The same server's lock is the same lock; another server's is not.
+        assert!(spawn_lock("race-probe").try_lock().is_err());
+        assert!(spawn_lock("race-other").try_lock().is_ok());
+        drop(held);
+        assert!(spawn_lock("race-probe").try_lock().is_ok());
+        // A spawn in flight is spared by reconcile until it settles.
+        {
+            let _mark = Spawning::mark("race-probe");
+            assert!(spawning().lock().unwrap().contains("race-probe"));
+        }
+        assert!(!spawning().lock().unwrap().contains("race-probe"));
+    }
+
+    #[test]
+    fn a_dying_package_is_quoted_without_its_secrets() {
+        let mut sealed = SealedDoc::default();
+        sealed.env.insert("API_KEY".into(), "sk-live-123456".into());
+        sealed.args.insert(0, "abc".into()); // too short to redact safely
+        let words = vec![
+            "using key sk-live-123456".to_string(),
+            "exec /app/.venv/bin/srv: permission denied".to_string(),
+        ];
+        assert_eq!(
+            said(&words, &sealed),
+            " — it said: using key <redacted> / exec /app/.venv/bin/srv: permission denied"
+        );
+        assert_eq!(said(&[], &sealed), "");
+    }
 
     fn spec_json(kind: &str, transport: &str) -> Value {
         json!({
@@ -1337,12 +2424,14 @@ mod tests {
         assert!(argv.contains(&"-d".to_string()));
         assert!(!argv.contains(&"-i".to_string()));
         assert!(argv.windows(2).any(|w| w == ["-p", "127.0.0.1::8080"]));
-        assert!(argv.contains(&"ghcr.io/example/srv".to_string()));
+        // No digest pinned yet: the image at its declared version, never
+        // the bare image (which docker would take as `latest`).
+        assert!(argv.contains(&"ghcr.io/example/srv:1.2.3".to_string()));
         // The network is a docker flag, so it precedes the image; anything
         // after the image is the package's own argv.
         let image = argv
             .iter()
-            .position(|a| a == "ghcr.io/example/srv")
+            .position(|a| a == "ghcr.io/example/srv:1.2.3")
             .unwrap();
         let network = argv
             .windows(2)
@@ -1365,7 +2454,124 @@ mod tests {
         let spec = PkgSpec::of(&spec_json("oci", "stdio")).unwrap();
         let argv = pkg_argv(&spec, &SealedDoc::default(), "c", DNS, None, &[]).unwrap();
         assert!(argv.contains(&"-i".to_string()));
-        assert_eq!(argv.last().unwrap(), "ghcr.io/example/srv");
+        assert_eq!(argv.last().unwrap(), "ghcr.io/example/srv:1.2.3");
+        // Pinned: the digest the pull recorded, whatever the tag says.
+        let mut doc = spec_json("oci", "stdio");
+        doc["imageDigest"] = json!("ghcr.io/example/srv@sha256:abc");
+        let spec = PkgSpec::of(&doc).unwrap();
+        let argv = pkg_argv(&spec, &SealedDoc::default(), "c", DNS, None, &[]).unwrap();
+        assert_eq!(argv.last().unwrap(), "ghcr.io/example/srv@sha256:abc");
+    }
+
+    #[test]
+    fn an_oci_reference_carries_its_declared_tag() {
+        assert_eq!(oci_ref("ghcr.io/x/y", Some("v1.2")), "ghcr.io/x/y:v1.2");
+        assert_eq!(oci_ref("ghcr.io/x/y:v1", Some("v2")), "ghcr.io/x/y:v1");
+        assert_eq!(oci_ref("localhost:5000/x/y", None), "localhost:5000/x/y");
+        assert_eq!(
+            oci_ref("localhost:5000/x/y", Some("3")),
+            "localhost:5000/x/y:3"
+        );
+        assert_eq!(oci_ref("x/y@sha256:abc", Some("v1")), "x/y@sha256:abc");
+        assert_eq!(oci_ref("x/y", Some(" ")), "x/y");
+    }
+
+    #[test]
+    fn a_fingerprint_moves_with_what_a_spawn_reads_and_nothing_else() {
+        let base = spec_json("npm", "stdio");
+        let fp = |doc: &Value, env: Option<&str>| PkgSpec::of(doc).unwrap().fingerprint(env);
+        let a = fp(&base, Some("v2:1:sealed"));
+        assert_eq!(a, fp(&base, Some("v2:1:sealed")), "stable");
+        assert_eq!(a.len(), 16);
+        let mut v = base.clone();
+        v["version"] = json!("1.2.4");
+        assert_ne!(a, fp(&v, Some("v2:1:sealed")), "a new version");
+        assert_ne!(a, fp(&base, Some("v2:1:resealed")), "new credentials");
+        let mut args = base.clone();
+        args["runArgs"] = json!([{ "type": "positional", "value": "--x" }]);
+        assert_ne!(a, fp(&args, Some("v2:1:sealed")), "new run arguments");
+        // What a spawn does not read moves nothing: the pull state, the
+        // update bookkeeping, the description of the source.
+        let mut other = base.clone();
+        other["pull"] = json!({ "state": "ready", "heartbeatAt": 5 });
+        other["upkeep"] = json!({ "check": { "checkedAt": 1 } });
+        other["previous"] = json!({ "kind": "npm" });
+        assert_eq!(a, fp(&other, Some("v2:1:sealed")));
+    }
+
+    #[test]
+    fn identity_is_the_recipe_for_a_build_and_the_package_otherwise() {
+        let npm = json!({ "kind": "npm", "identifier": "x", "version": "1", "pull": { "state": "ready" } });
+        let mut moved = npm.clone();
+        moved["pull"] = json!({ "state": "error" });
+        assert_eq!(identity(&npm), identity(&moved), "pull is not identity");
+        moved["version"] = json!("2");
+        assert_ne!(identity(&npm), identity(&moved));
+        let built = json!({
+            "kind": "oci", "identifier": "talaria-mcp-src/a:1-x", "image": "talaria-mcp-src/a:1-x",
+            "build": { "url": "https://github.com/o/r", "sha": "s1", "path": "", "recipe": "node", "context": "", "entry": "i.js" },
+        });
+        let mut retagged = built.clone();
+        retagged["image"] = json!("talaria-mcp-src/a:1-y");
+        retagged["build"]["base"] = json!("node:22-slim@sha256:1");
+        assert_eq!(
+            identity(&built),
+            identity(&retagged),
+            "the built tag is written back, not identity"
+        );
+        let mut next = built.clone();
+        next["build"]["sha"] = json!("s2");
+        assert_ne!(identity(&built), identity(&next));
+    }
+
+    #[test]
+    fn a_stale_beat_is_claimed_once() {
+        let mut beat = serde_json::Map::new();
+        beat.insert("heartbeatAt".into(), json!(1_000));
+        assert!(claim_stale_beat(Some(&mut beat), 1_000 + STALE_MS));
+        assert_eq!(beat["heartbeatAt"], json!(1_000 + STALE_MS));
+        // Renewed by that claim: the next api to look finds it fresh.
+        assert!(!claim_stale_beat(Some(&mut beat), 1_000 + STALE_MS + 5));
+        let mut never = serde_json::Map::new();
+        assert!(claim_stale_beat(Some(&mut never), STALE_MS));
+        assert!(!claim_stale_beat(None, STALE_MS));
+    }
+
+    #[test]
+    fn the_image_sweep_takes_only_old_unreferenced_or_dangling_images() {
+        let now = 10 * 60 * 60_000;
+        let hour = 60 * 60_000;
+        let old = now - 2 * hour;
+        let young = now - 5 * 60_000;
+        let listing = format!(
+            "talaria-mcp-src/a:1-x\tid1\ttalaria.mcp.instance=t,{LABEL_BUILT}={old}\n\
+             talaria-mcp-src/a:2-x\tid2\t{LABEL_BUILT}={old},talaria.mcp.source=u@s\n\
+             talaria-mcp-src/a:3-x\tid3\t{LABEL_BUILT}={young}\n\
+             <none>:<none>\tid4\t{LABEL_BUILT}={old}\n\
+             talaria-mcp-src/a:5-x\tid5\ttalaria.mcp.source=u@s\n"
+        );
+        let referenced: HashSet<String> = ["talaria-mcp-src/a:1-x".to_string()].into();
+        assert_eq!(
+            gc_candidates(&listing, &referenced, now, hour),
+            vec!["talaria-mcp-src/a:2-x".to_string(), "id4".to_string()],
+            "referenced (1), too young (3) and of unknown age (5) stay"
+        );
+        let doc = json!({
+            "image": "talaria-mcp-src/a:3-x", "identifier": "talaria-mcp-src/a:3-x",
+            "previous": { "image": "talaria-mcp-src/a:2-x" },
+            "upkeep": { "run": { "image": "talaria-mcp-src/a:4-x" } },
+        });
+        let mut refs = images_of(&doc);
+        refs.sort();
+        refs.dedup();
+        assert_eq!(
+            refs,
+            vec![
+                "talaria-mcp-src/a:2-x",
+                "talaria-mcp-src/a:3-x",
+                "talaria-mcp-src/a:4-x"
+            ]
+        );
     }
 
     #[test]

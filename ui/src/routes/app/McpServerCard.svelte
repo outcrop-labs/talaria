@@ -15,12 +15,17 @@
   import McpCredentialsModal from './McpCredentialsModal.svelte'
   import McpOauthAppSetup from './McpOauthAppSetup.svelte'
   import McpServerMark from './McpServerMark.svelte'
+  import { openServerDialog } from './mcp-dialogs'
+  import { checkNow, rebuild, rollBack, type ActionAnswer } from './mcp-upkeep-actions'
   import {
     STATUS_DOT,
     connectPopup,
     healthChecked,
     isInternalServer,
+    lastRunFailed,
     patchServer,
+    runActive,
+    updateAvailable,
     serverDomain,
     ownMark,
     serverMarkDomains,
@@ -45,7 +50,23 @@
   let manageOpen = $state(false)
   let credentialsOpen = $state(false)
   let oauthOpen = $state(false)
+  /** What an upkeep action answered (a check's "2.3.0 is available"). */
+  let note = $state<string | null>(null)
   const refresh = () => qc.invalidateQueries({ queryKey: ['mcp-servers'] })
+  const admin = $derived(session.data?.role === 'admin')
+  // Keeping a package current is an admin's: the routes refuse anyone else.
+  const upkeep = $derived(s.package ? (s.upkeep ?? null) : null)
+  const running = $derived(runActive(upkeep?.run))
+  const next = $derived(updateAvailable(upkeep))
+  const failedRun = $derived(lastRunFailed(upkeep))
+  const act = async (f: () => Promise<ActionAnswer | null>) => {
+    error = null
+    note = null
+    const out = await f()
+    if (out?.error) error = out.error
+    else if (out?.note) note = out.note
+    await refresh()
+  }
 
   const patch = async (body: unknown) => {
     error = null
@@ -111,6 +132,15 @@
     }
     if (verdict.action === 'setup-oauth-app' && s.oauthMeta) {
       return { name: 'Set up OAuth app', short: 'Set up', title: verdict.detail ?? undefined, run: () => (oauthOpen = true) }
+    }
+    // A build or pull that failed has one way forward: try it again.
+    if (verdict.kind === 'image-failed' && admin && upkeep?.canRebuild) {
+      return {
+        name: s.package?.build ? 'Retry the build' : 'Retry',
+        short: 'Retry',
+        title: verdict.detail ?? undefined,
+        run: () => void act(() => rebuild(s)),
+      }
     }
     if (healthChecked(s) && (verdict.kind === 'unreachable' || verdict.kind === 'error' || verdict.kind === 'untested')) {
       return {
@@ -186,7 +216,31 @@
       ...rest.filter((item) => typeof item === 'string' || item.label !== fixing?.name),
     ]
   }
+  // A package server's upkeep, admins only: the update the check found (or
+  // a change of what a repository install follows), the check itself,
+  // rebuild, roll back, its settings, and whether updates apply themselves.
+  const upkeepMenu = (): ContextMenuEntry[] => {
+    if (!admin || !s.package) return []
+    const u = upkeep
+    const source = s.package.source
+    return [
+      ...(next
+        ? [{ label: `Update to ${next.label}`, disabled: running, onSelect: () => openServerDialog('update', s.name) }]
+        : source
+          ? [{ label: 'Change version', disabled: running, onSelect: () => openServerDialog('update', s.name) }]
+          : []),
+      ...(u?.updatable ? [{ label: 'Check for updates', disabled: running, onSelect: () => void act(() => checkNow(s)) }] : []),
+      ...(u?.canRebuild && verdict.kind !== 'image-failed'
+        ? [{ label: s.package.build ? 'Rebuild image' : 'Fetch again', disabled: running, onSelect: () => void act(() => rebuild(s)) }]
+        : []),
+      ...(u?.previous ? [{ label: `Roll back to ${u.previous}`, disabled: running, onSelect: () => void act(() => rollBack(s)) }] : []),
+      { label: 'Settings', onSelect: () => openServerDialog('configure', s.name) },
+      ...(u?.updatable ? [{ label: 'Update automatically', checked: u.autoUpdate, onSelect: () => void patch({ autoUpdate: !u.autoUpdate }) }] : []),
+      'sep' as const,
+    ]
+  }
   const settingsMenu = (): ContextMenuEntry[] => [
+    ...upkeepMenu(),
     ...(external && !s.package && s.authMode === 'org'
       ? [{ label: s.headerKeys?.length ? 'Edit credentials' : 'Set credentials', onSelect: () => (credentialsOpen = true) }]
       : []),
@@ -263,6 +317,11 @@
       {#if stale.length && s.enabled}
         <Chip class="-my-px" tone="warn" title={`${count(stale.length, 'agent')} named tools this server no longer offers. Manage shows which.`}>Tools changed</Chip>
       {/if}
+      {#if next}
+        <Chip class="-my-px" tone="accent" title={`${next.label} is available. It runs ${upkeep?.current} and follows ${upkeep?.tracks}.`}>Update available</Chip>
+      {:else if failedRun && !running}
+        <Chip class="-my-px" tone="warn" title={failedRun}>Update failed</Chip>
+      {/if}
     {/snippet}
     {#snippet status()}
       <!-- A fixed width, so the dot after it starts at one place down the list. -->
@@ -278,12 +337,32 @@
 
     {#if fix}
       <SettingsRowAction label={`${fix.name}: ${s.label}`} title={fix.title} disabled={checking} onclick={fix.run}>{fix.short}</SettingsRowAction>
+    {:else if next && admin}
+      <SettingsRowAction label={`Update ${s.label} to ${next.label}`} title={`${next.label} is available`} onclick={() => openServerDialog('update', s.name)}>
+        Update
+      </SettingsRowAction>
     {/if}
     <SettingsRowMenu label={`Actions for ${s.label}`} items={menu} />
   </SettingsRow>
   {#if error}<div class="px-5 pb-4 font-sans text-[13px] leading-5 text-danger" role="alert">{error}</div>{/if}
+  {#if note && !error}<div class="px-5 pb-4 font-sans text-[13px] leading-5 text-muted" role="status">{note}</div>{/if}
 
-  {#if manageOpen}<McpServerModal server={s} fix={manageFix} onClose={() => (manageOpen = false)} onRemove={s.builtin ? undefined : () => void remove()} />{/if}
+  {#if manageOpen}
+    <McpServerModal
+      server={s}
+      fix={manageFix}
+      onClose={() => (manageOpen = false)}
+      onRemove={s.builtin ? undefined : () => void remove()}
+      onUpdate={() => {
+        manageOpen = false
+        openServerDialog('update', s.name)
+      }}
+      onConfigure={() => {
+        manageOpen = false
+        openServerDialog('configure', s.name)
+      }}
+    />
+  {/if}
   {#if credentialsOpen}<McpCredentialsModal server={s} onClose={() => (credentialsOpen = false)} />{/if}
   {#if oauthOpen && s.oauthMeta}
     <McpOauthAppSetup
