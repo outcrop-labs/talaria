@@ -1,25 +1,13 @@
 <script lang="ts">
-  import { createRawSnippet, mount, unmount, type Snippet } from 'svelte'
   import Combobox from '@/components/ui/Combobox.svelte'
   import type { ComboOption } from '@/components/ui/combobox'
   import type { ControlSize } from '@/components/ui/control'
-  import ProviderMark from '@/components/fleet/ProviderMark.svelte'
+  import { markIcon } from '@/components/fleet/provider-mark-icon'
   import type { LlmEndpoint, ModelTarget } from '@/lib/fleet-defs'
   import { useModelNames } from '@/components/models/model-names.svelte'
 
   // Unit separator — never appears in provider/model ids.
   const SEP = '␟'
-
-  // ComboOption.icon is a zero-arg snippet; bridge a <ProviderMark> into one
-  // (createRawSnippet renders a shell, the component mounts inside it).
-  const markIcon = (provider: string, name?: string): Snippet =>
-    createRawSnippet(() => ({
-      render: () => '<span style="display:contents"></span>',
-      setup(target) {
-        const mark = mount(ProviderMark, { target, props: { provider, name } })
-        return () => unmount(mark)
-      },
-    }))
 
   /** One searchable picker over every provider's model catalog (Models tab
    *  curates it). Picking sets endpoint + model together; the current value

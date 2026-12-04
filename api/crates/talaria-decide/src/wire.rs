@@ -126,7 +126,7 @@ pub(crate) async fn dispatch(
         report.tokens_out = add(report.tokens_out, this.tokens_out);
         report.model = report.model.or(this.model);
         // A 2xx that is a failure in its own words.
-        if let Some(e) = refusal_in_body(&reply) {
+        if let Some(e) = refusal_in_body(&reply, key.as_deref()) {
             tracing::warn!("decide: {url} answered 2xx with an error: {}", e.sentence());
             refused = refused.or(Some(e));
             continue;
@@ -466,23 +466,15 @@ async fn send(
         .await
         .map_err(NoAnswer::Unreachable)?;
     if !(200..300).contains(&status) {
-        let message = quoted(&text);
+        // The provider's own words, with the key this request carried struck
+        // from them: the message is logged and shown on the admin panel.
+        let message = talaria_gateway::provider::quote_refusal(&text, key);
         // Still logged — a call site that fell back silently leaves this as
         // the only trace that it did.
         tracing::warn!("decide: {url} answered {status}: {message}");
         return Err(NoAnswer::Refused { status, message });
     }
     serde_json::from_str(&text).map_err(|_| NoAnswer::Unreadable)
-}
-
-/// The endpoint's own sentence, with any credential in it redacted. QUOTED,
-/// NOT PARAPHRASED — but an error body can echo the key it rejected, and the
-/// sentence travels on to a log line and to the admin panel, so a key-shaped
-/// span is replaced by the gateway's own redaction marker
-/// (`[redacted OpenAI key]`) before it goes anywhere. Every other word stays
-/// the endpoint's.
-fn quoted(text: &str) -> String {
-    talaria_gateway::guard::redact_secrets(&upstream_message(text), None).0
 }
 
 /// A 2xx THAT IS A FAILURE IN ITS OWN WORDS.
@@ -499,7 +491,7 @@ fn quoted(text: &str) -> String {
 /// `status` is the error's own `code` where it is an HTTP status (OpenRouter
 /// "will have the same status code as error.code"), and 200 — what actually
 /// arrived — where it is not.
-pub(crate) fn refusal_in_body(reply: &Value) -> Option<NoAnswer> {
+pub(crate) fn refusal_in_body(reply: &Value, sent_key: Option<&str>) -> Option<NoAnswer> {
     // An error member that says something: `null`, `{}` and `""` do not.
     fn present(e: &Value) -> bool {
         match e {
@@ -529,65 +521,11 @@ pub(crate) fn refusal_in_body(reply: &Value) -> Option<NoAnswer> {
         .unwrap_or(200);
     Some(NoAnswer::Refused {
         status,
-        message: quoted(&json!({ "error": error }).to_string()),
+        message: talaria_gateway::provider::quote_refusal(
+            &json!({ "error": error }).to_string(),
+            sent_key,
+        ),
     })
-}
-
-/// Pull the endpoint's OWN sentence out of an error body. Four envelopes, each
-/// one observed rather than guessed at:
-///
-///   `{"detail":{"error_type":…,"message":"…"}}`  TypeSafe's auth and model
-///                                                refusals
-///   `{"detail":[{"loc":…,"msg":"…"}]}`           FastAPI request validation
-///   `{"detail":"Not Found"}`                     a bare route miss
-///   `{"error":{"message":"…"}}`                  every OpenAI-compatible
-///                                                endpoint the chat wire talks to
-///
-/// Anything else falls back to the body itself, clipped: bytes we cannot parse
-/// are still the most informative thing we have, and a message of our own
-/// invention is the failure this whole function exists to undo.
-///
-/// THE FALLBACK IS REDACTED BEFORE IT IS CLIPPED. A key that straddles the cut
-/// would otherwise be shortened below its pattern's minimum length — a GitHub
-/// token cut at 35 of its 36 characters matches nothing — and go out nearly
-/// whole. A sentence pulled out of an envelope is never clipped, and `quoted`
-/// redacts it.
-fn upstream_message(text: &str) -> String {
-    let clipped = || {
-        let whole = talaria_gateway::guard::redact_secrets(text.trim(), None).0;
-        talaria_body::truncate_utf16(&whole, 300).to_string()
-    };
-    let Ok(v) = serde_json::from_str::<Value>(text) else {
-        return clipped();
-    };
-    let one = |x: &Value| -> Option<String> {
-        x.get("message")
-            .or_else(|| x.get("msg"))
-            .and_then(Value::as_str)
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-    };
-    let from = |field: &str| -> Option<String> {
-        match v.get(field)? {
-            Value::String(m) if !m.trim().is_empty() => Some(m.trim().to_string()),
-            Value::Object(_) => one(v.get(field)?),
-            // Several validation complaints join, because the one that matters
-            // is as likely to be the second as the first.
-            Value::Array(a) => {
-                let msgs: Vec<String> = a.iter().filter_map(one).collect();
-                if msgs.is_empty() {
-                    None
-                } else {
-                    Some(msgs.join("; "))
-                }
-            }
-            _ => None,
-        }
-    };
-    from("detail")
-        .or_else(|| from("error"))
-        .or_else(|| one(&v))
-        .unwrap_or_else(clipped)
 }
 
 // ── Asking the endpoint which models it accepts ──────────────────────────────
@@ -1846,71 +1784,51 @@ mod tests {
         assert!(close(weighted_position(&[0.0, 0.5, 0.5]), 1.5));
     }
 
+    #[tokio::test]
+    async fn a_refusal_that_echoes_the_bearer_never_carries_the_key() {
+        // An endpoint that echoes the bearer it was sent, as a hand-rolled
+        // proxy can. The refusal is logged and carried to the admin panel, so
+        // it quotes the endpoint's words with the key struck from them.
+        let http: HttpFetch = std::sync::Arc::new(
+            |_m: &str, _u: &str, _b: Option<&Value>, h: &[(&str, &str)], _t: u64| {
+                let auth = h
+                    .iter()
+                    .find(|(k, _)| *k == "authorization")
+                    .map(|(_, v)| v.to_string())
+                    .unwrap_or_default();
+                Box::pin(async move {
+                    Ok::<(u16, String), String>((
+                        401,
+                        format!(r#"{{"error":{{"message":"rejected {auth}"}}}}"#),
+                    ))
+                })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<(u16, String), String>> + Send>,
+                    >
+            },
+        );
+        let key = "sk-decide-not-a-real-key-0123456789";
+        let Err(NoAnswer::Refused { status, message }) = send(
+            &http,
+            "POST",
+            "http://127.0.0.1:9/v1/systemone",
+            Some(&json!({})),
+            Some(key),
+            1_000,
+        )
+        .await
+        else {
+            panic!("a 401 is a refusal");
+        };
+        assert_eq!(status, 401);
+        assert_eq!(message, "rejected Bearer [redacted key]");
+    }
+
     #[test]
     fn the_state_flattens_to_text_for_the_wires_that_take_one_string() {
         assert_eq!(state_text(&json!("plain")), "plain");
         assert_eq!(state_text(&json!(["a", "b"])), "a\nb");
         assert!(state_text(&json!({"k": "v"})).contains("\"k\""));
-    }
-
-    // ── What the provider said when it refused ───────────────────────────────
-
-    #[test]
-    fn the_refusal_body_is_read_in_every_envelope_these_endpoints_actually_send() {
-        // CAPTURED, not imagined — these three are verbatim what
-        // api.typesafe.ai answered to a real unauthenticated GET, a real bad
-        // bearer, and a real unknown path.
-        assert_eq!(
-            upstream_message(
-                r#"{"detail":{"error_type":"authentication_error","message":"Must supply an API key! Check your request and try again."}}"#
-            ),
-            "Must supply an API key! Check your request and try again."
-        );
-        assert_eq!(
-            upstream_message(
-                r#"{"detail":{"error_type":"authentication_error","message":"Cannot authenticate with the server. Please check your API key and try again."}}"#
-            ),
-            "Cannot authenticate with the server. Please check your API key and try again."
-        );
-        assert_eq!(upstream_message(r#"{"detail":"Not Found"}"#), "Not Found");
-
-        // FastAPI's validation shape, which the same service answers 422 with.
-        // Both complaints join: the one that matters is as likely to be the
-        // second.
-        assert_eq!(
-            upstream_message(
-                r#"{"detail":[{"loc":["body","model"],"msg":"field required"},{"loc":["body","state"],"msg":"not a valid dict"}]}"#
-            ),
-            "field required; not a valid dict"
-        );
-
-        // The OpenAI envelope — every endpoint the chat wire talks to.
-        assert_eq!(
-            upstream_message(
-                r#"{"error":{"message":"model not found","type":"invalid_request_error"}}"#
-            ),
-            "model not found"
-        );
-        // A top-level message is the simplest thing a custom endpoint sends.
-        assert_eq!(upstream_message(r#"{"message":"nope"}"#), "nope");
-    }
-
-    #[test]
-    fn an_unparseable_or_empty_refusal_falls_back_to_the_bytes_rather_than_to_a_sentence_of_ours() {
-        // The whole point: never substitute our guess for the endpoint's
-        // answer. Bytes we cannot parse are still the most informative thing
-        // available.
-        assert_eq!(upstream_message("  502 Bad Gateway\n"), "502 Bad Gateway");
-        assert_eq!(upstream_message("<html>nginx</html>"), "<html>nginx</html>");
-        // An envelope present but empty is not a message.
-        assert_eq!(
-            upstream_message(r#"{"detail":"   "}"#),
-            r#"{"detail":"   "}"#
-        );
-        assert_eq!(upstream_message(r#"{"detail":[]}"#), r#"{"detail":[]}"#);
-        // And it is clipped, so a megabyte of HTML cannot become a panel.
-        let long = format!("x{}", "y".repeat(1_000));
-        assert!(upstream_message(&long).chars().count() <= 310, "clipped");
     }
 
     // ── The catalog ──────────────────────────────────────────────────────────
@@ -2206,7 +2124,7 @@ mod tests {
         // page says arrives as a 200 once a provider has sent headers.
         let body = fixture("tests/fixtures/answers/openrouter-200-error.json");
         assert_eq!(
-            refusal_in_body(&body),
+            refusal_in_body(&body, None),
             Some(NoAnswer::Refused {
                 status: 502,
                 message: "Provider returned error".into(),
@@ -2225,7 +2143,7 @@ mod tests {
         // content. The content is not read as an answer.
         let body = fixture("tests/fixtures/answers/openrouter-chat-choice-error-200.json");
         assert_eq!(
-            refusal_in_body(&body),
+            refusal_in_body(&body, None),
             Some(NoAnswer::Refused {
                 status: 502,
                 message: "Provider disconnected mid-stream".into(),
@@ -2234,7 +2152,8 @@ mod tests {
         // Top-level, with no choices, on the chat wire as on System One.
         assert_eq!(
             refusal_in_body(
-                &json!({"id": "gen-1", "error": {"code": 429, "message": "Rate limit exceeded"}})
+                &json!({"id": "gen-1", "error": {"code": 429, "message": "Rate limit exceeded"}}),
+                None
             ),
             Some(NoAnswer::Refused {
                 status: 429,
@@ -2247,6 +2166,7 @@ mod tests {
     fn a_200_error_whose_code_is_not_a_status_keeps_the_status_that_arrived() {
         let got = refusal_in_body(
             &json!({"error": {"code": "invalid_api_key", "message": "missing API key"}}),
+            None,
         );
         assert_eq!(
             got,
@@ -2257,7 +2177,7 @@ mod tests {
         );
         // A bare string error is still the endpoint's sentence.
         assert_eq!(
-            refusal_in_body(&json!({"error": "Unauthorized"})),
+            refusal_in_body(&json!({"error": "Unauthorized"}), None),
             Some(NoAnswer::Refused {
                 status: 200,
                 message: "Unauthorized".into(),
@@ -2271,24 +2191,29 @@ mod tests {
         // is an answer.
         assert_eq!(
             refusal_in_body(
-                &json!({"answers": {"q": {"type": "noul", "noul": 0.5}}, "error": {"message": "x"}})
+                &json!({"answers": {"q": {"type": "noul", "noul": 0.5}}, "error": {"message": "x"}}),
+                None
             ),
             None
         );
         assert_eq!(
-            refusal_in_body(&fixture(
-                "tests/fixtures/answers/openrouter-decisions-200.json"
-            )),
+            refusal_in_body(
+                &fixture("tests/fixtures/answers/openrouter-decisions-200.json"),
+                None
+            ),
             None
         );
         assert_eq!(
-            refusal_in_body(&json!({"choices": [{"message": {"content": "YES"}}], "error": null})),
+            refusal_in_body(
+                &json!({"choices": [{"message": {"content": "YES"}}], "error": null}),
+                None
+            ),
             None
         );
-        assert_eq!(refusal_in_body(&json!({"error": {}})), None);
+        assert_eq!(refusal_in_body(&json!({"error": {}}), None), None);
         // A classifier's reply is an array; it has no error member at all.
         assert_eq!(
-            refusal_in_body(&json!([[{"label": "yes", "score": 0.9}]])),
+            refusal_in_body(&json!([[{"label": "yes", "score": 0.9}]]), None),
             None
         );
     }
@@ -2325,7 +2250,7 @@ mod tests {
         let key = format!("sk-proj-{}", "Q".repeat(32));
         let body = json!({"error": {"message": format!("Incorrect API key provided: {key}.")}})
             .to_string();
-        let said = quoted(&body);
+        let said = talaria_gateway::provider::quote_refusal(&body, None);
         assert!(!said.contains(&key), "{said}");
         assert!(
             said.starts_with("Incorrect API key provided: [redacted"),
@@ -2333,16 +2258,27 @@ mod tests {
         );
         // A sentence with nothing secret in it is untouched, word for word.
         assert_eq!(
-            quoted(
-                r#"{"detail":{"error_type":"authentication_error","message":"Must supply an API key! Check your request and try again."}}"#
+            talaria_gateway::provider::quote_refusal(
+                r#"{"detail":{"error_type":"authentication_error","message":"Must supply an API key! Check your request and try again."}}"#,
+                None
             ),
             "Must supply an API key! Check your request and try again."
         );
         // The 200-with-error path quotes through the same door.
         let echoed = json!({"error": {"code": 401, "message": format!("bad key {key}")}});
-        match refusal_in_body(&echoed) {
+        match refusal_in_body(&echoed, None) {
             Some(NoAnswer::Refused { message, .. }) => {
                 assert!(!message.contains(&key), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // A host's own key matches no vault pattern; the key the call sent is
+        // struck by value, on the 2xx path as on a non-2xx one.
+        let host_key = format!("hostkey{}", "7".repeat(24));
+        let echoed = json!({"error": {"code": 401, "message": format!("unknown key {host_key}")}});
+        match refusal_in_body(&echoed, Some(&host_key)) {
+            Some(NoAnswer::Refused { message, .. }) => {
+                assert_eq!(message, "unknown key [redacted key]")
             }
             other => panic!("{other:?}"),
         }
@@ -2368,7 +2304,7 @@ mod tests {
                 body.find(&token)
                     .is_some_and(|at| at < 300 && at + token.len() > 300)
             );
-            let said = quoted(&body);
+            let said = talaria_gateway::provider::quote_refusal(&body, None);
             assert!(!said.contains("ghp_") && !said.contains(tail), "{said}");
             assert!(said.contains("[redacted"), "{said}");
             assert!(said.encode_utf16().count() <= 300, "still clipped");

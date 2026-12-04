@@ -5386,6 +5386,12 @@ alter table tasks drop column if exists conversation_id`,
         select 1 from app_settings
          where key = 'decide_config'
            and value ->> 'provider' in ('jev', 'tei', 'gateway', 'custom'))`,
+  // When an admin removed an endpoint's stored key (Remove key on Models,
+  // Language models). Every read of the endpoint list seals the provider's
+  // env key into each row that has no key (migrate_env_keys_to_cipher in
+  // talaria-gateway), and that sealed a removed key straight back in. The
+  // sealing skips a row with this stamp; saving a key clears it.
+  `alter table llm_endpoints add column if not exists key_removed_at timestamptz`,
 ]
 
 // One row per APPLIED statement, keyed by its index in MIGRATIONS. The checksum

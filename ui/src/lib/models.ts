@@ -222,8 +222,11 @@ export const patchEndpoint = (
      *  same read-modify-write shape as modelPrices. */
     modelEfforts?: Record<string, string[]>
     requestDefaults?: Record<string, unknown>
-    /** Raw provider key — sealed server-side. '' clears it; omitted leaves it. */
+    /** Raw provider key — sealed server-side. A non-empty key replaces the
+     *  stored one; '', null or omitted leaves it (the masked field round-trips). */
     apiKey?: string | null
+    /** Clears the stored key. The only way to: an empty apiKey keeps it. */
+    removeKey?: true
     force?: boolean
   },
 ) =>
