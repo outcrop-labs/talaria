@@ -411,8 +411,8 @@ Source: [`api/crates/talaria-routes-admin/src/admin/admin_decide_hosts_id_models
 
 > /api/admin/decide/hosts/{id}/models. GET ?refresh=1 → one host's decision
 > models: {models: [{id, name?, description?, released?, route?, facts}],
-> source ("live", "documented" or "endpoints"), fetchedAt, note?, reader?}.
-> Read from the host's own catalog by its preset's rule and cached a day;
+> source ("live", "documented" or "endpoints"), fetchedAt, note?, caveat?,
+> reader?}. Read from the host's own catalog by its preset's rule and cached
 > …
 
 | Method | Auth | Body | Returns | Status | Flags |
