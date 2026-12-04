@@ -1,5 +1,5 @@
 // Shared constants/helpers for the Models page (Models.svelte + its panels).
-import type { AffectedAgent } from '@/lib/models'
+import type { AffectedAgent, DecideAffected, EndpointOpResult } from '@/lib/models'
 
 // Every model this instance runs. The model classes come first, then the views
 // across them. Language models are the providers and the models each offers:
@@ -26,10 +26,31 @@ export const MODEL_TABS = [
 ] as const
 export type ModelsTab = (typeof MODEL_TABS)[number]['id']
 
-export const describeAffected = (affected: AffectedAgent[]) =>
-  affected
-    .map((a) => `  • ${a.slug}${a.aliases.length ? ` (tiers: ${a.aliases.join(', ')})` : ''}${a.fallbacks ? ' (fallback)' : ''}`)
-    .join('\n')
+/** One line per thing a removal would change: each agent, then the decision
+ *  model and each decision host that borrows the endpoint's key — so a
+ *  confirm never lists nothing. */
+export const describeAffected = (affected: AffectedAgent[], decide?: DecideAffected) =>
+  [
+    ...affected.map((a) => `  • ${a.slug}${a.aliases.length ? ` (tiers: ${a.aliases.join(', ')})` : ''}${a.fallbacks ? ' (fallback)' : ''}`),
+    ...(decide?.pick ? ['  • the decision model (decisions turn off)'] : []),
+    ...(decide?.hosts ?? []).map((h) => `  • decision host ${h} (loses its key)`),
+  ].join('\n')
+
+/** The cascading confirm's message for a 409: who still uses the endpoint, and
+ *  what going ahead does to each kind — agents get new config versions, the
+ *  decision port turns off or loses a key. */
+export const cascadeMessage = (r: Pick<EndpointOpResult, 'affected' | 'decide'>) => {
+  const agents = r.affected ?? []
+  const steps: string[] = []
+  if (agents.length > 0) {
+    steps.push(
+      'Remove it from those agents too? Each gets a new config version (revertible); running managed agents restart, and a stopped one picks it up when it next starts.',
+    )
+  }
+  if (r.decide?.pick) steps.push('Decisions turn off: every site runs its own path.')
+  if (r.decide?.hosts.length) steps.push('A decision host that borrows its key needs a key of its own.')
+  return `Still used by:\n${describeAffected(agents, r.decide)}\n\n${steps.join(' ')}`
+}
 
 // The OpenRouter no-train routing default: deny data collection and restrict
 // to US providers. No provider list is stored — the gateway injects the live

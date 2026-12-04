@@ -395,6 +395,27 @@ pub async fn prestrip_learned(
     drops
 }
 
+/// The parameters this endpoint:model is known to reject, read without
+/// stripping anything — for a caller that reports what the store learned
+/// (the decision port files a chat model that rejected `logprobs` under "no
+/// confidence available" from this, rather than from a list of its own).
+pub async fn learned_params_for(pg: &PgPool, endpoint: &str, upstream_model: &str) -> Vec<String> {
+    load_learned_params(pg).await;
+    let key = capability_key(endpoint, upstream_model);
+    let (mut params, expired) = {
+        let Ok(mut s) = store().lock() else {
+            return Vec::new();
+        };
+        active_learned_params(&mut s.by_key, &key, now_ms())
+    };
+    // An expiry dropped here is persisted like one the pre-strip drops.
+    if expired {
+        spawn_persist(pg.clone());
+    }
+    params.sort();
+    params
+}
+
 /// A 400 taught us: remember the strip (in-memory + fire-and-forget persist).
 pub fn remember_param(pg: &PgPool, endpoint: &str, upstream_model: &str, param: &str) {
     if let Ok(mut s) = store().lock() {

@@ -267,6 +267,20 @@ fn routes(channel: &str) -> Vec<(&'static str, String, Option<Value>)> {
             "/api/integrations/google/pending/{bad}".into(),
             Some(json!({ "decision": "reject" })),
         ),
+        // decision hosts: a slug, not a uuid — a word or a truncated id is a
+        // slug that names no host, the urn is no slug at all
+        (
+            "PUT",
+            "/api/admin/decide/hosts/{bad}".into(),
+            Some(json!({ "label": "renamed" })),
+        ),
+        ("DELETE", "/api/admin/decide/hosts/{bad}".into(), None),
+        ("GET", "/api/admin/decide/hosts/{bad}/models".into(), None),
+        (
+            "POST",
+            "/api/admin/decide/hosts/{bad}/test".into(),
+            Some(json!({ "model": "m" })),
+        ),
     ]
 }
 

@@ -183,6 +183,14 @@ export interface AffectedAgent {
   fallbacks: number
 }
 
+/** What on the decision port leans on an endpoint a DELETE would remove: the
+ *  decision model (when it runs there) and the decision hosts that borrow its
+ *  key, by label. */
+export interface DecideAffected {
+  pick: boolean
+  hosts: string[]
+}
+
 export interface EndpointOpResult {
   ok?: boolean
   /** The created endpoint's id (POST /api/fleet/endpoints). */
@@ -190,6 +198,8 @@ export interface EndpointOpResult {
   error?: string
   needsForce?: boolean
   affected?: AffectedAgent[]
+  /** DELETE's 409 only, when the decision port leans on the endpoint. */
+  decide?: DecideAffected
   cascaded?: string[]
 }
 

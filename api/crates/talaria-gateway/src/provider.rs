@@ -167,6 +167,86 @@ pub async fn resolve_endpoint_key(
     resolved
 }
 
+// ── Lending an endpoint's key outside the relay ──────────────────────────────
+
+/// WHICH LANGUAGE-MODELS ENDPOINTS MAY LEND THEIR KEY to a caller that talks
+/// to a provider directly (the reranker, a decision host): an endpoint whose
+/// provider slug is one of `provider_slugs`, or whose base URL's host is one
+/// of `hosts`. A key goes only where the endpoint it was saved for already
+/// sends it — never to a host its endpoint does not point at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Borrow<'a> {
+    pub provider_slugs: &'a [&'a str],
+    pub hosts: &'a [&'a str],
+}
+
+/// OpenRouter's rule: the provider slug, or a base URL on openrouter.ai.
+pub const OPENROUTER_BORROW: Borrow<'static> = Borrow {
+    provider_slugs: &["openrouter"],
+    hosts: &["openrouter.ai"],
+};
+
+/// The host part of a URL, lowercased; None for anything that does not parse
+/// as an absolute URL with a host.
+pub fn url_host(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    parsed.host_str().map(|h| h.to_ascii_lowercase())
+}
+
+/// The host an endpoint's calls go to: its own base URL, else its provider's
+/// native base — the same order the relay builds the request in.
+pub fn endpoint_host(ep: &crate::registry::LlmEndpoint) -> Option<String> {
+    url_host(
+        ep.base_url
+            .as_deref()
+            .or_else(|| native_base(&ep.provider))?,
+    )
+}
+
+/// Does this endpoint fall under `rule`?
+pub fn lends_under(ep: &crate::registry::LlmEndpoint, rule: &Borrow<'_>) -> bool {
+    rule.provider_slugs
+        .iter()
+        .any(|s| ep.provider.eq_ignore_ascii_case(s))
+        || endpoint_host(ep).is_some_and(|h| rule.hosts.iter().any(|r| r.eq_ignore_ascii_case(&h)))
+}
+
+/// Every registered endpoint under `rule`, in the registry's own order (local
+/// first, then by name) — the order a "first one that matches" caller has
+/// always used.
+pub async fn endpoints_matching(
+    pg: &sqlx::PgPool,
+    rule: &Borrow<'_>,
+) -> Vec<crate::registry::LlmEndpoint> {
+    crate::registry::list_endpoints(pg)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|ep| lends_under(ep, rule))
+        .collect()
+}
+
+/// One endpoint by its id (the registry's lowercase, hyphenated spelling,
+/// which is how every borrower stores it).
+pub async fn endpoint_by_id(pg: &sqlx::PgPool, id: &str) -> Option<crate::registry::LlmEndpoint> {
+    let key = id.trim().to_ascii_lowercase();
+    crate::registry::list_endpoints(pg)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|ep| ep.id == key)
+}
+
+/// The key the relay would send for this endpoint — `resolve_endpoint_key`
+/// exactly, sealed key first and then the endpoint's key env, so a borrower
+/// sends what the endpoint's own calls send and nothing else. An endpoint
+/// that is gone lends nothing, and so does one whose key was removed with no
+/// env key behind it.
+pub async fn endpoint_key(state: &AppState, id: &str) -> Option<String> {
+    let ep = endpoint_by_id(&state.pg, id).await?;
+    resolve_endpoint_key(state, &ep).await
+}
+
 /// Open one endpoint's provider key for a background fetch (activity, generation
 /// backfill). Sealed DB key first, then the endpoint's env fallback.
 pub async fn open_stored_key(

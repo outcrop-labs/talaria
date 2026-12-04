@@ -1302,6 +1302,30 @@ pub fn router(state: AppState) -> Router {
                 .post(talaria_routes_admin::admin::admin_decide::post)
                 .fallback(|| async { method_not_allowed("GET, POST, PUT") }),
         )
+        // The hosts the decision model is picked from: each made from a
+        // preset, each with its own sealed or borrowed key, a live catalog,
+        // and a Test the server owns.
+        .route(
+            "/api/admin/decide/hosts",
+            post(talaria_routes_admin::admin::admin_decide_hosts::post)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
+        .route(
+            "/api/admin/decide/hosts/{id}",
+            put(talaria_routes_admin::admin::admin_decide_hosts_id::put)
+                .delete(talaria_routes_admin::admin::admin_decide_hosts_id::delete)
+                .fallback(|| async { method_not_allowed("DELETE, PUT") }),
+        )
+        .route(
+            "/api/admin/decide/hosts/{id}/models",
+            get(talaria_routes_admin::admin::admin_decide_hosts_id_models::get)
+                .fallback(|| async { method_not_allowed("GET") }),
+        )
+        .route(
+            "/api/admin/decide/hosts/{id}/test",
+            post(talaria_routes_admin::admin::admin_decide_hosts_id_test::post)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
         // The retrieval console — the route that kicks the rag-backfill and
         // rag-reindex runs and reads their projections.
         .route(

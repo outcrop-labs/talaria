@@ -4,8 +4,11 @@
 // that agents use returns 409 with the blast radius; retry with force:true
 // to cascade (agents get new versions with the tier stripped). DELETE →
 // remove the endpoint, same double-opt-in flow (?force=1). An agent's MAIN
-// model is never cascaded — reassign it first. An id that names no endpoint
-// is a 404 on both: a PUT to nothing wrote nothing, and a DELETE of nothing
+// model is never cascaded — reassign it first. The DELETE's 409 also carries
+// `decide: {pick, hosts}` when the decision model runs on this endpoint or a
+// decision host borrows its key; force turns that pick off and those hosts
+// stop borrowing (each then needs a key). An id that names no endpoint is a
+// 404 on both: a PUT to nothing wrote nothing, and a DELETE of nothing
 // removed nothing.
 
 use crate::fleet::fleet_endpoints::price_record;
@@ -201,12 +204,16 @@ pub async fn delete(
             ),
         ));
     }
-    if !usage.is_empty() && !force {
-        return Ok((
-            StatusCode::CONFLICT,
-            Json(json!({ "needsForce": true, "affected": summarize(&usage) })),
-        )
-            .into_response());
+    // THE DECISION PORT LEANS ON ENDPOINTS TOO: the pick can run on one, and
+    // a decision host can borrow one's key. Both are named in the 409, so the
+    // confirm says what turns off; neither blocks a forced delete.
+    let decide_use = talaria_api_facades::decide::endpoint_in_use(&state, ep).await;
+    if (!usage.is_empty() || decide_use.any()) && !force {
+        let mut body = json!({ "needsForce": true, "affected": summarize(&usage) });
+        if decide_use.any() {
+            body["decide"] = decide_use.to_json();
+        }
+        return Ok((StatusCode::CONFLICT, Json(body)).into_response());
     }
     let mut cascade: (Vec<String>, Option<String>) = (Vec::new(), None);
     if !usage.is_empty() {
@@ -231,6 +238,16 @@ pub async fn delete(
             &format!("still in use by: {}", deleted.1.join(", ")),
         ));
     }
+    // Only once the endpoint is gone: a refused delete leaves decisions as
+    // they were.
+    let released = if decide_use.any() {
+        match talaria_api_facades::decide::release_endpoint(&state, ep, &eps).await {
+            Ok(r) => Some(r),
+            Err(e) => return Ok(internal("[fleet] releasing the decision port failed", e)),
+        }
+    } else {
+        None
+    };
     let actor = actor_of(&user);
     let label = ep.name.clone();
     let id_for_audit = id.clone();
@@ -245,7 +262,7 @@ pub async fn delete(
                 target_id: Some(&id_for_audit),
                 target_label: Some(&label),
                 before: None,
-                after: None,
+                after: released.map(|r| json!({ "decide": r.to_json() })),
             },
         )
         .await;

@@ -15,13 +15,15 @@
 //   probability. That is the whole of what this port buys: the answer is a
 //   type, and the uncertainty is a number a threshold can be chosen against.
 //
-// IT IS A REGISTRY, NOT AN INTEGRATION. An operator runs whichever decision
-// model they want — a hosted one, a classifier on their own GPU, a chat model
-// they already registered, or something that does not exist yet. The shipped
-// adapters are a convenience and never a ceiling: `custom` takes a URL and a
-// declaration of which wire shape it speaks, so a provider we have never
-// heard of needs no code from us. There is no blessed default and no
-// recommended model — `config.rs` carries that reasoning in full.
+// IT IS A REGISTRY, NOT AN INTEGRATION. An operator adds the hosts they want —
+// a hosted decision API, a classifier on their own GPU, the chat models they
+// already registered on Language models, or something that does not exist
+// yet — and picks one model on one of them. The shipped presets are a
+// convenience and never a ceiling: `custom` takes a URL and a declaration of
+// which wire shape it speaks, so a host we have never heard of needs no code
+// from us. There is no blessed default and no recommended model — `config.rs`
+// carries that reasoning in full; `hosts.rs` resolves a pick to a request,
+// `catalog.rs` reads each host's live catalog, and `probe.rs` is the Test.
 //
 // THE CONTRACT IS `Option`, AND THAT IS DELIBERATE. `decide` answers
 // `Option<_>`, and `None` means "run your own path" — exactly the shape
@@ -51,10 +53,13 @@ use talaria_retrieval_http::HttpFetch;
 use talaria_state::AppState;
 
 pub mod action;
+pub mod catalog;
 pub mod config;
 pub mod enough;
 pub mod focus;
 pub mod guard;
+pub mod hosts;
+pub mod probe;
 pub mod scope;
 pub mod shadow;
 pub mod sites;
@@ -63,13 +68,13 @@ pub mod speech;
 mod wire;
 
 pub use sites::{DECIDE_SITES, SiteDef, SiteGate, acted, gate_of, sites_public};
-pub use wire::ModelInfo;
 
 pub use config::{
-    ALL_WIRES, DECIDE_PROVIDERS, DecideConfig, DecidePatch, DecideProviderMeta,
-    DecideProviderPublic, Sheet, configured, decide_config_public, get_decide_config, port_off,
-    providers_public, set_decide_config, sheet,
+    ALL_WIRES, BUILTIN_HOST, DECIDE_PROVIDERS, DecidePatch, DecideProviderMeta,
+    DecideProviderPublic, DecideState, Host, MAX_HOSTS, Pick, Sheet, get_state, port_off,
+    presets_public, providers_public, sheet, update_state,
 };
+pub use hosts::{EndpointUse, endpoint_in_use, release_endpoint};
 
 // ── The question ─────────────────────────────────────────────────────────────
 
@@ -501,11 +506,11 @@ pub async fn measure(
     http: &HttpFetch,
     ask: &Ask,
 ) -> Measured<BTreeMap<String, Judgment>> {
-    let cfg = get_decide_config(&state.pg).await;
-    if config::port_off(&cfg) {
+    let s = config::get_state_hot(&state.pg).await;
+    if config::port_off(&s) {
         return Measured::NotAsked;
     }
-    Measured::Asked(decide_with(state, http, &cfg, ask).await.ok())
+    Measured::Asked(decide_with(state, http, &s, ask).await.ok())
 }
 
 /// `measure`, one question.
@@ -524,7 +529,7 @@ pub async fn measure_one(
 /// Ask every question in `ask` over its state, and answer by question id.
 ///
 /// `None` — the port has nothing and the caller runs its own path — covers
-/// every one of: the provider is `off`, the config is incomplete, the provider
+/// every one of: decisions are off, the pick is incomplete, the host
 /// cannot serve a primitive that was asked, a question is malformed, the
 /// endpoint refused or timed out, and the reply did not carry the answers.
 /// Those are deliberately NOT distinguished in the return type: a call site
@@ -552,16 +557,31 @@ pub async fn try_decide(
     http: &HttpFetch,
     ask: &Ask,
 ) -> Result<BTreeMap<String, Judgment>, NoAnswer> {
-    let cfg = get_decide_config(&state.pg).await;
-    decide_with(state, http, &cfg, ask).await
+    let s = config::get_state_hot(&state.pg).await;
+    decide_with(state, http, &s, ask).await
 }
 
-/// The ask, against a config already read — so `measure` and `try_decide`
+/// The ask, against a registry already read — so `measure` and `try_decide`
 /// share one read and one set of refusals.
 async fn decide_with(
     state: &AppState,
     http: &HttpFetch,
-    cfg: &DecideConfig,
+    s: &DecideState,
+    ask: &Ask,
+) -> Result<BTreeMap<String, Judgment>, NoAnswer> {
+    let Some(pick) = &s.pick else {
+        return Err(NoAnswer::NotConfigured);
+    };
+    ask_pick(state, http, s, pick, ask).await
+}
+
+/// ASK ONE PICK — the active one, or (for Test) any host and model. The
+/// question checks, the target, the wire's sheet, then the request.
+pub async fn ask_pick(
+    state: &AppState,
+    http: &HttpFetch,
+    s: &DecideState,
+    pick: &Pick,
     ask: &Ask,
 ) -> Result<BTreeMap<String, Judgment>, NoAnswer> {
     if ask.questions.is_empty() {
@@ -572,17 +592,9 @@ async fn decide_with(
             "The question \"{id}\" is malformed — a judgment needs instructions and, for a choice or a score, at least two things to choose between."
         )));
     }
-    let Some(meta) = config::meta_of(&cfg.provider) else {
-        return Err(NoAnswer::NotConfigured);
-    };
-    // A wire this config does not settle — `custom` with none declared, or
-    // one this build does not speak — has no sheet to check against, and no
-    // request it could send.
-    let Some(wire) = cfg.wire_of(meta) else {
-        return Err(NoAnswer::NotConfigured);
-    };
-    servable(meta.label, wire, ask)?;
-    let out = wire::dispatch(state, http, cfg, meta, ask).await?;
+    let t = hosts::target(state, s, pick).await?;
+    servable(&t.label, t.wire, ask)?;
+    let out = wire::dispatch(state, http, &t, ask).await?;
     if out.is_empty() {
         return Err(NoAnswer::Unreadable);
     }
@@ -619,17 +631,6 @@ fn servable(label: &str, wire: &str, ask: &Ask) -> Result<(), NoAnswer> {
         )));
     }
     Ok(())
-}
-
-/// The models this endpoint says it will accept in `model`, asked of the
-/// endpoint itself. See `wire::list_models` for what each wire is asked and
-/// why the registered-model provider is answered without a request at all.
-pub async fn list_models(state: &AppState, http: &HttpFetch) -> Result<Vec<ModelInfo>, NoAnswer> {
-    let cfg = get_decide_config(&state.pg).await;
-    let Some(meta) = config::meta_of(&cfg.provider) else {
-        return Err(NoAnswer::NotConfigured);
-    };
-    wire::list_models(state, http, &cfg, meta).await
 }
 
 #[cfg(test)]

@@ -1,36 +1,36 @@
 // /api/admin/decide. The decision-model port's one config row (admin).
-// GET → the provider catalog with its capability sheet, the current config
-// redacted, the SITE CENSUS (every place in Talaria that asks a decision model
-// anything, with each site's cost, the models that answered it, and the rooms
-// behind the per-channel gate). PUT → patch the config, or, with `{ site: { id, on?, floor? } }`,
-// switch one site over and set the certainty it acts at — handled on its own
-// and answering `{sites}`, because "which model" and "which of our judgments
-// run on it" are different writes and should not share an audit entry. A site
-// whose switch lives on another surface (the guardrail rule toggles, the
-// rerank provider picker) is refused there with the sentence naming where it
-// is. POST { action: "test" } → put one real question through whatever is
-// configured and report exactly what came back. POST { action: "models" } →
-// ask the endpoint which model ids it will accept. POST
+// GET → the presets hosts are made from, the hosts (every key redacted to
+// `hasKey`, a borrowed one to its endpoint's id and name), the pick (`use`,
+// null = Off) and its status, the time budget, the cached catalogs and Test
+// results (no live call is made), and the SITE CENSUS (every place in Talaria
+// that asks a decision model anything, with each site's cost, the models that
+// answered it, and the rooms behind the per-channel gate). It also serves the
+// v1 `providers` and `config` the Decision models panel still reads, until the
+// hosts page replaces it. PUT { use: {host, endpoint?, model?} | null,
+// timeoutMs?: int | null } → set the pick (null = Off) and the budget (null =
+// the default), answering `{use, timeoutMs, configured, config}`; a host or
+// endpoint that names nothing is a 400 sentence. The v1 body (provider, url,
+// model, wire, apiKey, timeoutMs) still works and is folded onto the hosts.
+// PUT { site: { id, on?, floor? } } switches one site over and sets the
+// certainty it acts at — handled on its own and answering `{sites}`, because
+// "which model" and "which of our judgments run on it" are different writes
+// and should not share an audit entry. A site whose switch lives on another
+// surface (the guardrail rule toggles, the rerank provider picker) is refused
+// there with the sentence naming where it is. POST { action: "test" } → put
+// one real question through the pick and report exactly what came back.
+// POST { action: "models" } → the picked host's catalog. POST
 // { action: "rows", site, limit? } → the ledger rows behind one site's
 // percentage, disagreements first; readable whatever the config says, because
-// an operator who just switched the provider off is exactly the person who
-// needs to read why.
-//
-// WHY THE TEST ARM EARNS ITS KEEP. Every other field on this panel can be
-// wrong in a way nothing notices: a URL that resolves but speaks a different
-// protocol, a key with the wrong scope, a classifier whose label vocabulary we
-// do not recognize, a chat endpoint that silently drops `logprobs`. All four
-// present as "the port is on" and then as call sites quietly falling back
-// forever. One round trip with a question whose answer a person can check
-// turns every one of those into a sentence on the panel.
+// an operator who just switched decisions off is exactly the person who
+// needs to read why. Hosts are added, edited, listed and tested under
+// /api/admin/decide/hosts.
 //
 // AND THE SENTENCE IS THE PROVIDER'S OWN. The first real configuration of this
 // panel failed on a `model` of `jev` instead of `jev-latest`: a free-text field
 // whose shortest plausible value is wrong, a Test button that answered with our
 // generic "did not answer, or answered in a shape we do not recognize", and a
-// `400 Unknown model: jev` sitting unread in the response body. Both halves of
-// that are fixed here — the refusal is rendered verbatim, and `action: "models"`
-// asks the endpoint for the ids it actually accepts so the field can be a list
+// `400 Unknown model: jev` sitting unread in the response body. The refusal is
+// rendered verbatim, and a host's catalog is read so the field can be a list
 // rather than a guess.
 
 use axum::Json;
@@ -38,12 +38,15 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde_json::json;
+use serde_json::{Value, json};
 
+use talaria_api_facades::decide::config::legacy_view;
+use talaria_api_facades::decide::hosts::{Endpoints, endpoints, hosts_public, pick_status};
 use talaria_api_facades::decide::{
-    self, ALL_WIRES, DECIDE_PROVIDERS, DecidePatch, NoAnswer, Question, configured,
+    self, ALL_WIRES, BUILTIN_HOST, DecidePatch, DecideState, NoAnswer, Pick, Question,
     providers_public, shadow, sites,
 };
+use talaria_api_facades::gateway::settings::UpdateError;
 use talaria_audit::{AuditEntry, log_audit};
 use talaria_body::{
     NumKind, optional_enum_member, optional_number_member, parse,
@@ -53,20 +56,42 @@ use talaria_error::{house_error, object_or_400};
 use talaria_session::{actor_of, require_admin};
 use talaria_state::AppState;
 
+/// Can the pick be asked as it stands? The panel's Test button and the v1
+/// `configured` both read this.
+fn ready(s: &DecideState, eps: &Endpoints) -> bool {
+    pick_status(s, eps)["state"] == "ready"
+}
+
+/// The v1 `config`, with an endpoint-form pick spelled `name:model`.
+fn legacy_config(s: &DecideState, eps: &Endpoints) -> Value {
+    legacy_view(s, |id| eps.by_id(id).map(|e| e.name.clone()))
+}
+
 pub async fn get(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, Response> {
     require_admin(&state, &headers).await?;
-    let cfg = decide::get_decide_config(&state.pg).await;
+    let s = decide::get_state(&state.pg).await;
+    let eps = endpoints(&state, &s).await;
     Ok(Json(json!({
-        "providers": providers_public(),
+        "presets": decide::presets_public(),
         "wires": ALL_WIRES,
-        "config": decide::decide_config_public(&state.pg).await,
-        // Whether the panel should offer the Test button at all — computed
-        // from the registry, so it cannot drift from what `decide` itself
-        // will refuse.
-        "configured": configured(&cfg),
+        "hosts": hosts_public(&s, &eps),
+        "use": s.pick,
+        "useStatus": pick_status(&s, &eps),
+        "timeoutMs": s.timeout_ms,
+        "defaultTimeoutMs": decide::config::DEFAULT_TIMEOUT_MS,
+        // Whether the pick can be asked as it stands — computed from the
+        // registry, so it cannot drift from what `decide` itself will refuse.
+        "configured": ready(&s, &eps),
+        // Cached only: the GET never asks a host anything.
+        "catalogs": Value::Object(decide::catalog::cached(&state.pg).await),
+        "probes": decide::probe::read_public(&state.pg).await,
+        // THE V1 VIEW, for the panel that still reads it: the old five
+        // providers, and the pick spelled as a v1 config.
+        "providers": providers_public(),
+        "config": legacy_config(&s, &eps),
         // THE MEASUREMENT, per wired site. Empty until a site has run
-        // comparisons, which is every install by default — a provider being
-        // configured is not the same as a site being switched over, and this
+        // comparisons, which is every install by default — a model being
+        // picked is not the same as a site being switched over, and this
         // block is the evidence a person reads before switching one.
         "shadow": shadow::shadow_value(shadow::shadow_report(&state.pg).await),
         // THE CENSUS. Every place in Talaria that asks a decision model
@@ -117,6 +142,58 @@ async fn speech_rooms(pg: &sqlx::PgPool) -> serde_json::Value {
     )
 }
 
+/// The v1 provider ids the legacy PUT takes, `off` first.
+const LEGACY_IDS: [&str; 5] = ["off", "jev", "tei", "gateway", "custom"];
+
+/// READ THE PICK A PUT NAMES: null (Off) or `{host, endpoint?, model?}`.
+fn parse_use(v: &Value) -> Result<Option<Pick>, String> {
+    let o = match v {
+        Value::Null => return Ok(None),
+        Value::Object(o) => o,
+        _ => return Err("use must be an object, or null to switch decisions off".into()),
+    };
+    let host = talaria_body::string_member(o, "host", 1, 40)?;
+    let endpoint =
+        talaria_body::optional_uuid_member(o, "endpoint")?.map(|e| e.to_ascii_lowercase());
+    let model = match o.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(m)) if m.chars().count() <= 200 => {
+            Some(m.trim().to_string()).filter(|m| !m.is_empty())
+        }
+        Some(_) => return Err("model must be a model id of at most 200 characters".into()),
+    };
+    Ok(Some(Pick {
+        host,
+        endpoint,
+        model,
+    }))
+}
+
+/// DOES THE PICK NAME SOMETHING? A host that exists (or the built-in one),
+/// and — on the built-in host — an endpoint that exists. A sentence when not.
+pub(crate) fn check_pick(s: &DecideState, p: &Pick, endpoint_ids: &[String]) -> Result<(), String> {
+    if p.host == BUILTIN_HOST {
+        if let Some(e) = &p.endpoint
+            && !endpoint_ids.contains(e)
+        {
+            return Err(format!(
+                "No Language-models endpoint has the id \"{e}\". Pick one of the endpoints on Language models."
+            ));
+        }
+        return Ok(());
+    }
+    if p.endpoint.is_some() {
+        return Err("Only a model on Your language models names an endpoint.".into());
+    }
+    if !s.hosts.contains_key(&p.host) {
+        return Err(format!(
+            "No decision host is called \"{}\". Add it first, or pick a model on one of the hosts you have.",
+            p.host
+        ));
+    }
+    Ok(())
+}
+
 pub async fn put(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -126,46 +203,13 @@ pub async fn put(
     let parsed = parse(&body);
     let obj = object_or_400(&parsed)?;
 
-    // The enum list is the catalog's own order — 'off' is already its first
-    // entry, so there is no second spelling of the off switch to keep in step.
-    let ids: Vec<&str> = DECIDE_PROVIDERS.iter().map(|p| p.id).collect();
-    let provider = match optional_enum_member(obj, "provider", &ids) {
-        Ok(v) => v,
-        Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
-    };
-    let url = match present_nullable_max_string_member(obj, "url", 500) {
-        Ok(v) => v,
-        Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
-    };
-    let model = match present_nullable_max_string_member(obj, "model", 200) {
-        Ok(v) => v,
-        Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
-    };
-    // A wire is a protocol we speak or it is a 400 — a config naming one we do
-    // not would read as "configured" and then fail on every call.
-    let wire = match obj.get("wire") {
-        Some(serde_json::Value::Null) => Some(None),
-        Some(_) => match optional_enum_member(obj, "wire", &ALL_WIRES) {
-            Ok(v) => Some(v),
-            Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
-        },
-        None => None,
-    };
-    let api_key = match present_nullable_max_string_member(obj, "apiKey", 500) {
-        Ok(v) => v,
-        Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
-    };
-    let timeout_ms = match optional_number_member(obj, "timeoutMs", NumKind::Int, 250.0, 60_000.0) {
-        Ok(v) => v,
-        Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
-    };
     // -- THE SITE SWITCH ----------------------------------------------------
     //
-    // Handled before the config patch and RETURNED from, because the two are
-    // different writes: `decide_config` says which model, `decide_sites` says
-    // which of Talaria's own judgments run on it and at what certainty. A
-    // single body setting both would make "switch this site on" and "change
-    // provider" the same audit entry.
+    // Handled first and RETURNED from, because the two are different writes:
+    // `decide_config` says which model, `decide_sites` says which of Talaria's
+    // own judgments run on it and at what certainty. A single body setting
+    // both would make "switch this site on" and "change model" the same audit
+    // entry.
     if let Some(site) = obj.get("site") {
         let Some(site) = site.as_object() else {
             return Ok(house_error(
@@ -210,37 +254,129 @@ pub async fn put(
         return Ok(Json(json!({ "sites": sites::sites_public(&state.pg).await })).into_response());
     }
 
-    let next = match decide::set_decide_config(
-        &state,
-        DecidePatch {
+    // -- THE PICK AND THE BUDGET --------------------------------------------
+    let has_use = obj.contains_key("use");
+    let legacy = ["provider", "url", "model", "wire", "apiKey"]
+        .iter()
+        .any(|k| obj.contains_key(*k));
+    if has_use && legacy {
+        return Ok(house_error(
+            StatusCode::BAD_REQUEST,
+            "Send use, or the provider fields, not both.",
+        ));
+    }
+    let pick = if has_use {
+        match parse_use(obj.get("use").unwrap_or(&Value::Null)) {
+            Ok(p) => Some(p),
+            Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
+        }
+    } else {
+        None
+    };
+    // null asks for the default (G8); a number is the budget.
+    let timeout_ms: Option<Option<i64>> = match obj.get("timeoutMs") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(_) => match optional_number_member(obj, "timeoutMs", NumKind::Int, 250.0, 60_000.0) {
+            Ok(v) => v.map(|t| Some(t as i64)),
+            Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
+        },
+    };
+    // THE V1 BODY, folded onto the hosts — the panel on Decision models still
+    // sends it. `apiKey: null` keeps v1's meaning: clear the key.
+    let legacy_patch = if legacy {
+        let provider = match optional_enum_member(obj, "provider", &LEGACY_IDS) {
+            Ok(v) => v,
+            Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
+        };
+        let url = match present_nullable_max_string_member(obj, "url", 500) {
+            Ok(v) => v,
+            Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
+        };
+        let model = match present_nullable_max_string_member(obj, "model", 200) {
+            Ok(v) => v,
+            Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
+        };
+        // A wire is a protocol we speak or it is a 400 — a host naming one we
+        // do not would read as usable and then fail on every call.
+        let wire = match obj.get("wire") {
+            Some(Value::Null) => Some(None),
+            Some(_) => match optional_enum_member(obj, "wire", &ALL_WIRES) {
+                Ok(v) => Some(v),
+                Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
+            },
+            None => None,
+        };
+        let api_key = match present_nullable_max_string_member(obj, "apiKey", 500) {
+            Ok(v) => v,
+            Err(msg) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
+        };
+        Some(DecidePatch {
             provider,
             url,
             model,
             wire,
             api_key,
-            timeout_ms: timeout_ms.map(|t| Some(t as i64)),
-        },
-    )
-    .await
+            timeout_ms,
+        })
+    } else {
+        None
+    };
+    // Seal BEFORE the row is touched — a broken box must not leave a
+    // half-written config behind.
+    let sealed: Option<Option<String>> = match legacy_patch.as_ref().and_then(|p| p.api_key.clone())
     {
-        Ok(v) => v,
-        Err(e) => {
+        Some(Some(plaintext)) => {
+            let sb = match state.secretbox().await {
+                Ok(sb) => sb,
+                Err(e) => return Ok(talaria_error::internal("[admin] secretbox failed", e)),
+            };
+            match sb.seal(&plaintext) {
+                Ok(c) => Some(Some(c)),
+                Err(e) => return Ok(talaria_error::internal("[admin] seal failed", e)),
+            }
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
+    let key_changed = sealed.is_some();
+    let endpoint_ids: Vec<String> =
+        talaria_api_facades::gateway::registry::list_endpoints(&state.pg)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+    let written = decide::update_state(&state.pg, |s| {
+        if let Some(p) = pick {
+            if let Some(p) = &p {
+                check_pick(s, p, &endpoint_ids)?;
+            }
+            s.pick = p;
+        }
+        match legacy_patch {
+            Some(patch) => decide::config::apply_legacy_patch(s, patch, sealed)?,
+            None => {
+                if let Some(t) = timeout_ms {
+                    s.timeout_ms = t;
+                }
+            }
+        }
+        Ok(())
+    })
+    .await;
+    let s = match written {
+        Ok(((), s)) => s,
+        Err(UpdateError::Refused(msg)) => return Ok(house_error(StatusCode::BAD_REQUEST, &msg)),
+        Err(UpdateError::Db(e)) => {
             return Ok(talaria_error::internal(
-                "[admin] set_decide_config failed",
+                "[admin] decide config write failed",
                 e,
             ));
         }
     };
 
-    // The audit carries the shape, never the secret — `next` is the stored row
-    // and the stored row holds a sealed key, so the entry is built from the
-    // fields a reader needs rather than from the row.
-    let after = json!({
-        "provider": next.get("provider").and_then(serde_json::Value::as_str),
-        "model": next.get("model").and_then(serde_json::Value::as_str),
-        "wire": next.get("wire").and_then(serde_json::Value::as_str),
-        "hasKey": next.get("keySealed").is_some(),
-    });
+    // The audit carries the shape, never the secret.
     log_audit(
         &state.pg,
         AuditEntry {
@@ -250,17 +386,77 @@ pub async fn put(
             target_id: Some("decide"),
             target_label: None,
             before: None,
-            after: Some(after),
+            after: Some(json!({
+                "use": s.pick,
+                "timeoutMs": s.timeout_ms,
+                "keyChanged": key_changed,
+            })),
         },
     )
     .await;
 
-    let cfg = decide::get_decide_config(&state.pg).await;
+    let eps = endpoints(&state, &s).await;
     Ok(Json(json!({
-        "config": decide::decide_config_public(&state.pg).await,
-        "configured": configured(&cfg),
+        "use": s.pick,
+        "timeoutMs": s.timeout_ms,
+        "configured": ready(&s, &eps),
+        "config": legacy_config(&s, &eps),
     }))
     .into_response())
+}
+
+/// THE V1 `models` ANSWER — the picked host's catalog as the panel reads it,
+/// `{ok, models: [{name, description?, released?}]}`, or why there is none.
+/// A pick on Your language models lists the endpoint it resolves to, spelled
+/// `endpoint:model` as the v1 field wants it.
+async fn legacy_models(
+    state: &AppState,
+    http: &talaria_api_facades::retrieval::HttpFetch,
+    s: &DecideState,
+    eps: &Endpoints,
+) -> Value {
+    let Some(pick) = &s.pick else {
+        return json!({"ok": false, "kind": NoAnswer::NotConfigured.kind(), "reason": NoAnswer::NotConfigured.sentence()});
+    };
+    let names: Vec<Value> = if pick.host == BUILTIN_HOST {
+        let ep = match (&pick.endpoint, pick.model.as_deref()) {
+            (Some(id), _) => eps.by_id(id),
+            (None, Some(m)) => decide::hosts::legacy_endpoint(&eps.list, m)
+                .ok()
+                .map(|(e, _)| e),
+            _ => None,
+        };
+        ep.map(|e| {
+            e.models
+                .iter()
+                .map(|m| json!({"name": format!("{}:{m}", e.name)}))
+                .collect()
+        })
+        .unwrap_or_default()
+    } else {
+        let listed = decide::catalog::host_models(state, http, s, &pick.host, false).await;
+        let rows = listed["models"].as_array().cloned().unwrap_or_default();
+        if rows.is_empty() {
+            let reason = listed["note"]
+                .as_str()
+                .unwrap_or("The endpoint did not list its models.")
+                .to_string();
+            return json!({"ok": false, "kind": "unreadable", "reason": reason});
+        }
+        rows.iter()
+            .map(|r| {
+                let mut m = serde_json::Map::new();
+                m.insert("name".into(), r["id"].clone());
+                for k in ["description", "released"] {
+                    if let Some(v) = r.get(k) {
+                        m.insert(k.into(), v.clone());
+                    }
+                }
+                Value::Object(m)
+            })
+            .collect()
+    };
+    json!({"ok": true, "models": names})
 }
 
 /// The probe question. Deliberately one a PERSON can check at a glance: the
@@ -321,28 +517,30 @@ pub async fn post(
         .into_response());
     }
 
-    let cfg = decide::get_decide_config(&state.pg).await;
-    if !configured(&cfg) {
-        // Not a 400: the body was fine, the instance is not configured, and
-        // the panel wants to say so in its own words rather than render an
-        // error envelope.
-        return Ok(Json(json!({
-            "ok": false,
-            "kind": NoAnswer::NotConfigured.kind(),
-            "reason": NoAnswer::NotConfigured.sentence(),
-        }))
-        .into_response());
-    }
-
+    let s = decide::get_state(&state.pg).await;
+    let eps = endpoints(&state, &s).await;
     let http = talaria_api_facades::retrieval::real_http();
 
     // The catalog read is not audited: it names no model, changes nothing, and
-    // an admin pressing it twice is how they check whether a key works.
+    // an admin pressing it twice is how they check whether a key works. It
+    // needs a host, not a finished pick — the list is how a model gets chosen.
     if action == "models" {
-        return Ok(Json(match decide::list_models(&state, &http).await {
-            Ok(models) => json!({ "ok": true, "models": models }),
-            Err(e) => json!({ "ok": false, "kind": e.kind(), "reason": e.sentence() }),
-        })
+        return Ok(Json(legacy_models(&state, &http, &s, &eps).await).into_response());
+    }
+
+    if !ready(&s, &eps) {
+        // Not a 400: the body was fine, the instance is not configured, and
+        // the panel wants to say so in its own words rather than render an
+        // error envelope.
+        let why = pick_status(&s, &eps)["reason"]
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| NoAnswer::NotConfigured.sentence());
+        return Ok(Json(json!({
+            "ok": false,
+            "kind": NoAnswer::NotConfigured.kind(),
+            "reason": why,
+        }))
         .into_response());
     }
 
@@ -502,11 +700,80 @@ mod tests {
 
     #[test]
     fn every_provider_id_is_offered_to_the_put_so_the_panel_cannot_send_an_unsettable_one() {
-        let ids: Vec<&str> = DECIDE_PROVIDERS.iter().map(|p| p.id).collect();
-        assert!(ids.contains(&"off"), "the off switch is settable");
-        assert_eq!(ids[0], "off", "and it is the first option");
+        assert_eq!(LEGACY_IDS[0], "off", "the off switch is the first option");
         for p in providers_public() {
-            assert!(ids.contains(&p.id), "{} is shown but not settable", p.id);
+            assert!(
+                LEGACY_IDS.contains(&p.id),
+                "{} is shown but not settable",
+                p.id
+            );
         }
+    }
+
+    fn state_with(hosts: &[(&str, &str)]) -> DecideState {
+        let mut s = DecideState::default();
+        for (id, preset) in hosts {
+            s.hosts.insert(
+                id.to_string(),
+                decide::Host {
+                    preset: preset.to_string(),
+                    label: id.to_string(),
+                    ..Default::default()
+                },
+            );
+        }
+        s
+    }
+
+    #[test]
+    fn a_pick_that_names_nothing_is_a_sentence_and_one_that_names_something_passes() {
+        let s = state_with(&[("typesafe", "typesafe")]);
+        let eps = vec!["0b4f3c1e-0000-4000-8000-000000000001".to_string()];
+        let pick = |host: &str, endpoint: Option<&str>| Pick {
+            host: host.into(),
+            endpoint: endpoint.map(String::from),
+            model: Some("m".into()),
+        };
+        assert_eq!(check_pick(&s, &pick("typesafe", None), &eps), Ok(()));
+        assert_eq!(check_pick(&s, &pick(BUILTIN_HOST, None), &eps), Ok(()));
+        assert_eq!(
+            check_pick(&s, &pick(BUILTIN_HOST, Some(&eps[0])), &eps),
+            Ok(())
+        );
+        let no_host = check_pick(&s, &pick("lab", None), &eps).unwrap_err();
+        assert!(
+            no_host.contains("No decision host is called \"lab\""),
+            "{no_host}"
+        );
+        let no_ep = check_pick(
+            &s,
+            &pick(BUILTIN_HOST, Some("0b4f3c1e-0000-4000-8000-0000000000ff")),
+            &eps,
+        )
+        .unwrap_err();
+        assert!(no_ep.contains("No Language-models endpoint"), "{no_ep}");
+        assert!(check_pick(&s, &pick("typesafe", Some(&eps[0])), &eps).is_err());
+    }
+
+    #[test]
+    fn the_put_reads_use_as_a_pick_or_null_and_refuses_anything_else() {
+        assert_eq!(parse_use(&json!(null)), Ok(None));
+        assert_eq!(
+            parse_use(
+                &json!({"host": "providers", "endpoint": "0B4F3C1E-0000-4000-8000-000000000001", "model": " llama3:8b "})
+            ),
+            Ok(Some(Pick {
+                host: "providers".into(),
+                endpoint: Some("0b4f3c1e-0000-4000-8000-000000000001".into()),
+                model: Some("llama3:8b".into()),
+            }))
+        );
+        assert!(parse_use(&json!("typesafe")).is_err());
+        assert!(
+            parse_use(&json!({"model": "m"})).is_err(),
+            "a host is required"
+        );
+        assert!(parse_use(&json!({"host": "t", "endpoint": "not-a-uuid"})).is_err());
+        assert!(parse_use(&json!({"host": "t", "model": 7})).is_err());
     }
 }

@@ -1,0 +1,888 @@
+// Live-DB + live-Redis proof of the decision hosts: the v1 row upgraded on
+// the first save with its ciphertext byte for byte, a legacy built-in pick and
+// a borrowing host reaching a loopback stand-in with the right key and the
+// right bytes, Test answering every primitive and quoting a refusal word for
+// word, a provider removal that names the decision model, a cleared host key
+// that reads "Needs a key", a forced host removal that records nothing, and a
+// Test that outlives its client.
+//
+// THE STAND-IN IS ONE LOOPBACK LISTENER per test, answering every POST with
+// whatever the test set and recording what it was sent. A loopback port can
+// receive another process's stray `GET /`, so the assertions read only the
+// POSTs to the path the code dials.
+//
+// ONE TEST AT A TIME. Every test here writes the instance's one decision
+// config row, so they hold a module lock; each saves that row (and the catalog
+// and Test caches) first and puts them back before asserting.
+// House rule: #[ignore]d; ci.yml's api job runs it in its live-DB steps.
+//
+//   source ui/.env && cargo test -p talaria-api --test it decide_hosts_live:: -- --ignored
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use talaria_api::gateway::registry::invalidate_endpoints_cache;
+use talaria_api::session::{SessionUser, create_session};
+use talaria_api::state::AppState;
+use talaria_decide::shadow::{self, Compare, noul_agrees};
+use talaria_decide::{Ask, Question};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::support::{call_json, live_app_state};
+
+const PREFIX: &str = "decide-hosts-live";
+
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The settings rows these tests write.
+const ROWS: [&str; 3] = ["decide_config", "decide_probe", "decide_catalog"];
+
+// ── The stand-in ─────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug)]
+struct Seen {
+    method: String,
+    path: String,
+    auth: Option<String>,
+    body: Value,
+}
+
+#[derive(Clone)]
+struct StandIn {
+    base: String,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    /// What every POST is answered with: status, body, delay.
+    reply: Arc<Mutex<(u16, String, u64)>>,
+}
+
+impl StandIn {
+    fn answer(&self, status: u16, body: &str, delay_ms: u64) {
+        *self.reply.lock().unwrap() = (status, body.to_string(), delay_ms);
+    }
+
+    /// The POSTs to `path` — the only requests a test reads.
+    fn posts(&self, path: &str) -> Vec<Seen> {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.method == "POST" && s.path == path)
+            .cloned()
+            .collect()
+    }
+}
+
+/// HTTP/1.1, one request per connection.
+async fn stand_in() -> StandIn {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
+    let reply = Arc::new(Mutex::new((404u16, String::from("{}"), 0u64)));
+    let (seen_by, reply_by) = (seen.clone(), reply.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let (seen, reply) = (seen_by.clone(), reply_by.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let head_end = loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let mut lines = head.lines();
+                let mut first = lines.next().unwrap_or("").split(' ');
+                let method = first.next().unwrap_or("").to_string();
+                let path = first.next().unwrap_or("").to_string();
+                let mut len = 0usize;
+                let mut auth = None;
+                for l in lines {
+                    if let Some((k, v)) = l.split_once(':') {
+                        match k.trim().to_ascii_lowercase().as_str() {
+                            "content-length" => len = v.trim().parse().unwrap_or(0),
+                            "authorization" => auth = Some(v.trim().to_string()),
+                            _ => {}
+                        }
+                    }
+                }
+                while buf.len() < head_end + len {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let end = (head_end + len).min(buf.len());
+                let body = serde_json::from_slice(&buf[head_end..end]).unwrap_or(Value::Null);
+                let post = method == "POST";
+                seen.lock().unwrap().push(Seen {
+                    method,
+                    path,
+                    auth,
+                    body,
+                });
+                let (status, text, delay) = if post {
+                    reply.lock().unwrap().clone()
+                } else {
+                    (404, "{}".to_string(), 0)
+                };
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    text.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(text.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    StandIn { base, seen, reply }
+}
+
+/// A talaria-decide fixture, by its path in that crate.
+fn fixture(path: &str) -> String {
+    let full = format!(
+        "{}/crates/talaria-decide/tests/fixtures/{path}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&full).unwrap_or_else(|e| panic!("{full}: {e}"))
+}
+
+// ── The instance ─────────────────────────────────────────────────────────────
+
+async fn snapshot(pg: &PgPool) -> Vec<(&'static str, Option<Value>)> {
+    let mut out = Vec::new();
+    for key in ROWS {
+        out.push((
+            key,
+            talaria_settings::try_get_setting(pg, key)
+                .await
+                .expect("the settings read runs"),
+        ));
+    }
+    out
+}
+
+async fn restore(pg: &PgPool, saved: Vec<(&'static str, Option<Value>)>) {
+    for (key, v) in saved {
+        match v {
+            Some(v) => talaria_settings::set_setting(pg, key, &v)
+                .await
+                .expect("the saved row goes back"),
+            None => {
+                sqlx::query("delete from app_settings where key = $1")
+                    .bind(key)
+                    .execute(pg)
+                    .await
+                    .expect("the row goes");
+                talaria_settings::forget_hot(key);
+            }
+        }
+    }
+}
+
+async fn cleanup(pg: &PgPool) {
+    sqlx::query(
+        "delete from audit_log where target_type = 'endpoint' and target_id in \
+         (select id::text from llm_endpoints where name like $1)",
+    )
+    .bind(format!("{PREFIX}-%"))
+    .execute(pg)
+    .await
+    .unwrap();
+    sqlx::query("delete from llm_endpoints where name like $1")
+        .bind(format!("{PREFIX}-%"))
+        .execute(pg)
+        .await
+        .unwrap();
+    invalidate_endpoints_cache();
+    sqlx::query("delete from users where sub like $1")
+        .bind(format!("{PREFIX}:%"))
+        .execute(pg)
+        .await
+        .unwrap();
+}
+
+/// An admin with a session minted the way the auth routes mint one.
+async fn minted_admin(state: &AppState) -> String {
+    let sub = format!("{PREFIX}:{}", uuid::Uuid::new_v4());
+    let (id,): (String,) =
+        sqlx::query_as("insert into users (sub, role) values ($1, 'admin') returning id::text")
+            .bind(&sub)
+            .fetch_one(&state.pg)
+            .await
+            .unwrap();
+    let user = SessionUser {
+        id,
+        sub,
+        email: None,
+        name: None,
+        picture: None,
+        role: "admin".into(),
+        provider: "password".into(),
+    };
+    let sid = create_session(state, &user)
+        .await
+        .expect("session mints — needs REDIS_URL");
+    format!("talaria_session={sid}")
+}
+
+/// One Language-models endpoint, its key sealed the way the registry seals it.
+async fn endpoint(
+    state: &AppState,
+    provider: &str,
+    base: &str,
+    models: &[&str],
+    key: &str,
+    defaults: Value,
+) -> (String, String) {
+    let sb = state.secretbox().await.expect("the secretbox loads");
+    let name = format!("{PREFIX}-{}", uuid::Uuid::new_v4().simple());
+    let (id,): (String,) = sqlx::query_as(
+        "insert into llm_endpoints (name, provider, base_url, class, api_key_cipher, models, request_defaults) \
+         values ($1, $2, $3, 'cloud', $4, $5::jsonb, $6::jsonb) returning id::text",
+    )
+    .bind(&name)
+    .bind(provider)
+    .bind(base)
+    .bind(sb.seal(key).expect("seals"))
+    .bind(json!(models))
+    .bind(defaults)
+    .fetch_one(&state.pg)
+    .await
+    .unwrap();
+    invalidate_endpoints_cache();
+    (id, name)
+}
+
+async fn admin(
+    state: &AppState,
+    cookie: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    call_json(state, method, path, Some(cookie), body).await
+}
+
+/// Add a host through the route, answering its id.
+async fn add_host(state: &AppState, cookie: &str, body: Value) -> String {
+    let (status, got) = admin(state, cookie, "POST", "/api/admin/decide/hosts", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    got["host"]["id"]
+        .as_str()
+        .expect("the host's id")
+        .to_string()
+}
+
+async fn pick(state: &AppState, cookie: &str, pick: Value) {
+    let (status, got) = admin(
+        state,
+        cookie,
+        "PUT",
+        "/api/admin/decide",
+        Some(json!({ "use": pick })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+}
+
+/// The GET's entry for one host.
+async fn host_view(state: &AppState, cookie: &str, id: &str) -> Value {
+    let (status, got) = admin(state, cookie, "GET", "/api/admin/decide", None).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    got["hosts"]
+        .as_array()
+        .and_then(|hs| hs.iter().find(|h| h["id"] == id))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn label() -> String {
+    format!("Live {}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+}
+
+/// A System One reply answering the Test's three questions.
+const PROBE_ANSWERS: &str = r#"{"model":"stand-in-1","answers":{"noul":{"type":"noul","noul":0.96},"choice":{"type":"choice","choice":"billing","probabilities":{"billing":0.9,"technical":0.05,"sales":0.05},"confidence":0.9},"score":{"type":"score","score":1.8,"probabilities":{"0":0.05,"1":0.1,"2":0.85},"confidence":0.85}},"usage":{"input_tokens":40,"output_tokens":6}}"#;
+
+// ── The tests ────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "needs a live dev database and redis (source ui/.env)"]
+async fn a_v1_row_upgrades_only_on_save_and_its_ciphertext_moves_byte_for_byte() {
+    let _serial = SERIAL.lock().await;
+    let state = live_app_state().await;
+    let pg = state.pg.clone();
+    let saved = snapshot(&pg).await;
+    cleanup(&pg).await;
+    let cookie = minted_admin(&state).await;
+    let sb = state.secretbox().await.expect("the secretbox loads");
+    let sealed = sb
+        .seal("ts-key-for-the-upgrade-test-0123456789")
+        .expect("seals");
+    let v1 =
+        json!({"provider": "jev", "model": "jev-latest", "keySealed": sealed, "timeoutMs": 4000});
+    talaria_settings::set_setting(&pg, "decide_config", &v1)
+        .await
+        .unwrap();
+
+    let (status, got) = admin(&state, &cookie, "GET", "/api/admin/decide", None).await;
+    let row_after_read = talaria_settings::try_get_setting(&pg, "decide_config")
+        .await
+        .unwrap();
+    let (put_status, put_body) = admin(
+        &state,
+        &cookie,
+        "PUT",
+        "/api/admin/decide",
+        Some(json!({"timeoutMs": 5000})),
+    )
+    .await;
+    let row_after_save = talaria_settings::try_get_setting(&pg, "decide_config")
+        .await
+        .unwrap()
+        .expect("the row is there");
+    restore(&pg, saved).await;
+    cleanup(&pg).await;
+
+    assert_eq!(status, StatusCode::OK, "{got}");
+    let typesafe = got["hosts"]
+        .as_array()
+        .and_then(|hs| hs.iter().find(|h| h["id"] == "typesafe"))
+        .expect("the v1 jev row reads as a TypeSafe host");
+    assert_eq!(typesafe["hasKey"], json!(true));
+    assert_eq!(typesafe["status"]["word"], json!("Key stored"));
+    assert_eq!(
+        got["use"],
+        json!({"host": "typesafe", "model": "jev-latest"})
+    );
+    // The v1 panel's view of the same row is what it always was.
+    assert_eq!(
+        got["config"],
+        json!({"provider": "jev", "model": "jev-latest", "timeoutMs": 4000, "hasKey": true})
+    );
+    assert!(
+        !got.to_string().contains(&sealed),
+        "no view carries the seal"
+    );
+    assert_eq!(row_after_read, Some(v1), "a read writes nothing");
+
+    assert_eq!(put_status, StatusCode::OK, "{put_body}");
+    assert_eq!(row_after_save["v"], json!(2));
+    assert_eq!(row_after_save["timeoutMs"], json!(5000));
+    assert_eq!(
+        row_after_save["keySealed"]["typesafe"].as_str(),
+        Some(sealed.as_str()),
+        "the same ciphertext, byte for byte"
+    );
+    assert_eq!(
+        sb.open(row_after_save["keySealed"]["typesafe"].as_str().unwrap())
+            .expect("it still opens"),
+        "ts-key-for-the-upgrade-test-0123456789"
+    );
+    assert_eq!(
+        row_after_save["use"],
+        json!({"host": "typesafe", "model": "jev-latest"})
+    );
+    assert!(row_after_save.get("provider").is_none());
+}
+
+#[tokio::test]
+#[ignore = "needs a live dev database and redis (source ui/.env)"]
+async fn a_legacy_built_in_pick_and_a_borrowing_host_send_the_right_bytes_with_the_right_key() {
+    let _serial = SERIAL.lock().await;
+    let state = live_app_state().await;
+    let pg = state.pg.clone();
+    let saved = snapshot(&pg).await;
+    cleanup(&pg).await;
+    let cookie = minted_admin(&state).await;
+    let si = stand_in().await;
+    let http = talaria_retrieval_http::real_http();
+
+    // A v1 gateway row, endpoint:model, on an endpoint at the stand-in. The
+    // reply is OpenAI's documented chat.completion shape with logprobs (built
+    // here, not captured): YES at -0.05 against NO at -3.0.
+    let (_ep, ep_name) = endpoint(
+        &state,
+        "custom",
+        &format!("{}/v1", si.base),
+        &["judge-model"],
+        "ep-key-for-the-legacy-row-0123456789",
+        json!({}),
+    )
+    .await;
+    talaria_settings::set_setting(
+        &pg,
+        "decide_config",
+        &json!({"provider": "gateway", "model": format!("{ep_name}:judge-model")}),
+    )
+    .await
+    .unwrap();
+    si.answer(
+        200,
+        r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"judge-model-2026","choices":[{"index":0,"message":{"role":"assistant","content":"YES","refusal":null},"logprobs":{"content":[{"token":"YES","logprob":-0.05,"top_logprobs":[{"token":"YES","logprob":-0.05},{"token":"NO","logprob":-3.0}]}],"refusal":null},"finish_reason":"stop"}],"usage":{"prompt_tokens":60,"completion_tokens":1,"total_tokens":61}}"#,
+        0,
+    );
+    let ask = Ask::new(json!({"report": "the deploy is failing"}))
+        .q("q", Question::noul("Is this urgent?"));
+    let legacy = talaria_decide::try_decide(&state, &http, &ask).await;
+    let chat_posts = si.posts("/v1/chat/completions");
+
+    // A custom host borrowing an OpenRouter endpoint's key, at the same host,
+    // on OpenRouter's decision route; the endpoint's no-train toggle is on.
+    let (or_ep, _) = endpoint(
+        &state,
+        "openrouter",
+        &format!("{}/api/v1", si.base),
+        &[],
+        "or-key-lent-to-the-decision-host-0123456789",
+        json!({"provider": {"data_collection": "deny"}}),
+    )
+    .await;
+    let id = add_host(
+        &state,
+        &cookie,
+        json!({"preset": "custom", "label": label(), "url": si.base, "wire": "systemone",
+               "path": "/api/alpha/decisions", "keyFrom": or_ep}),
+    )
+    .await;
+    pick(
+        &state,
+        &cookie,
+        json!({"host": id, "model": "typesafe/jev-1.13"}),
+    )
+    .await;
+    si.answer(200, &fixture("answers/openrouter-decisions-200.json"), 0);
+    let score = Ask::new(json!({"ticket": "checkout is down"})).q(
+        "urgency",
+        Question::score(
+            "How urgent is this ticket?",
+            vec!["wait".into(), "this week".into(), "now".into()],
+        ),
+    );
+    let borrowed = talaria_decide::try_decide(&state, &http, &score).await;
+    let decision_posts = si.posts("/api/alpha/decisions");
+    restore(&pg, saved).await;
+    cleanup(&pg).await;
+
+    let legacy = legacy.expect("the legacy row answers");
+    assert!(legacy["q"].calibrated, "a real distribution");
+    assert!(legacy["q"].answer.probability().unwrap() > 0.9);
+    assert_eq!(chat_posts.len(), 1, "{chat_posts:?}");
+    let sent = &chat_posts[0];
+    assert_eq!(
+        sent.auth.as_deref(),
+        Some("Bearer ep-key-for-the-legacy-row-0123456789")
+    );
+    // The legacy bytes: none of the endpoint form's extras.
+    assert_eq!(sent.body["model"], json!("judge-model"));
+    assert_eq!(sent.body["top_logprobs"], json!(4));
+    assert!(sent.body.get("provider").is_none(), "{}", sent.body);
+
+    let borrowed = borrowed.expect("the borrowing host answers");
+    assert!(borrowed["urgency"].calibrated);
+    assert!((borrowed["urgency"].answer.position().unwrap() - 1.99).abs() < 1e-6);
+    assert_eq!(decision_posts.len(), 1, "{decision_posts:?}");
+    let sent = &decision_posts[0];
+    assert_eq!(
+        sent.auth.as_deref(),
+        Some("Bearer or-key-lent-to-the-decision-host-0123456789"),
+        "the bearer is the lending endpoint's key"
+    );
+    assert_eq!(sent.body["model"], json!("typesafe/jev-1.13"));
+    // THE NO-TRAIN TOGGLE RIDES ALONG into the request's own provider field.
+    assert_eq!(sent.body["provider"]["data_collection"], json!("deny"));
+}
+
+#[tokio::test]
+#[ignore = "needs a live dev database and redis (source ui/.env)"]
+async fn test_answers_every_primitive_and_quotes_a_refusal_word_for_word() {
+    let _serial = SERIAL.lock().await;
+    let state = live_app_state().await;
+    let pg = state.pg.clone();
+    let saved = snapshot(&pg).await;
+    cleanup(&pg).await;
+    let cookie = minted_admin(&state).await;
+    let si = stand_in().await;
+    let host_key = "host-key-for-the-test-route-0123456789";
+    let id = add_host(
+        &state,
+        &cookie,
+        json!({"preset": "custom", "label": label(), "url": si.base, "wire": "systemone",
+               "path": "/v1/decisions", "apiKey": host_key}),
+    )
+    .await;
+    let test = |body: Value| {
+        let (state, cookie, id) = (state.clone(), cookie.clone(), id.clone());
+        async move {
+            admin(
+                &state,
+                &cookie,
+                "POST",
+                &format!("/api/admin/decide/hosts/{id}/test"),
+                Some(body),
+            )
+            .await
+        }
+    };
+    si.answer(200, PROBE_ANSWERS, 0);
+    let (status, answered) = test(json!({"model": "m"})).await;
+    let posts = si.posts("/v1/decisions");
+    let (_, after_answer) = admin(&state, &cookie, "GET", "/api/admin/decide", None).await;
+    si.answer(403, &fixture("answers/typesafe-models-403.json"), 0);
+    let (refused_status, refused) = test(json!({"model": "m"})).await;
+    let kept = talaria_settings::try_get_setting(&pg, "decide_probe")
+        .await
+        .unwrap()
+        .unwrap_or(Value::Null);
+    restore(&pg, saved).await;
+    cleanup(&pg).await;
+
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    assert_eq!(answered["ok"], json!(true), "{answered}");
+    for p in ["noul", "choice", "score"] {
+        let o = &answered["outcomes"][p];
+        assert_eq!(o["answered"], json!(true), "{p}: {answered}");
+        assert_eq!(o["calibrated"], json!(true), "{p}: {answered}");
+    }
+    assert_eq!(answered["outcomes"]["choice"]["answer"], json!("billing"));
+    assert_eq!(answered["model"], json!("stand-in-1"));
+    assert_eq!(posts.len(), 1, "one request answers all three: {posts:?}");
+    assert_eq!(
+        posts[0].auth.as_deref(),
+        Some(format!("Bearer {host_key}").as_str())
+    );
+    let key = format!("{id}||m");
+    assert_eq!(after_answer["probes"][&key]["state"], json!("done"));
+
+    assert_eq!(refused_status, StatusCode::OK);
+    assert_eq!(refused["ok"], json!(false));
+    assert_eq!(
+        refused["refusal"],
+        json!({"kind": "refused", "status": 403,
+               "message": "Must supply an API key! Check your request and try again."})
+    );
+    assert_eq!(
+        kept[&key]["refusal"], refused["refusal"],
+        "kept as answered"
+    );
+    assert!(!kept.to_string().contains(host_key));
+}
+
+#[tokio::test]
+#[ignore = "needs a live dev database and redis (source ui/.env)"]
+async fn removing_a_provider_names_the_decision_model_and_force_lets_it_go() {
+    let _serial = SERIAL.lock().await;
+    let state = live_app_state().await;
+    let pg = state.pg.clone();
+    let saved = snapshot(&pg).await;
+    cleanup(&pg).await;
+    let cookie = minted_admin(&state).await;
+    let si = stand_in().await;
+    let (ep, _) = endpoint(
+        &state,
+        "custom",
+        &format!("{}/v1", si.base),
+        &["judge-model"],
+        "ep-key-for-the-removal-test-0123456789",
+        json!({}),
+    )
+    .await;
+    let host_label = label();
+    let id = add_host(
+        &state,
+        &cookie,
+        json!({"preset": "custom", "label": host_label, "url": si.base, "wire": "chat", "keyFrom": ep}),
+    )
+    .await;
+    let borrowing = host_view(&state, &cookie, &id).await;
+    pick(
+        &state,
+        &cookie,
+        json!({"host": "providers", "endpoint": ep, "model": "judge-model"}),
+    )
+    .await;
+    let path = format!("/api/fleet/endpoints/{ep}");
+    let (blocked, conflict) = admin(&state, &cookie, "DELETE", &path, None).await;
+    let (forced, done) = admin(&state, &cookie, "DELETE", &format!("{path}?force=1"), None).await;
+    let (_, after) = admin(&state, &cookie, "GET", "/api/admin/decide", None).await;
+    let host_after = host_view(&state, &cookie, &id).await;
+    let mut audit: Option<Value> = None;
+    for _ in 0..30 {
+        audit = sqlx::query_scalar::<_, Option<Value>>(
+            "select after from audit_log where target_type = 'endpoint' and target_id = $1 \
+             and action = 'endpoint.delete'",
+        )
+        .bind(&ep)
+        .fetch_optional(&pg)
+        .await
+        .unwrap()
+        .flatten();
+        if audit.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The endpoint is gone, so the shared cleanup no longer finds its rows.
+    sqlx::query("delete from audit_log where target_type = 'endpoint' and target_id = $1")
+        .bind(&ep)
+        .execute(&pg)
+        .await
+        .unwrap();
+    restore(&pg, saved).await;
+    cleanup(&pg).await;
+
+    assert_eq!(
+        borrowing["status"]["word"],
+        json!("Key from Language models")
+    );
+    assert_eq!(blocked, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["needsForce"], json!(true));
+    assert_eq!(conflict["affected"], json!([]), "no agent uses it");
+    assert_eq!(
+        conflict["decide"],
+        json!({"pick": true, "hosts": [host_label]}),
+        "the confirm has something to name"
+    );
+    assert_eq!(forced, StatusCode::OK, "{done}");
+    assert_eq!(after["use"], json!(null), "decisions turned off");
+    assert_eq!(
+        host_after["keyFrom"],
+        json!(null),
+        "the host stopped borrowing"
+    );
+    assert_eq!(host_after["hasKey"], json!(false));
+    assert_eq!(
+        audit.expect("the removal is audited")["decide"],
+        json!({"pick": true, "hosts": [host_label]})
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs a live dev database and redis (source ui/.env)"]
+async fn each_host_key_is_inventoried_and_a_cleared_one_reads_needs_a_key() {
+    let _serial = SERIAL.lock().await;
+    let state = live_app_state().await;
+    let pg = state.pg.clone();
+    let saved = snapshot(&pg).await;
+    cleanup(&pg).await;
+    let cookie = minted_admin(&state).await;
+    let ts = add_host(
+        &state,
+        &cookie,
+        json!({"preset": "typesafe", "label": label(), "apiKey": "ts-key-for-the-secrets-test-0123456789"}),
+    )
+    .await;
+    let lab = add_host(
+        &state,
+        &cookie,
+        json!({"preset": "custom", "label": label(), "url": "http://10.255.0.9:8080", "wire": "chat",
+               "apiKey": "lab-key-for-the-secrets-test-0123456789"}),
+    )
+    .await;
+    let sb = state.secretbox().await.expect("the secretbox loads");
+    let health = talaria_secret_health::secret_health(&pg, &sb, &state.cfg.secret_root).await;
+    let ids: Vec<String> = health["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str().map(String::from))
+        .collect();
+    let row_of = |id: &str| {
+        health["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let ts_row = row_of(&format!("setting:decide_config:keySealed.{ts}"));
+    let cleared =
+        talaria_secret_health::clear_secret(&pg, &format!("setting:decide_config:keySealed.{ts}"))
+            .await;
+    let ts_after = host_view(&state, &cookie, &ts).await;
+    let lab_after = host_view(&state, &cookie, &lab).await;
+    let pick_ts = admin(
+        &state,
+        &cookie,
+        "PUT",
+        "/api/admin/decide",
+        Some(json!({"use": {"host": ts, "model": "jev-latest"}})),
+    )
+    .await;
+    let (_, view) = admin(&state, &cookie, "GET", "/api/admin/decide", None).await;
+    restore(&pg, saved).await;
+    cleanup(&pg).await;
+
+    for id in [&ts, &lab] {
+        assert!(
+            ids.contains(&format!("setting:decide_config:keySealed.{id}")),
+            "{id}: {ids:?}"
+        );
+    }
+    assert_eq!(ts_row["state"], json!("ok"));
+    assert_eq!(ts_row["href"], json!(format!("/models/decision?host={ts}")));
+    assert!(cleared.expect("the clear runs"), "it cleared a key");
+    assert_eq!(
+        ts_after["hasKey"],
+        json!(false),
+        "an emptied seal is no key"
+    );
+    assert_eq!(ts_after["status"]["word"], json!("Needs a key"));
+    assert_eq!(
+        lab_after["status"]["word"],
+        json!("Key stored"),
+        "only that one"
+    );
+    // And a pick on it is on, and unusable — not Off.
+    assert_eq!(pick_ts.0, StatusCode::OK, "{}", pick_ts.1);
+    assert_eq!(view["useStatus"]["state"], json!("unusable"));
+    assert_eq!(view["configured"], json!(false));
+}
+
+#[tokio::test]
+#[ignore = "needs a live dev database and redis (source ui/.env)"]
+async fn a_forced_removal_of_the_host_in_use_turns_decisions_off_and_records_nothing() {
+    let _serial = SERIAL.lock().await;
+    let state = live_app_state().await;
+    let pg = state.pg.clone();
+    let saved = snapshot(&pg).await;
+    cleanup(&pg).await;
+    let cookie = minted_admin(&state).await;
+    let si = stand_in().await;
+    si.answer(200, PROBE_ANSWERS, 0);
+    let id = add_host(
+        &state,
+        &cookie,
+        json!({"preset": "custom", "label": label(), "url": si.base, "wire": "systemone"}),
+    )
+    .await;
+    pick(&state, &cookie, json!({"host": id, "model": "m"})).await;
+    let host_path = format!("/api/admin/decide/hosts/{id}");
+    let (blocked, conflict) = admin(&state, &cookie, "DELETE", &host_path, None).await;
+    let (forced, _) = admin(
+        &state,
+        &cookie,
+        "DELETE",
+        &format!("{host_path}?force=1"),
+        None,
+    )
+    .await;
+    let (gone, _) = admin(&state, &cookie, "DELETE", &host_path, None).await;
+    let http = talaria_retrieval_http::real_http();
+    let ask = Ask::new(json!({"ticket": "the deploy is failing"}))
+        .q("noul", Question::noul("is this urgent"));
+    let answered = talaria_decide::decide(&state, &http, &ask).await;
+    let subject = format!("test-decide-hosts-{}", uuid::Uuid::new_v4());
+    shadow::compare(
+        &state,
+        Compare {
+            site: "test:decide-hosts-off",
+            subject_ref: Some(subject.clone()),
+            baseline: "true".into(),
+            agrees: noul_agrees,
+        },
+        ask,
+    );
+    // `compare` is detached: give it the time a row would take to land.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let rows: i64 = sqlx::query_scalar(
+        "select count(*)::bigint from decide_shadow where site = 'test:decide-hosts-off' and subject_ref = $1",
+    )
+    .bind(&subject)
+    .fetch_one(&pg)
+    .await
+    .unwrap();
+    let posts = si.posts("/v1/systemone");
+    restore(&pg, saved).await;
+    cleanup(&pg).await;
+
+    assert_eq!(blocked, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["needsForce"], json!(true));
+    assert_eq!(forced, StatusCode::OK);
+    assert_eq!(gone, StatusCode::NOT_FOUND, "a removed host is gone");
+    assert!(answered.is_none(), "decisions are off");
+    assert_eq!(rows, 0, "an off port records nothing");
+    assert!(posts.is_empty(), "and asks nobody: {posts:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs a live dev database and redis (source ui/.env)"]
+async fn a_test_whose_client_goes_away_still_keeps_its_result() {
+    let _serial = SERIAL.lock().await;
+    let state = live_app_state().await;
+    let pg = state.pg.clone();
+    let saved = snapshot(&pg).await;
+    cleanup(&pg).await;
+    let cookie = minted_admin(&state).await;
+    let si = stand_in().await;
+    // Slow enough that the client is gone before the host answers.
+    si.answer(200, PROBE_ANSWERS, 1_500);
+    let id = add_host(
+        &state,
+        &cookie,
+        json!({"preset": "custom", "label": label(), "url": si.base, "wire": "systemone"}),
+    )
+    .await;
+    let client = {
+        let (state, cookie, id) = (state.clone(), cookie.clone(), id.clone());
+        tokio::spawn(async move {
+            admin(
+                &state,
+                &cookie,
+                "POST",
+                &format!("/api/admin/decide/hosts/{id}/test"),
+                Some(json!({"model": "m"})),
+            )
+            .await
+        })
+    };
+    // Wait until the host has the question, then hang up.
+    for _ in 0..50 {
+        if !si.posts("/v1/systemone").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let asked = !si.posts("/v1/systemone").is_empty();
+    client.abort();
+    let key = format!("{id}||m");
+    let mut kept = Value::Null;
+    for _ in 0..60 {
+        kept = talaria_settings::try_get_setting(&pg, "decide_probe")
+            .await
+            .unwrap()
+            .unwrap_or(Value::Null)[&key]
+            .clone();
+        if kept["state"] == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    restore(&pg, saved).await;
+    cleanup(&pg).await;
+
+    assert!(asked, "the host was asked before the client left");
+    assert_eq!(kept["state"], json!("done"), "{kept}");
+    assert_eq!(kept["ok"], json!(true), "{kept}");
+}

@@ -173,6 +173,44 @@ pub async fn rotate_secrets(
         }
     }
 
+    // The provider-config rows that keep their key under a top-level
+    // `keySealed`: the reranker's one key, and the decision model's — one key
+    // on a row not yet upgraded from v1, one per host by host id after
+    // (talaria-decide). Neither was rotated before; `key_sealed_leaves` is
+    // the walk, pinned by a test.
+    for key in ["decide_config", "rag_rerank_config"] {
+        let stored: Option<(Value,)> =
+            sqlx::query_as("select value from app_settings where key = $1 for update")
+                .bind(key)
+                .fetch_optional(tx.as_mut())
+                .await
+                .map_err(|e| e.to_string())?;
+        let Some((mut value,)) = stored else {
+            continue;
+        };
+        let mut changed = false;
+        for v in key_sealed_leaves(&mut value) {
+            let Some(cipher) = v.as_str() else {
+                continue;
+            };
+            let plain = sb.open(cipher).map_err(|e| e.to_string())?;
+            let resealed = sb
+                .seal_with(&fresh, next_version, &plain)
+                .map_err(|e| e.to_string())?;
+            *v = Value::String(resealed);
+            reencrypted += 1;
+            changed = true;
+        }
+        if changed {
+            sqlx::query("update app_settings set value = $1, updated_at = now() where key = $2")
+                .bind(&value)
+                .bind(key)
+                .execute(tx.as_mut())
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
     // app_llm_keys holds each app's gateway key as { keyId, sealed } under
     // its slug (talaria-apps `llm_key`). Only `sealed` moves; `keyId` — the
     // field the relay reads through its hot window — is never touched.
@@ -282,9 +320,65 @@ pub async fn rotate_secrets(
     ))
 }
 
+/// THE CIPHERTEXTS A PROVIDER-CONFIG ROW HOLDS under its top-level
+/// `keySealed`: one string (the reranker; a decision row not yet upgraded), or
+/// a map of them by host id (an upgraded decision row). An empty string is a
+/// cleared seal and is no ciphertext.
+fn key_sealed_leaves(value: &mut Value) -> Vec<&mut Value> {
+    let Some(k) = value.get_mut("keySealed") else {
+        return Vec::new();
+    };
+    let mut out: Vec<&mut Value> = Vec::new();
+    match k {
+        Value::Object(m) => out.extend(m.values_mut()),
+        other => out.push(other),
+    }
+    out.retain(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_key_a_provider_config_row_holds_is_resealed_and_nothing_else() {
+        let reseal = |mut v: Value| {
+            for leaf in key_sealed_leaves(&mut v) {
+                let old = leaf.as_str().unwrap().to_string();
+                *leaf = Value::String(format!("new({old})"));
+            }
+            v
+        };
+        // An upgraded decision row: every host's key, an emptied one skipped,
+        // and nothing outside `keySealed` touched.
+        let v2 = serde_json::json!({"v": 2,
+            "hosts": {"a": {"label": "A", "url": "x"}, "b": {"label": "B"}},
+            "keySealed": {"a": "seal-a", "b": "seal-b", "c": ""},
+            "use": {"host": "a", "model": "m"}});
+        assert_eq!(
+            reseal(v2),
+            serde_json::json!({"v": 2,
+                "hosts": {"a": {"label": "A", "url": "x"}, "b": {"label": "B"}},
+                "keySealed": {"a": "new(seal-a)", "b": "new(seal-b)", "c": ""},
+                "use": {"host": "a", "model": "m"}})
+        );
+        // A v1 decision row and the reranker's: the one key.
+        assert_eq!(
+            reseal(serde_json::json!({"provider": "jev", "keySealed": "s"})),
+            serde_json::json!({"provider": "jev", "keySealed": "new(s)"})
+        );
+        // No key, an emptied key, a null: nothing.
+        for v in [
+            serde_json::json!({"provider": "off"}),
+            serde_json::json!({"keySealed": ""}),
+            serde_json::json!({"keySealed": null}),
+        ] {
+            let mut v = v;
+            let found = key_sealed_leaves(&mut v).len();
+            assert_eq!(found, 0, "{v}");
+        }
+    }
 
     /// Every pk column compares as ::text, whatever its real type — the sweep
     /// reads them as ::text and binds them back as strings, so the cast is what
