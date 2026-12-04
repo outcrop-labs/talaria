@@ -893,8 +893,8 @@ pub fn quote_error(text: &str) -> String {
 }
 
 /// `quote_error` with the server's `Content-Type`, where the caller has it:
-/// `text/html` marks a page whatever it opens with. Without one, the markup
-/// decides (`is_html_page`).
+/// `text/html` marks a page whatever it opens with, unless it opens as JSON.
+/// Without one, the markup decides (`is_html_page`).
 pub fn quote_error_typed(text: &str, content_type: Option<&str>) -> String {
     let page = text.trim();
     if !page.is_empty() && is_html_page(content_type, page) {
@@ -1125,13 +1125,20 @@ fn catalog_refusal(
     note
 }
 
-/// Whether a refusal is a web page rather than an API's answer. The server's
-/// own `Content-Type` decides first: every page observed was served as
-/// `text/html`, and every API answer as something else (a JSON body sent as
-/// `text/plain` included). The markup itself is the fallback for a server
-/// that names no type: a doctype of any spelling (Apache's stock pages open
-/// `<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">`) or a bare `<html`.
+/// Whether a refusal is a web page rather than an API's answer. A body that
+/// opens as JSON (`{` or `[`) is an API's answer whatever type it was sent
+/// under — no page opens that way, and a framework that labels its JSON
+/// errors `text/html` would otherwise lose the message inside the envelope.
+/// Then the server's own `Content-Type` decides: every page observed was
+/// served as `text/html`, and every API answer as something else (a JSON body
+/// sent as `text/plain` included). The markup itself is the fallback for a
+/// server that names no type: a doctype of any spelling (Apache's stock pages
+/// open `<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">`) or a bare
+/// `<html`.
 fn is_html_page(content_type: Option<&str>, body: &str) -> bool {
+    if body.starts_with(['{', '[']) {
+        return false;
+    }
     let media = content_type
         .and_then(|ct| ct.split(';').next())
         .map(str::trim);
@@ -2018,6 +2025,21 @@ mod tests {
                 Some("application/json")
             ),
             "<title>x</title>"
+        );
+        // And whatever type it was sent under: JSON labelled text/html is
+        // still the envelope's message, never the raw braces or a "page".
+        let json = r#" {"error":{"message":"Invalid API key"}}"#;
+        for ct in ["text/html", "text/html; charset=utf-8"] {
+            assert_eq!(quote_error_typed(json, Some(ct)), "Invalid API key", "{ct}");
+            assert_eq!(
+                catalog_refusal(400, Some(ct), json, None),
+                "provider answered 400: Invalid API key",
+                "{ct}"
+            );
+        }
+        assert_eq!(
+            catalog_refusal(422, Some("text/html"), r#"[{"message":"one"}]"#, None),
+            r#"provider answered 422: [{"message":"one"}]"#
         );
     }
 
