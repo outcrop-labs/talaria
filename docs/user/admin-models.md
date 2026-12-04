@@ -242,10 +242,10 @@ chat model asked three questions is sent three. Nothing of what was judged is re
 asked, where, the usage the reply reported, its charge and its time.
 
 A decision call is priced like any call: $0 on a host you run, the charge the host puts on its
-own reply (OpenRouter puts one on every decision), and, for a model on **Your language models**,
-that provider's prices and yours exactly as for its chat calls: the call is recorded under the
-model id it sent, as a chat call is, so a price you set on that id applies even when the reply
-names a dated version of it. A decision host whose replies carry no charge stays unpriced, and no
+own reply (OpenRouter and Vercel AI Gateway put one on every decision), and, for a model on
+**Your language models**, that provider's prices and yours exactly as for its chat calls: the
+call is recorded under the model id it sent, as a chat call is, so a price you set on that id
+applies even when the reply names a dated version of it. A decision host whose replies carry no charge stays unpriced, and no
 price can be set for it.
 
 A host you run means LM Studio wherever it is, since it never bills a token, or any other host
