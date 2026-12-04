@@ -364,6 +364,8 @@
       <p class="mb-2 {text}">
         {#if host.builtin}
           Chat models scored from logprobs. A model whose endpoint refused logprobs, or that answered with none, gives sites nothing to act on.
+        {:else if servesOne(preset, wire)}
+          The one model this classifier was started with, as its <span class="font-mono text-xs">/info</span> names it. It takes no model id: the host itself is the pick.
         {:else if catalog?.source === 'documented'}
           Documented list{#if catalog.fallbackSource}{' ('}<a href={catalog.fallbackSource} target="_blank" rel="noreferrer" class="text-accent hover:underline">source</a>{')'}{/if}. This host publishes no decision catalog we could read.
         {:else}
@@ -386,7 +388,11 @@
             {@render modelRow(row, rowPick(host, preset, row))}
           {:else}
             <div class="px-5 py-4 {text}">
-              {host.builtin ? 'No models are chosen on Language models yet.' : 'This host lists no decision models.'}
+              {host.builtin
+                ? 'No models are chosen on Language models yet.'
+                : servesOne(preset, wire)
+                  ? 'Its /info named no model. Pick the host itself as the decision model, and Test it there.'
+                  : 'This host lists no decision models.'}
             </div>
           {/each}
         {/if}

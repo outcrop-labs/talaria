@@ -38,8 +38,8 @@ use talaria_state::AppState;
 use crate::NoAnswer;
 use crate::config::{
     BUILTIN_HOST, CatalogAuth, CatalogFilter, CatalogRead, CatalogSpec, CatalogUrl, Container,
-    DecideProviderMeta, DecideState, Host, WIRE_CHAT, WIRE_PREDICT, WIRE_SYSTEMONE, host_wire,
-    meta_of,
+    DecideProviderMeta, DecideState, Host, WIRE_CHAT, WIRE_DECISIONS, WIRE_PREDICT, WIRE_SYSTEMONE,
+    host_wire, meta_of,
 };
 use crate::hosts::{host_key, join};
 use crate::wire;
@@ -55,8 +55,11 @@ pub const MAX_MODELS: usize = 500;
 
 /// THE CUSTOM ENDPOINT'S READERS, by the wire it declares — the documented
 /// catalog of that wire, tried in order, and the reply says which answered.
-/// System One's `/v1/models` (`models` or `data`); chat's `/models`; a
-/// classifier's `/info`.
+/// System One's `/v1/models` (`models` or `data`); OpenAI Decisions'
+/// `/v1/models` (OpenAI's list format, the one Vercel's gateway serves); chat's
+/// `/models`; a classifier's `/info`. A custom endpoint's list is read whole:
+/// nothing about an unknown server says which field would mark a decision
+/// model.
 pub fn custom_specs(wire: &str) -> Vec<CatalogSpec> {
     let list = |path: &'static str, fixture: &'static str| CatalogSpec {
         url: CatalogUrl::Relative(path),
@@ -72,6 +75,10 @@ pub fn custom_specs(wire: &str) -> Vec<CatalogSpec> {
     };
     match wire {
         WIRE_SYSTEMONE => vec![list("/v1/models", "tests/fixtures/typesafe-openapi.json")],
+        WIRE_DECISIONS => vec![list(
+            "/v1/models",
+            "tests/fixtures/catalog/vercel-models.json",
+        )],
         WIRE_CHAT => vec![list("/models", "tests/fixtures/catalog/openrouter.json")],
         WIRE_PREDICT => vec![CatalogSpec {
             url: CatalogUrl::Relative("/info"),
@@ -556,6 +563,7 @@ async fn fetch_live(
         .await
         .ok()
         .and_then(|(k, _)| k);
+    let one = serves_one(host, meta);
     let mut last: Option<String> = None;
     let mut not_found = false;
     for spec in specs {
@@ -586,7 +594,7 @@ async fn fetch_live(
     }
     Err(failed_read_note(
         &last.unwrap_or_default(),
-        not_found,
+        not_found.then(|| after_404(one)),
         key.as_deref(),
     ))
 }
@@ -595,13 +603,36 @@ async fn fetch_live(
 pub const NO_CATALOG_AT_PATH: &str =
     " — this host publishes no model catalog at that path; type model ids from its docs.";
 
+/// The next step a 404 on a classifier's `/info` keeps instead. A classifier
+/// takes no model id — it answers with the one model it was started with —
+/// so there is no id to type: the host itself is the pick.
+pub const NO_SERVED_MODEL_AT_PATH: &str = " — this classifier does not say at that path which model it serves. It answers with the one it was started with: pick the host itself, and Test it.";
+
+/// DOES THIS HOST SERVE ONE MODEL AND TAKE NO ID? A classifier — TEI, or a
+/// custom endpoint declaring the classifier wire — answers with the model it
+/// was started with, and its pick names the host alone. The tab's `servesOne`
+/// is the same rule.
+pub fn serves_one(host: &Host, meta: &DecideProviderMeta) -> bool {
+    !meta.needs_model && host_wire(host, meta) == Some(WIRE_PREDICT)
+}
+
+/// The step a 404 leaves a person with: model ids to type from the host's
+/// docs, or — on a host that serves one model — the host to pick.
+pub fn after_404(serves_one: bool) -> &'static str {
+    if serves_one {
+        NO_SERVED_MODEL_AT_PATH
+    } else {
+        NO_CATALOG_AT_PATH
+    }
+}
+
 /// THE NOTE A FAILED READ IS CACHED WITH: the sentence quoted (the key it
 /// sent struck, key-shaped spans redacted, clipped), and — after a 404 — the
 /// next step, appended AFTER the clip so a long quoted body never cuts it off.
-pub fn failed_read_note(sentence: &str, not_found: bool, sent_key: Option<&str>) -> String {
+pub fn failed_read_note(sentence: &str, next: Option<&str>, sent_key: Option<&str>) -> String {
     let mut note = quote_refusal(sentence, sent_key);
-    if not_found {
-        note.push_str(NO_CATALOG_AT_PATH);
+    if let Some(step) = next {
+        note.push_str(step);
     }
     note
 }
@@ -1157,7 +1188,7 @@ mod tests {
                 message: quote_refusal(body, None),
             };
             assert_eq!(
-                failed_read_note(&refused.sentence(), true, None),
+                failed_read_note(&refused.sentence(), Some(after_404(false)), None),
                 format!("The provider refused (404): {said}{NO_CATALOG_AT_PATH}")
             );
         }
@@ -1166,7 +1197,7 @@ mod tests {
             status: 404,
             message: quote_refusal(&"x".repeat(1_000), None),
         };
-        let note = failed_read_note(&long.sentence(), true, None);
+        let note = failed_read_note(&long.sentence(), Some(after_404(false)), None);
         assert!(note.ends_with(NO_CATALOG_AT_PATH), "{note}");
         // Any other refusal is the quote alone.
         let other = NoAnswer::Refused {
@@ -1174,17 +1205,94 @@ mod tests {
             message: "Unauthorized".into(),
         };
         assert_eq!(
-            failed_read_note(&other.sentence(), false, None),
+            failed_read_note(&other.sentence(), None, None),
             "The provider refused (401): Unauthorized"
         );
         // The key the read sent is struck from the note.
         let key = "sk-test-0123456789abcdefghij";
         let note = failed_read_note(
             &format!("The provider refused (404): bad key {key}"),
-            true,
+            Some(after_404(false)),
             Some(key),
         );
         assert!(!note.contains(key), "{note}");
+    }
+
+    #[test]
+    fn a_classifier_whose_info_cannot_be_read_is_never_told_to_type_a_model_id() {
+        // A classifier takes no model id — its pick is the host — so a 404
+        // on its `/info` names the host as the pick, not ids to type.
+        let host = |preset: &str, wire: Option<&str>| Host {
+            preset: preset.into(),
+            label: preset.into(),
+            url: Some("http://10.0.0.5:8080".into()),
+            wire: wire.map(String::from),
+            ..Default::default()
+        };
+        let one = |h: &Host| serves_one(h, meta_of(&h.preset).expect("a preset"));
+        // TEI, and a custom endpoint declaring the classifier wire.
+        assert!(one(&host("tei", None)));
+        assert!(one(&host("custom", Some("predict"))));
+        // Every other wire takes a model id, a custom one's included.
+        for wire in ["systemone", "decisions", "chat"] {
+            assert!(!one(&host("custom", Some(wire))), "{wire}");
+        }
+        for preset in ["typesafe", "vllm", "openai", "vercel"] {
+            assert!(!one(&host(preset, None)), "{preset}");
+        }
+        assert!(!one(&host("custom", None)), "no wire declared yet");
+        let refused = NoAnswer::Refused {
+            status: 404,
+            message: quote_refusal("Not Found", None),
+        };
+        let note = failed_read_note(&refused.sentence(), Some(after_404(true)), None);
+        assert_eq!(
+            note,
+            format!("The provider refused (404): Not Found{NO_SERVED_MODEL_AT_PATH}")
+        );
+        assert!(!note.contains("type model ids"), "{note}");
+        assert!(note.contains("pick the host itself"), "{note}");
+        // A host that takes ids keeps the step it had.
+        assert!(after_404(false).contains("type model ids from its docs"));
+    }
+
+    #[test]
+    fn vercels_catalog_reads_its_decision_models_by_type_with_where_they_run() {
+        // The captured public list: 27 rows of `type` "evaluation" (Vercel's
+        // word for a decision model) among one of every other type.
+        let catalog = fixture("tests/fixtures/catalog/vercel-models.json");
+        let rows = catalog["data"].as_array().expect("a data array");
+        let got = read(&spec_of("vercel"), &catalog);
+        assert_eq!(got.caveat, None, "every row carries `type`");
+        let want: Vec<&str> = rows
+            .iter()
+            .filter(|r| r["type"] == "evaluation")
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(want.len(), 27);
+        assert_eq!(ids(&got.rows), want, "every decision row, in order");
+        assert_eq!(rows.len() - got.rows.len(), 9, "no other kind of model");
+        // Jev, by its request id, with its display name beside it and what
+        // the row states: its regions, retention and training.
+        let jev = got
+            .rows
+            .iter()
+            .find(|m| m["id"] == "typesafe-ai/jev-1.14.0")
+            .expect("Jev 1.14 on Vercel");
+        assert_eq!(jev["name"], json!("Jev 1.14.0"));
+        assert!(jev.get("description").is_some());
+        assert_eq!(
+            jev["facts"],
+            json!({"regions": ["us"], "zdr": "all", "no_training": "all"})
+        );
+        // A null `regions` says nothing, so none is stated.
+        let mo = got.rows.iter().find(|m| m["id"] == "modaic/mo").unwrap();
+        assert_eq!(mo["facts"], json!({"zdr": "none", "no_training": "none"}));
+        // OpenAI's own model, as the gateway names it.
+        assert!(ids(&got.rows).contains(&"openai/gpt-6-luna-decisions"));
+        // A custom endpoint speaking this wire reads the same list whole.
+        let custom = custom_specs(WIRE_DECISIONS);
+        assert_eq!(read(&custom[0], &catalog).rows.len(), rows.len());
     }
 
     #[test]

@@ -157,13 +157,32 @@ Secrets inventory links each decision host key there.
 
 | Field | Notes |
 | :--- | :--- |
-| **Host** | The preset, in a fixed order with none preselected or recommended: Baseten, DeepInfra, Fireworks AI, OpenRouter, Perplexity, Requesty, TypeSafe, then LM Studio, Ollama, a self-hosted classifier (TEI), vLLM, then **Custom endpoint** |
+| **Host** | The preset, in a fixed order with none preselected or recommended: Baseten, DeepInfra, Fireworks AI, OpenAI, OpenRouter, Perplexity, Requesty, TypeSafe, Vercel AI Gateway, then LM Studio, Ollama, a self-hosted classifier (TEI), vLLM, then **Custom endpoint** |
 | **Name** | What it is called everywhere; it also becomes the host's id |
 | **Base URL** | Only for a host you run (LM Studio and Ollama are prefilled with their usual local address) |
-| **Wire** / **Path** | Custom endpoint only: which request format it speaks (System One, Chat or Classifier), and its route when it is not that wire's usual one |
-| **API key** | Stored encrypted and never shown again. When a provider on Language models already calls this host (OpenRouter by its provider, others by a base URL at the same address), the switch **Use the key saved for *provider* on Language models** is on instead, and you choose which when several can |
+| **Wire** / **Path** | Custom endpoint only: which request format it speaks (System One, OpenAI Decisions, Chat or Classifier), and its route when it is not that wire's usual one (`/v1/systemone`, `/v1/decisions`, `/chat/completions`, `/predict`) |
+| **API key** | Stored encrypted and never shown again. When a provider on Language models already calls this host (OpenRouter and OpenAI by their provider, others by a base URL at the same address — Vercel AI Gateway as a custom provider at `https://ai-gateway.vercel.sh/v1`), the switch **Use the key saved for *provider* on Language models** is on instead, and you choose which when several can |
 
 Adding a host never turns decisions on. Its dialog opens straight away, with its catalog read.
+
+A host speaks one of four request formats, named for the shape of the request and not for its
+address:
+
+| Wire | What it sends and reads | Hosts |
+| :--- | :--- | :--- |
+| **System One** | The ticket or message as `state`, the questions by name; the answers by name | TypeSafe, OpenRouter, Requesty, DeepInfra, Fireworks AI, Baseten, Perplexity (at `/v1/decisions`), Ollama, LM Studio, vLLM |
+| **OpenAI Decisions** | The ticket or message as `input`, the questions as a list; the answers in the same order | OpenAI (`gpt-6-luna`), Vercel AI Gateway (every decision model in its catalog, Jev among them) |
+| **Chat** | One question per request to a chat model, scored from its logprobs | Your language models |
+| **Classifier** | One question per request to a classification head | A self-hosted classifier (TEI) |
+
+OpenAI Decisions answers are read exactly as OpenAI and Vercel document them: neither answers a
+request without a key, so no reply of theirs has been observed. Vercel's public catalog has: it
+lists the models Vercel marks as decision models (`type` is `evaluation`), each with the regions
+it runs in and what its providers keep or train on. OpenAI publishes no decision catalog, so its
+documented model, `gpt-6-luna`, is offered, and any other id can be typed. Every request in this
+format names its model, so a custom endpoint speaking it is never picked on its own: when its
+catalog lists nothing, type the id under **Use another id**. A pick that names no model reads
+*Not usable* — "No model is named." — and nothing is sent.
 
 ### Manage a host
 
@@ -176,13 +195,16 @@ catalog is read, what it answers, the page the facts come from), then:
   provider it comes from and **Stop borrowing**. A key carried over from before each host kept
   its own says so: replace it if it is not this host's.
 - **Models** — what the host's catalog lists as decision models, each with what the catalog
-  states about it (its region, whether data is kept, its release date) and **Use** and **Test**.
+  states about it (its region, *Zero data retention* or *No prompt training* where the catalog
+  says so — "on some providers" when it says some — and its release date) and **Use** and
+  **Test**. A catalog's no is not shown.
   A catalog whose reader was written from the host's documentation rather than a reply it sent
   is marked *Docs-sourced*. A catalog that marks no model as a decision model is listed whole,
   and says so. A failed read shows the host's own words ("The catalog is unavailable: …"), and a
   host that publishes no catalog shows its documented list. **Use another id** uses or tests any
   id: hosts serve more than their catalogs list. A classifier (TEI) names the one model it serves
-  and its labels, and whether those are labels Talaria reads.
+  and its labels, and whether those are labels Talaria reads. A classifier takes no model id, so
+  when its `/info` cannot be read the note says to pick the host itself, never to type an id.
 - **Remove host** — with its key. The host the decision model runs on asks first: decisions
   turn off, and every site runs its own path.
 

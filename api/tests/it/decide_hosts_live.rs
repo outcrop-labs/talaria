@@ -2,8 +2,10 @@
 // the first save with its ciphertext byte for byte, a legacy built-in pick
 // (decided and Tested), an endpoint-form pick and a borrowing host reaching
 // a loopback stand-in with the right key and the right bytes, Test answering
-// every primitive and quoting a refusal word for word, a host edit that
-// forgets its kept Test and drops its key at another origin, a provider
+// every primitive and quoting a refusal word for word, a host speaking
+// OpenAI's Decisions shape sent that shape's bytes and read in question order
+// with its usage on every judgment (and never asked without a model), a host
+// edit that forgets its kept Test and drops its key at another origin, a provider
 // removal that names the decision model and leaves a borrowing host needing a
 // key, a cleared host key that reads "Needs a key", a forced host removal
 // that records nothing, a Test that outlives its client, and the reads the
@@ -705,6 +707,218 @@ async fn test_answers_every_primitive_and_quotes_a_refusal_word_for_word() {
     assert!(!kept.to_string().contains(host_key));
 }
 
+/// An OpenAI Decisions reply answering the Test's three questions in the
+/// order they are asked — the ask's ids sorted: choice, noul, score — each
+/// named, with the usage block OpenAI and Vercel document. Built here from
+/// their documented shape: no host answers this shape without a key.
+const DECISIONS_ANSWERS: &str = r#"{"model":"stand-in-decisions-1","answers":[{"type":"choice","name":"choice","choice":"billing","confidence":0.9,"probabilities":[{"value":"billing","probability":0.9},{"value":"technical","probability":0.05},{"value":"sales","probability":0.05}]},{"type":"predicate","name":"noul","probability":0.96},{"type":"score","name":"score","score":1.8,"confidence":0.85,"probabilities":[{"value":0,"label":"calm, a routine request","probability":0.05},{"value":1,"label":"annoyed, but patient","probability":0.1},{"value":2,"label":"upset, and needs it fixed now","probability":0.85}]}],"usage":{"input_tokens":120,"output_tokens":0,"total_tokens":120}}"#;
+
+#[tokio::test]
+#[ignore = "needs a live dev database and redis (source ui/.env)"]
+async fn an_openai_decisions_host_is_tested_and_asked_in_the_shape_it_documents() {
+    let _serial = SERIAL.lock().await;
+    let state = live_app_state().await;
+    let pg = state.pg.clone();
+    let saved = snapshot(&pg).await;
+    cleanup(&pg).await;
+    let cookie = minted_admin(&state).await;
+    let si = stand_in().await;
+    let http = talaria_retrieval_http::real_http();
+    let host_key = "host-key-for-the-decisions-wire-0123456789";
+    // A custom endpoint declaring the OpenAI Decisions wire and no path of
+    // its own: it posts to that wire's route.
+    let id = add_host(
+        &state,
+        &cookie,
+        json!({"preset": "custom", "label": label(), "url": si.base, "wire": "decisions",
+               "apiKey": host_key}),
+    )
+    .await;
+    let view = host_view(&state, &cookie, &id).await;
+    let test = |body: Value| {
+        let (state, cookie, id) = (state.clone(), cookie.clone(), id.clone());
+        async move {
+            admin(
+                &state,
+                &cookie,
+                "POST",
+                &format!("/api/admin/decide/hosts/{id}/test"),
+                Some(body),
+            )
+            .await
+        }
+    };
+    // NO MODEL NAMED: every request on this wire carries one, so the host
+    // alone is neither Tested nor a usable pick — nothing is sent.
+    let (_, no_model) = test(json!({})).await;
+    let sent_without_model = si.posts("/v1/decisions").len();
+    pick(&state, &cookie, json!({"host": id})).await;
+    let (_, picked_alone) = admin(&state, &cookie, "GET", "/api/admin/decide", None).await;
+    si.answer(200, DECISIONS_ANSWERS, 0);
+    let (status, answered) = test(json!({"model": "m"})).await;
+    let test_posts = si.posts("/v1/decisions");
+    let (_, after_answer) = admin(&state, &cookie, "GET", "/api/admin/decide", None).await;
+    // Picked, and asked through the port as a site asks it: the usage the
+    // reply reports rides every judgment it answered.
+    pick(&state, &cookie, json!({"host": id, "model": "m"})).await;
+    let decided = talaria_decide::try_decide(
+        &state,
+        &http,
+        &talaria_decide::probe::probe_ask(&["noul", "choice", "score"]),
+    )
+    .await;
+    // The gateway's own observed refusal of a body without `input`.
+    si.answer(400, &fixture("answers/vercel-decisions-400.json"), 0);
+    let (_, refused) = test(json!({"model": "m"})).await;
+    // A 2xx carrying only an error, in the error format Vercel documents for
+    // this route.
+    si.answer(
+        200,
+        r#"{"error":{"message":"Images must be base64-encoded image data URLs. External URLs and file IDs are not supported.","type":"invalid_request_error","param":"input[0].content[1].image_url","code":"invalid_request_error"}}"#,
+        0,
+    );
+    let (_, refused_200) = test(json!({"model": "m"})).await;
+    // Every question refused by the model, each in its own position.
+    si.answer(
+        200,
+        r#"{"model":"m","answers":[{"type":"refusal","name":"choice"},{"type":"refusal","name":"noul"},{"type":"refusal","name":"score"}]}"#,
+        0,
+    );
+    let (_, declined) = test(json!({"model": "m"})).await;
+    let kept = talaria_settings::try_get_setting(&pg, "decide_probe")
+        .await
+        .unwrap()
+        .unwrap_or(Value::Null);
+    restore(&pg, saved).await;
+    cleanup(&pg).await;
+
+    // The host speaks the wire it declared, at that wire's route.
+    assert_eq!(view["wire"], json!("decisions"), "{view}");
+    assert_eq!(view["route"], json!(format!("{}/v1/decisions", si.base)));
+
+    // The host alone: not sent, not ready, and said so.
+    assert_eq!(sent_without_model, 0, "a body with no model was sent");
+    assert_eq!(no_model["ok"], json!(false), "{no_model}");
+    assert_eq!(
+        no_model["refusal"]["kind"],
+        json!("not-configured"),
+        "{no_model}"
+    );
+    assert_eq!(
+        picked_alone["useStatus"],
+        json!({"state": "unusable", "reason": "No model is named."})
+    );
+
+    // THE BYTES SENT: one request for all three questions, the host's own
+    // key, the model, the state as one user message's JSON part, and the
+    // questions as one array in the ask's order, each named.
+    assert_eq!(
+        test_posts.len(),
+        1,
+        "one request answers all three: {test_posts:?}"
+    );
+    let sent = &test_posts[0];
+    assert_eq!(
+        sent.auth.as_deref(),
+        Some(format!("Bearer {host_key}").as_str())
+    );
+    assert_eq!(sent.body["model"], json!("m"));
+    assert!(sent.body.get("state").is_none(), "not the System One body");
+    let state_sent = talaria_decide::probe::probe_ask(&[]).state;
+    assert_eq!(
+        sent.body["input"],
+        json!([{"role": "user", "content": [{"type": "input_json", "data": state_sent}]}])
+    );
+    let questions = sent.body["questions"].as_array().expect("an array");
+    let kinds: Vec<(&str, &str)> = questions
+        .iter()
+        .map(|q| {
+            (
+                q["type"].as_str().unwrap_or(""),
+                q["name"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("choice", "choice"),
+            ("predicate", "noul"),
+            ("score", "score")
+        ]
+    );
+    let values: Vec<&str> = questions[0]["choices"]
+        .as_array()
+        .expect("choices")
+        .iter()
+        .filter_map(|c| c["value"].as_str())
+        .collect();
+    assert_eq!(values, vec!["billing", "technical", "sales"]);
+    assert_eq!(
+        questions[1]["instructions"],
+        json!(
+            "Does the message ask for money back?\nTrue: the writer asks for a refund or for a charge to be reversed\nFalse: the writer asks for something else"
+        )
+    );
+    assert_eq!(
+        questions[2]["levels"],
+        json!([{"label": "calm, a routine request"}, {"label": "annoyed, but patient"},
+               {"label": "upset, and needs it fixed now"}])
+    );
+
+    // WHAT WAS KEPT: every primitive answered with the model's own
+    // probabilities, the model the reply named, the result the server keeps.
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    assert_eq!(answered["ok"], json!(true), "{answered}");
+    for p in ["noul", "choice", "score"] {
+        let o = &answered["outcomes"][p];
+        assert_eq!(o["answered"], json!(true), "{p}: {answered}");
+        assert_eq!(o["calibrated"], json!(true), "{p}: {answered}");
+    }
+    assert_eq!(answered["outcomes"]["choice"]["answer"], json!("billing"));
+    assert_eq!(answered["outcomes"]["noul"]["answer"], json!(0.96));
+    assert_eq!(answered["model"], json!("stand-in-decisions-1"));
+    let key = format!("{id}||m");
+    assert_eq!(after_answer["probes"][&key]["state"], json!("done"));
+    assert_eq!(after_answer["probes"][&key]["ok"], json!(true));
+
+    // Asked by a site: the reply's usage on every judgment, `fanned` the
+    // three that shared it.
+    let decided = decided.expect("the host answers");
+    assert_eq!(decided.len(), 3);
+    for (q, j) in &decided {
+        assert!(j.calibrated, "{q}");
+        assert_eq!(j.tokens_in, Some(120), "{q}");
+        assert_eq!(j.tokens_out, Some(0), "{q}");
+        assert_eq!(j.fanned, 3, "{q}");
+        assert_eq!(j.model.as_deref(), Some("stand-in-decisions-1"), "{q}");
+        assert_eq!(j.provider, "custom", "{q}");
+    }
+
+    // Refusals in the host's own words: a 400, and a 2xx carrying an error.
+    assert_eq!(
+        refused["refusal"],
+        json!({"kind": "refused", "status": 400,
+               "message": "input: Invalid input: expected string, received undefined"})
+    );
+    assert_eq!(
+        refused_200["refusal"],
+        json!({"kind": "refused", "status": 200,
+               "message": "Images must be base64-encoded image data URLs. External URLs and file IDs are not supported."})
+    );
+    // A model that declines every question is a decline, not a fault.
+    assert_eq!(declined["ok"], json!(false), "{declined}");
+    assert_eq!(
+        declined["refusal"],
+        json!({"kind": "declined", "message": "The model declined to answer."})
+    );
+    assert_eq!(
+        kept[&key]["refusal"], declined["refusal"],
+        "the last Test is the one kept"
+    );
+    assert!(!kept.to_string().contains(host_key));
+}
+
 /// The audit row a forced endpoint removal writes, polled: it is spawned.
 async fn removal_audit(pg: &PgPool, ep: &str) -> Option<Value> {
     for _ in 0..30 {
@@ -1194,6 +1408,11 @@ async fn every_router_preset_is_added_through_the_route_borrowing_the_key_at_its
         ),
         ("baseten", "custom", "https://inference.baseten.co/v1"),
         ("perplexity", "custom", "https://api.perplexity.ai"),
+        // The OpenAI Decisions presets: OpenAI by its own provider, Vercel AI
+        // Gateway (no provider of its own on Language models) as a custom
+        // endpoint at its OpenAI-compatible base.
+        ("openai", "openai", "https://api.openai.com/v1"),
+        ("vercel", "custom", "https://ai-gateway.vercel.sh/v1"),
     ] {
         let (id, _) = endpoint(&state, provider, base, &[], key, json!({})).await;
         lenders.push((preset, id));
@@ -1270,7 +1489,7 @@ async fn every_router_preset_is_added_through_the_route_borrowing_the_key_at_its
     restore(&pg, saved).await;
     cleanup(&pg).await;
 
-    assert_eq!(views.len(), 9, "every router preset");
+    assert_eq!(views.len(), 11, "every router preset");
     for (preset, v) in &views {
         assert_eq!(v["preset"], json!(preset), "{v}");
         assert_eq!(
@@ -1312,6 +1531,11 @@ async fn every_router_preset_is_added_through_the_route_borrowing_the_key_at_its
         (
             "perplexity",
             "https://api.perplexity.ai/v1/decisions".to_string(),
+        ),
+        ("openai", "https://api.openai.com/v1/decisions".to_string()),
+        (
+            "vercel",
+            "https://ai-gateway.vercel.sh/v1/decisions".to_string(),
         ),
         ("ollama", format!("{}/v1/systemone", si.base)),
         ("lmstudio", format!("{}/v1/systemone", si.base)),

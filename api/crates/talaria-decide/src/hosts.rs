@@ -42,7 +42,7 @@ use talaria_state::AppState;
 use crate::NoAnswer;
 use crate::config::{
     BUILTIN_HOST, CatalogRead, DecideProviderMeta, DecideState, Host, KeyNeed, Pick, WIRE_CHAT,
-    WIRE_SYSTEMONE, host_wire, meta_of, update_state, wire_path,
+    WIRE_SYSTEMONE, host_wire, meta_of, pick_needs_model, update_state, wire_path,
 };
 
 /// The sentence a pick on a removed host answers with.
@@ -286,7 +286,9 @@ pub fn pick_status(s: &DecideState, eps: &Endpoints) -> Value {
         Some("Choose which wire this endpoint speaks.".to_string())
     } else if meta.base.is_none() && host.url.as_deref().is_none_or(|u| u.trim().is_empty()) {
         Some("This host has no URL.".to_string())
-    } else if meta.needs_model && pick.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
+    } else if pick_needs_model(host, meta)
+        && pick.model.as_deref().is_none_or(|m| m.trim().is_empty())
+    {
         Some("No model is named.".to_string())
     } else {
         let st = key_status(s, &pick.host, host, eps);
@@ -468,7 +470,7 @@ pub async fn target(state: &AppState, s: &DecideState, pick: &Pick) -> Result<Ta
             .ok_or(NoAnswer::NotConfigured)?,
     };
     let model = pick.model.clone().filter(|m| !m.trim().is_empty());
-    if meta.needs_model && model.is_none() {
+    if pick_needs_model(host, meta) && model.is_none() {
         return Err(NoAnswer::NotConfigured);
     }
     // A ROUTE THE CATALOG STATES FOR THIS MODEL wins over the preset's: a
@@ -809,7 +811,7 @@ pub async fn release_endpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{TYPESAFE_BASE, WIRE_PREDICT, WIRE_SYSTEMONE};
+    use crate::config::{TYPESAFE_BASE, WIRE_DECISIONS, WIRE_PREDICT, WIRE_SYSTEMONE};
 
     fn ep(
         id: &str,
@@ -975,6 +977,8 @@ mod tests {
             ),
             ("baseten", None, "https://inference.baseten.co/v1/systemone"),
             ("perplexity", None, "https://api.perplexity.ai/v1/decisions"),
+            ("openai", None, "https://api.openai.com/v1/decisions"),
+            ("vercel", None, "https://ai-gateway.vercel.sh/v1/decisions"),
             (
                 "ollama",
                 Some("http://localhost:11434/"),
@@ -1004,7 +1008,14 @@ mod tests {
                 want,
                 "{id} at {url:?}"
             );
-            assert_eq!(meta.wire, WIRE_SYSTEMONE, "{id} takes the System One body");
+            // The body is the shape the host's own documentation gives —
+            // Perplexity's `/v1/decisions` included, which takes System One's.
+            let shape = if ["openai", "vercel"].contains(&id) {
+                WIRE_DECISIONS
+            } else {
+                WIRE_SYSTEMONE
+            };
+            assert_eq!(meta.wire, shape, "{id}");
         }
         // A configurable preset with no URL has nowhere to send anything.
         for id in ["ollama", "lmstudio", "vllm"] {
@@ -1024,6 +1035,14 @@ mod tests {
         let pplx = page("tests/fixtures/docs/perplexity-decisions-post.txt");
         assert!(pplx.contains("  - url: https://api.perplexity.ai\n"));
         assert!(pplx.contains("````yaml post /v1/decisions"));
+        // OpenAI's and Vercel's, read out of theirs.
+        assert!(
+            page("tests/fixtures/docs/openai-decisions-create.txt")
+                .contains("curl https://api.openai.com/v1/decisions")
+        );
+        let vercel = page("tests/fixtures/docs/vercel-openai-decisions.txt");
+        assert!(vercel.contains("https://ai-gateway.vercel.sh/v1\n"));
+        assert!(vercel.contains("POST /decisions\n"));
     }
 
     #[test]
@@ -1140,6 +1159,17 @@ mod tests {
                 Some("http://localhost:8000/v1"),
                 &[],
             ),
+            // OpenAI by its own provider, with no base URL of its own; Vercel
+            // AI Gateway, which Language models has no provider for, as a
+            // custom endpoint at its OpenAI-compatible base.
+            ep("oa", "openai", "openai", None, &[]),
+            ep(
+                "vc",
+                "vercel",
+                "custom",
+                Some("https://ai-gateway.vercel.sh/v1"),
+                &[],
+            ),
         ];
         for (preset, url, lender) in [
             ("openrouter", None, "or"),
@@ -1148,6 +1178,8 @@ mod tests {
             ("perplexity", None, "px"),
             ("requesty", None, "rq"),
             ("baseten", None, "bt"),
+            ("openai", None, "oa"),
+            ("vercel", None, "vc"),
             ("ollama", Some("http://localhost:11434"), "ol"),
             ("lmstudio", Some("http://localhost:1234"), "lm"),
             ("vllm", Some("http://localhost:8000"), "vl"),
@@ -1226,6 +1258,42 @@ mod tests {
             &host("ollama", None),
             &all[6]
         ));
+        // OpenAI: by its slug with no base of its own, or by origin — a
+        // custom endpoint at api.openai.com lends too — and never through a
+        // proxy whatever the slug says, nor over plain http.
+        let openai = meta_of("openai").unwrap();
+        let oah = host("openai", None);
+        for (provider, base, lends) in [
+            ("openai", None, true),
+            ("openai", Some("https://api.openai.com/v1"), true),
+            ("custom", Some("https://api.openai.com/v1"), true),
+            ("openai", Some("https://proxy.corp.example/v1"), false),
+            ("custom", Some("http://api.openai.com/v1"), false),
+            ("openrouter", None, false),
+        ] {
+            assert_eq!(
+                may_lend(openai, &oah, &ep("e", "e", provider, base, &[])),
+                lends,
+                "{provider} at {base:?}"
+            );
+        }
+        // Vercel: only by origin. A slug names no Vercel provider, and the
+        // gateway's other hosts (vercel.com) are not this origin.
+        let vercel = meta_of("vercel").unwrap();
+        let vch = host("vercel", None);
+        for (provider, base, lends) in [
+            ("custom", Some("https://ai-gateway.vercel.sh/v1"), true),
+            ("custom", Some("https://ai-gateway.vercel.sh"), true),
+            ("vercel", None, false),
+            ("custom", Some("https://vercel.com/v1"), false),
+            ("custom", Some("http://ai-gateway.vercel.sh/v1"), false),
+        ] {
+            assert_eq!(
+                may_lend(vercel, &vch, &ep("e", "e", provider, base, &[])),
+                lends,
+                "{provider} at {base:?}"
+            );
+        }
     }
 
     #[test]
@@ -1535,6 +1603,64 @@ mod tests {
                 "{endpoint:?} {model:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_custom_endpoint_on_the_decisions_wire_is_never_picked_without_a_model() {
+        // OpenAI Decisions takes no request without `model`, whoever hosts
+        // it; the other wires a custom endpoint can declare may serve the
+        // one model they were started with, so the host alone is a pick.
+        let eps = eps_of(vec![], &[]);
+        for (wire, needs) in [
+            (WIRE_DECISIONS, true),
+            (WIRE_SYSTEMONE, false),
+            (WIRE_CHAT, false),
+            (WIRE_PREDICT, false),
+        ] {
+            let mut h = host("custom", Some("http://127.0.0.1:9/"));
+            h.wire = Some(wire.into());
+            let meta = meta_of("custom").unwrap();
+            assert_eq!(pick_needs_model(&h, meta), needs, "{wire}");
+            let mut s = DecideState::default();
+            s.hosts.insert("c".into(), h);
+            s.pick = Some(Pick {
+                host: "c".into(),
+                ..Default::default()
+            });
+            let st = pick_status(&s, &eps);
+            if needs {
+                assert_eq!(
+                    st,
+                    json!({"state": "unusable", "reason": "No model is named."}),
+                    "{wire}"
+                );
+            } else {
+                assert_eq!(st, json!({"state": "ready"}), "{wire}");
+            }
+            // A blank model is no model.
+            s.pick = Some(Pick {
+                host: "c".into(),
+                endpoint: None,
+                model: Some("  ".into()),
+            });
+            assert_eq!(pick_status(&s, &eps)["state"] == "ready", !needs, "{wire}");
+            // Named, it is ready on every wire.
+            s.pick = Some(Pick {
+                host: "c".into(),
+                endpoint: None,
+                model: Some("m".into()),
+            });
+            assert_eq!(pick_status(&s, &eps), json!({"state": "ready"}), "{wire}");
+        }
+        // A preset that needs a model still needs one, whatever its wire.
+        let typesafe = host("typesafe", None);
+        assert!(pick_needs_model(&typesafe, meta_of("typesafe").unwrap()));
+        // A custom endpoint that has not declared a wire is refused for that,
+        // before any model is asked for.
+        assert!(!pick_needs_model(
+            &host("custom", None),
+            meta_of("custom").unwrap()
+        ));
     }
 
     #[test]

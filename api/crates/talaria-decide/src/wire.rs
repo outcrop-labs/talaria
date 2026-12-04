@@ -1,4 +1,4 @@
-// THE THREE WIRE SHAPES — one pure builder and one pure reader each, so the
+// THE FOUR WIRE SHAPES — one pure builder and one pure reader each, so the
 // envelope a service actually speaks is pinned by a test rather than by
 // whichever dispatch branch was copied last. That discipline is the rerank
 // crate's and it is here for the same reason: these are other people's
@@ -6,9 +6,13 @@
 // reply with an assertion next to it.
 //
 //   systemone  POST {host's route}        state + named questions → named
-//              answers. The only wire that answers several questions in one
-//              round trip, and the only one whose probabilities the model
+//              answers. With `decisions`, the wires that answer several
+//              questions in one round trip with probabilities the model
 //              itself was trained to calibrate.
+//   decisions  POST {host's route}        OpenAI's Decisions shape: `input`
+//              and an ordered `questions` array (predicate, choice, score) →
+//              `answers` in that same order. Named for the shape, not the
+//              route: `/v1/decisions` at Perplexity takes the System One body.
 //   predict    POST {url}/predict         a classification head. One forward
 //              pass per question; a Choice batches its options into one call.
 //              Probabilities are a real softmax, over labels rather than over
@@ -38,7 +42,10 @@
 // `sources.rs` with the public URL it was captured from; a shape nobody was
 // observed sending has no reader, because a reader for an imagined reply is
 // how the Score distribution came to be read as a bare array no host sends —
-// and every Jev Score answer came back uncalibrated.
+// and every Jev Score answer came back uncalibrated. The `decisions` reader
+// is the one exception, said out loud: no host answers it without a key, so
+// it reads exactly the replies OpenAI and Vercel document (`sources.rs`
+// marks them unobserved) and nothing beyond them.
 //
 // CREDENTIALS DO NOT LEAVE THIS PROCESS HERE EITHER. These calls go straight
 // to the endpoint rather than through the gateway's relay, so they skip the
@@ -53,7 +60,7 @@ use talaria_gateway::vault::{SecretVault, seal_content};
 use talaria_retrieval_http::HttpFetch;
 use talaria_state::AppState;
 
-use crate::config::{WIRE_CHAT, WIRE_PREDICT, WIRE_SYSTEMONE};
+use crate::config::{WIRE_CHAT, WIRE_DECISIONS, WIRE_PREDICT, WIRE_SYSTEMONE};
 use crate::hosts::Target;
 use crate::{Answer, Ask, Judgment, NoAnswer, Opt, Question};
 
@@ -154,11 +161,22 @@ pub(crate) async fn dispatch(
             continue;
         }
         match req.question.as_deref() {
-            // Every question in one round trip: systemone.
+            // Every question in one round trip: systemone and decisions, each
+            // read by its own shape's reader.
             None => {
-                reads.extend(systemone_answers(&reply, ask));
-                if declined.is_none() && !systemone_declined(&reply, ask).is_empty() {
-                    // A System One refusal carries no words of its own.
+                let (answers, refused_ids) = match wire {
+                    WIRE_DECISIONS => (
+                        decisions_answers(&reply, ask),
+                        decisions_declined(&reply, ask),
+                    ),
+                    _ => (
+                        systemone_answers(&reply, ask),
+                        systemone_declined(&reply, ask),
+                    ),
+                };
+                reads.extend(answers);
+                if declined.is_none() && !refused_ids.is_empty() {
+                    // Neither shape's refusal carries words of its own.
                     declined = Some(String::new());
                 }
             }
@@ -240,6 +258,7 @@ pub(crate) struct Outbound {
 /// `predict`, which `servable` refuses before this is reached).
 ///
 ///   systemone  one body, every question
+///   decisions  one body, every question, in the ask's order
 ///   predict    one body, the one question its sheet allows
 ///   chat       one body per question — see the header for why
 pub(crate) fn outbound(wire: &str, model: Option<&str>, ask: &Ask) -> Option<Vec<Outbound>> {
@@ -248,6 +267,10 @@ pub(crate) fn outbound(wire: &str, model: Option<&str>, ask: &Ask) -> Option<Vec
         WIRE_SYSTEMONE => Some(vec![Outbound {
             question: None,
             body: systemone_request(model, &ask),
+        }]),
+        WIRE_DECISIONS => Some(vec![Outbound {
+            question: None,
+            body: decisions_request(model, &ask),
         }]),
         WIRE_PREDICT => {
             // `fans_out: false` holds this to one question; `try_decide`
@@ -533,7 +556,8 @@ pub(crate) struct Reported {
 ///
 /// Both observed rather than assumed: TypeSafe's `SystemOneResponse` carries
 /// `{model, usage: {input_tokens, output_tokens}}` from its own OpenAPI
-/// document, and every OpenAI-compatible endpoint the chat wire talks to
+/// document — and OpenAI's and Vercel's Decisions replies document the same
+/// spelling — and every OpenAI-compatible endpoint the chat wire talks to
 /// carries `{model, usage: {prompt_tokens, completion_tokens}}`. A wire that
 /// reports neither — the classifier's `/predict` — answers an empty report
 /// rather than a zero, because "not reported" and "cost nothing" are
@@ -725,33 +749,38 @@ fn systemone_one(a: &Value, question: &Question) -> Option<Read> {
                 confidence.is_some(),
             ))
         }
-        Question::Score { levels, .. } => {
-            if let Some(probabilities) = level_distribution(a.get("probabilities"), levels.len()) {
-                let confidence = conf.unwrap_or_else(|| concentration(&probabilities));
-                return Some((
-                    Answer::Score {
-                        position: weighted_position(&probabilities),
-                        probabilities,
-                        confidence: confidence.clamp(0.0, 1.0),
-                    },
-                    true,
-                ));
-            }
-            // No usable distribution: take the position the provider states,
-            // mapped into our 0-indexed range, and say the number is not one
-            // we can stand behind.
-            let score = a.get("score")?.as_f64()?;
-            let span = (levels.len() - 1) as f64;
-            Some((
-                Answer::Score {
-                    position: score.clamp(0.0, span),
-                    probabilities: Vec::new(),
-                    confidence: conf.unwrap_or(0.0).clamp(0.0, 1.0),
-                },
-                false,
-            ))
-        }
+        Question::Score { levels, .. } => score_from(a, levels.len(), conf),
     }
+}
+
+/// A Score answer, on either decision wire: the position derived from the
+/// per-level distribution where one came back (`level_distribution`), else
+/// the provider's stated `score`, uncalibrated.
+fn score_from(a: &Value, levels: usize, conf: Option<f64>) -> Option<Read> {
+    if let Some(probabilities) = level_distribution(a.get("probabilities"), levels) {
+        let confidence = conf.unwrap_or_else(|| concentration(&probabilities));
+        return Some((
+            Answer::Score {
+                position: weighted_position(&probabilities),
+                probabilities,
+                confidence: confidence.clamp(0.0, 1.0),
+            },
+            true,
+        ));
+    }
+    // No usable distribution: take the position the provider states, mapped
+    // into our 0-indexed range, and say the number is not one we can stand
+    // behind.
+    let score = a.get("score")?.as_f64()?;
+    let span = levels.saturating_sub(1) as f64;
+    Some((
+        Answer::Score {
+            position: score.clamp(0.0, span),
+            probabilities: Vec::new(),
+            confidence: conf.unwrap_or(0.0).clamp(0.0, 1.0),
+        },
+        false,
+    ))
 }
 
 /// A Score's per-level distribution, lowest level first, in the two shapes
@@ -762,7 +791,11 @@ fn systemone_one(a: &Value, question: &Question) -> Option<Read> {
 ///                                     `DecisionsScoreAnswer`, both with a
 ///                                     documented example.
 ///   `[{"value": i, "probability": p}]` Requesty's documented answer from
-///                                     `openai/gpt-6-luna`.
+///                                     `openai/gpt-6-luna` — and, with each
+///                                     level's `label` beside it, the
+///                                     `decisions` wire's Score as OpenAI and
+///                                     Vercel document it ("the level
+///                                     indexes, starting at 0").
 ///
 /// A bare array of numbers is NOT read. No host was seen sending one; this
 /// reader once expected exactly that, and so read every Jev Score answer as
@@ -819,6 +852,220 @@ fn probs_by_id(raw: Option<&Value>, options: &[Opt]) -> BTreeMap<String, f64> {
     let weights: Vec<f64> = options
         .iter()
         .map(|o| obj.get(&o.id).and_then(|v| v.as_f64()).unwrap_or(0.0))
+        .collect();
+    match normalize(&weights) {
+        Some(ps) => options.iter().map(|o| o.id.clone()).zip(ps).collect(),
+        None => BTreeMap::new(),
+    }
+}
+
+// ── decisions ────────────────────────────────────────────────────────────────
+
+/// THE OPENAI DECISIONS REQUEST: `model`, `input`, and `questions` as one
+/// array in the ask's order, each named by its id so its answer can be told
+/// from its neighbours'. The shape is OpenAI's create reference; how each
+/// primitive becomes a question is the mapping Vercel documents for a System
+/// One request moved onto it (`docs/vercel-decision.txt`):
+///
+///   Noul    `predicate`, its yes and no meanings — which the shape has no
+///           field for — written into its instructions
+///   Choice  `choice`, `choices: [{value: id, description}]`
+///   Score   `score`, `levels: [{label}]`, lowest first
+pub(crate) fn decisions_request(model: Option<&str>, ask: &Ask) -> Value {
+    let questions: Vec<Value> = ask
+        .questions
+        .iter()
+        .map(|(id, q)| match q {
+            Question::Noul {
+                instructions,
+                yes_no,
+            } => json!({
+                "type": "predicate",
+                "name": id,
+                "instructions": predicate_instructions(instructions, yes_no.as_ref()),
+            }),
+            Question::Choice {
+                instructions,
+                options,
+            } => json!({
+                "type": "choice",
+                "name": id,
+                "instructions": instructions,
+                "choices": options
+                    .iter()
+                    .map(|o| json!({"value": o.id, "description": o.description}))
+                    .collect::<Vec<_>>(),
+            }),
+            Question::Score {
+                instructions,
+                levels,
+            } => json!({
+                "type": "score",
+                "name": id,
+                "instructions": instructions,
+                "levels": levels.iter().map(|l| json!({"label": l})).collect::<Vec<_>>(),
+            }),
+        })
+        .collect();
+    let mut req = serde_json::Map::new();
+    // Always Some here: `model` is required on this wire, and a pick naming
+    // none is refused before a body is built (`pick_needs_model`).
+    if let Some(m) = model {
+        req.insert("model".into(), json!(m));
+    }
+    req.insert("input".into(), decisions_input(&ask.state));
+    req.insert("questions".into(), Value::Array(questions));
+    Value::Object(req)
+}
+
+/// A Noul's instructions as a predicate carries them. The shape has no
+/// criteria member; Vercel's mapping writes a boolean's `{true, false}`
+/// criteria "into `instructions`", and this is that sentence.
+fn predicate_instructions(instructions: &str, yes_no: Option<&(String, String)>) -> String {
+    match yes_no {
+        None => instructions.to_string(),
+        Some((yes, no)) => format!("{instructions}\nTrue: {yes}\nFalse: {no}"),
+    }
+}
+
+/// THE STATE AS `input`, by the mapping Vercel documents: a string is the
+/// input as it is; an object, or a non-empty array of objects, is one user
+/// message carrying it as an `input_json` part (OpenAI: "A JSON object or an
+/// array of objects rendered as text"); any other value — an array of
+/// strings, a number — is its JSON text.
+fn decisions_input(state: &Value) -> Value {
+    let structured = match state {
+        Value::Object(_) => true,
+        Value::Array(items) => !items.is_empty() && items.iter().all(Value::is_object),
+        _ => false,
+    };
+    match state {
+        Value::String(s) => json!(s),
+        _ if structured => json!([
+            {"role": "user", "content": [{"type": "input_json", "data": state}]}
+        ]),
+        other => json!(other.to_string()),
+    }
+}
+
+/// EACH ASKED QUESTION WITH THE ANSWER THAT IS ITS OWN. Answers come back "in
+/// question order" (OpenAI's reference), each carrying its question's `name`
+/// — which this wire always sends — so the name decides: the answer at the
+/// question's position when it names that question, else the answer that
+/// does, else an unnamed one at its position. A reply that drops one answer
+/// from the middle still pairs every other answer with its own question, and
+/// never with its neighbour's. That last fallback holds only while the
+/// positions line up — one answer for every question asked: a reply both
+/// short and unnamed cannot say which question it dropped, so its unnamed
+/// answers pair with none rather than with a neighbour.
+fn decisions_paired<'a>(
+    reply: &'a Value,
+    ask: &'a Ask,
+) -> Vec<(&'a String, &'a Question, &'a Value)> {
+    let Some(answers) = reply.get("answers").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let aligned = answers.len() == ask.questions.len();
+    ask.questions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (id, q))| {
+            let names = |a: &&Value| a.get("name").and_then(Value::as_str) == Some(id.as_str());
+            let unnamed = |a: &&Value| aligned && a.get("name").is_none_or(Value::is_null);
+            let at = answers.get(i);
+            let a = at
+                .filter(names)
+                .or_else(|| answers.iter().find(names))
+                .or_else(|| at.filter(unnamed))?;
+            Some((id, q, a))
+        })
+        .collect()
+}
+
+/// The answers a `decisions` reply carries, by question id. A PARTIAL ANSWER
+/// IS AN ANSWER: a question with no answer of its own, a refusal, or an
+/// answer of another type than was asked is simply absent.
+pub(crate) fn decisions_answers(reply: &Value, ask: &Ask) -> BTreeMap<String, Read> {
+    decisions_paired(reply, ask)
+        .into_iter()
+        .filter_map(|(id, q, a)| decisions_one(a, q).map(|r| (id.clone(), r)))
+        .collect()
+}
+
+/// The asked questions the model DECLINED: "Any question can return a
+/// refusal instead of an answer; other questions can still receive answers"
+/// — `{"type": "refusal", "name": …}` in that question's position, with no
+/// words of the model's own.
+pub(crate) fn decisions_declined(reply: &Value, ask: &Ask) -> Vec<String> {
+    decisions_paired(reply, ask)
+        .into_iter()
+        .filter(|(_, _, a)| a.get("type").and_then(Value::as_str) == Some("refusal"))
+        .map(|(id, _, _)| id.clone())
+        .collect()
+}
+
+fn decisions_one(a: &Value, question: &Question) -> Option<Read> {
+    let asked = match question {
+        Question::Noul { .. } => "predicate",
+        Question::Choice { .. } => "choice",
+        Question::Score { .. } => "score",
+    };
+    // A refusal is not an answer, and an answer of another type than the
+    // question asked means the reply and the question disagree.
+    if a.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t != asked)
+    {
+        return None;
+    }
+    let conf = a.get("confidence").and_then(Value::as_f64);
+    match question {
+        Question::Noul { .. } => {
+            let p = a.get("probability")?.as_f64()?;
+            // The model's own probability that the predicate holds.
+            Some((Answer::Noul(p.clamp(0.0, 1.0)), true))
+        }
+        Question::Choice { options, .. } => {
+            // VALUES ARE TYPED: a boolean `true` is not the string id "true",
+            // and every id we offer is a string. An answer outside the
+            // offered ids is not an answer.
+            let chosen = a.get("choice")?.as_str()?;
+            let opt = options.iter().find(|o| o.id == chosen)?;
+            let probabilities = probs_by_value(a.get("probabilities"), options);
+            let confidence = conf.or_else(|| {
+                let ps: Vec<f64> = probabilities.values().copied().collect();
+                (!ps.is_empty()).then(|| concentration(&ps))
+            });
+            Some((
+                Answer::Choice {
+                    id: opt.id.clone(),
+                    probabilities,
+                    confidence: confidence.unwrap_or(0.0).clamp(0.0, 1.0),
+                },
+                confidence.is_some(),
+            ))
+        }
+        Question::Score { levels, .. } => score_from(a, levels.len(), conf),
+    }
+}
+
+/// A Choice's `[{value, probability}]` keyed by the option ids we offered,
+/// renormalized over them. A value we did not offer — a boolean among them —
+/// weighs nothing; the first entry for an id is its weight.
+fn probs_by_value(raw: Option<&Value>, options: &[Opt]) -> BTreeMap<String, f64> {
+    let Some(pairs) = raw.and_then(Value::as_array) else {
+        return BTreeMap::new();
+    };
+    let weights: Vec<f64> = options
+        .iter()
+        .map(|o| {
+            pairs
+                .iter()
+                .find(|p| p.get("value").and_then(Value::as_str) == Some(o.id.as_str()))
+                .and_then(|p| p.get("probability"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+        })
         .collect();
     match normalize(&weights) {
         Some(ps) => options.iter().map(|o| o.id.clone()).zip(ps).collect(),
@@ -2231,7 +2478,16 @@ mod tests {
                 ),
             ),
         ];
-        for (wire, question) in cases {
+        for (wire, question) in cases.into_iter().chain([(
+            WIRE_DECISIONS,
+            // A predicate's meanings ride inside its instructions on this
+            // wire, so they are text that leaves too.
+            Question::noul_meaning(
+                format!("is {secret} leaked"),
+                format!("{secret} appears in the ticket"),
+                "it does not",
+            ),
+        )]) {
             let ask = ask_holding(&secret, question);
             let sent = outbound(wire, Some("m"), &ask).expect("a body");
             assert!(!sent.is_empty(), "{wire}");
@@ -2461,9 +2717,387 @@ mod tests {
         );
         let scored = Ask::new(json!("x")).q("s", score(&["a", "b"]));
         assert_eq!(outbound(WIRE_PREDICT, None, &scored), None);
+        // decisions: one body, both questions, as an array in the ask's order.
+        let one = outbound(WIRE_DECISIONS, Some("m"), &ask).expect("built");
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].question, None);
+        let names: Vec<&str> = one[0].body["questions"]
+            .as_array()
+            .expect("an array")
+            .iter()
+            .filter_map(|q| q["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["a", "b"]);
         // And the routes they post to.
         assert_eq!(crate::config::wire_path(WIRE_SYSTEMONE), "/v1/systemone");
+        assert_eq!(crate::config::wire_path(WIRE_DECISIONS), "/v1/decisions");
         assert_eq!(crate::config::wire_path(WIRE_PREDICT), "/predict");
         assert_eq!(crate::config::wire_path(WIRE_CHAT), "/chat/completions");
+    }
+
+    // ── decisions ────────────────────────────────────────────────────────────
+
+    /// The ask Vercel's documented request is: one text input, a predicate, a
+    /// two-way choice and a three-level score.
+    fn vercel_ask() -> Ask {
+        Ask::new(json!(
+            "The package arrived with a broken screen. I want my money back."
+        ))
+        .q(
+            "damaged",
+            Question::noul("Does the customer report a damaged item?"),
+        )
+        .q(
+            "queue",
+            Question::choice(
+                "Which team should handle this ticket?",
+                vec![
+                    Opt::new("billing", "Refunds and payments"),
+                    Opt::new("shipping", "Delivery and damaged items"),
+                ],
+            ),
+        )
+        .q(
+            "urgency",
+            Question::score(
+                "How urgent is this ticket?",
+                vec!["low".into(), "medium".into(), "high".into()],
+            ),
+        )
+    }
+
+    #[test]
+    fn the_decisions_request_is_the_body_vercel_and_openai_document() {
+        // Vercel's cURL example, built from the Ask a call site would write:
+        // the same body, key for key, its questions in the documented order.
+        let documented = fixture("tests/fixtures/requests/vercel-decisions.json");
+        let sent = outbound(
+            WIRE_DECISIONS,
+            Some("openai/gpt-6-luna-decisions"),
+            &vercel_ask(),
+        )
+        .expect("one body");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].question, None, "every question in one round trip");
+        assert_eq!(sent[0].body, documented);
+        // OpenAI's own example: one predicate, the one documented model.
+        let documented = fixture("tests/fixtures/requests/openai-decisions.json");
+        let ask = Ask::new(json!("The package arrived with a broken screen.")).q(
+            "damaged",
+            Question::noul("Does the customer report a damaged item?"),
+        );
+        let sent = outbound(WIRE_DECISIONS, Some("gpt-6-luna"), &ask).expect("one body");
+        assert_eq!(sent[0].body, documented);
+        // Every request on this wire names its model: a pick without one is
+        // refused before it is built ("No model is named." — pinned in
+        // hosts.rs), custom endpoints included.
+        assert!(crate::config::sheet(WIRE_DECISIONS).model_required);
+    }
+
+    #[test]
+    fn the_state_becomes_input_by_the_mapping_vercel_documents() {
+        // The table on Vercel's decision page, read out of the committed page.
+        let page = crate::sources::tests::fixture_text("tests/fixtures/docs/vercel-decision.txt");
+        for row in [
+            "| `state: 'text'` | `input: 'text'` |",
+            "| `state` as an object or an array of objects | `input: [{ role: 'user', content: [{ type: 'input_json', data: state }] }]` |",
+            "| `state` as any other JSON value | `input: JSON.stringify(state)` |",
+            "| `boolean` with `criteria: { true, false }` | `predicate` with the criteria written into `instructions` |",
+        ] {
+            assert!(page.contains(row), "the page no longer says: {row}");
+        }
+        let input = |state: Value| decisions_input(&state);
+        assert_eq!(input(json!("text")), json!("text"));
+        let object = json!({"ticket": {"title": "checkout is down"}});
+        assert_eq!(
+            input(object.clone()),
+            json!([{"role": "user", "content": [{"type": "input_json", "data": object}]}])
+        );
+        let objects = json!([{"n": 1}, {"n": 2}]);
+        assert_eq!(
+            input(objects.clone()),
+            json!([{"role": "user", "content": [{"type": "input_json", "data": objects}]}])
+        );
+        // Anything else is its JSON text: strings in an array, a mixed
+        // array, an empty one, a number.
+        assert_eq!(input(json!(["a", "b"])), json!(r#"["a","b"]"#));
+        assert_eq!(input(json!([{"n": 1}, "b"])), json!(r#"[{"n":1},"b"]"#));
+        assert_eq!(input(json!([])), json!("[]"));
+        assert_eq!(input(json!(7)), json!("7"));
+        // A Noul's yes and no meanings are written into the predicate.
+        let ask = Ask::new(json!("x")).q(
+            "q",
+            Question::noul_meaning("Is it urgent?", "someone is blocked now", "it can wait"),
+        );
+        assert_eq!(
+            decisions_request(None, &ask)["questions"][0],
+            json!({"type": "predicate", "name": "q",
+                   "instructions": "Is it urgent?\nTrue: someone is blocked now\nFalse: it can wait"})
+        );
+    }
+
+    #[test]
+    fn a_decisions_reply_reads_every_kind_in_question_order_with_its_usage() {
+        // Vercel's documented answers to its own request: a predicate, a
+        // choice as [{value, probability}], a score as [{value, label,
+        // probability}] — every primitive, in the order asked.
+        let reply = fixture("tests/fixtures/answers/vercel-decisions-200.json");
+        let ask = vercel_ask();
+        assert_eq!(refusal_in_body(&reply, None), None);
+        let got = decisions_answers(&reply, &ask);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got["damaged"], (Answer::Noul(0.95), true));
+        let (queue, calibrated) = &got["queue"];
+        assert!(*calibrated);
+        match queue {
+            Answer::Choice {
+                id,
+                probabilities,
+                confidence,
+            } => {
+                assert_eq!(id, "shipping");
+                assert!(close(*confidence, 0.81));
+                assert!(close(probabilities["billing"], 0.19));
+                assert!(close(probabilities["shipping"], 0.81));
+            }
+            other => panic!("{other:?}"),
+        }
+        // The position is the distribution's — 0·0.08 + 1·0.54 + 2·0.38 —
+        // which is the score the reply states.
+        let (urgency, calibrated) = &got["urgency"];
+        assert!(*calibrated);
+        assert!(
+            close(urgency.position().expect("a score"), 1.3),
+            "{urgency:?}"
+        );
+        let ps = probabilities(urgency);
+        assert_eq!(ps.len(), 3);
+        for (got, want) in ps.iter().zip([0.08, 0.54, 0.38]) {
+            assert!(close(*got, want), "{ps:?}");
+        }
+        assert!(close(urgency.certainty(), 0.62));
+        assert!(decisions_declined(&reply, &ask).is_empty());
+        // The reply's own account: the model that ran and the tokens billed.
+        let r = reported(&reply);
+        assert_eq!(r.model.as_deref(), Some("openai/gpt-6-luna-decisions"));
+        assert_eq!((r.tokens_in, r.tokens_out), (Some(96), Some(0)));
+        // OpenAI's documented reply to its one-predicate example.
+        let reply = fixture("tests/fixtures/answers/openai-decisions-200.json");
+        let ask = Ask::new(json!("x")).q("damaged", Question::noul("damaged?"));
+        assert_eq!(
+            decisions_answers(&reply, &ask)["damaged"],
+            (Answer::Noul(0.95), true)
+        );
+        let r = reported(&reply);
+        assert_eq!(r.model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!((r.tokens_in, r.tokens_out), (Some(42), Some(0)));
+        // The System One reader finds nothing in this shape, and this reader
+        // nothing in that one: one reader per shape.
+        assert!(
+            systemone_answers(
+                &fixture("tests/fixtures/answers/vercel-decisions-200.json"),
+                &vercel_ask()
+            )
+            .is_empty()
+        );
+        assert!(
+            decisions_answers(
+                &fixture("tests/fixtures/answers/openrouter-decisions-200.json"),
+                &vercel_ask()
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn each_decisions_answer_is_its_own_questions_whatever_order_it_arrives_in() {
+        let ask = vercel_ask();
+        let damaged = json!({"type": "predicate", "name": "damaged", "probability": 0.9});
+        let queue = json!({"type": "choice", "name": "queue", "choice": "billing", "confidence": 0.7,
+                           "probabilities": [{"value": "billing", "probability": 0.7}, {"value": "shipping", "probability": 0.3}]});
+        let urgency = json!({"type": "score", "name": "urgency", "score": 2.0, "confidence": 0.9,
+                             "probabilities": [{"value": 2, "label": "high", "probability": 1.0}]});
+        // Out of order, each named: each read as its own.
+        let reply = json!({"answers": [urgency, damaged, queue]});
+        let got = decisions_answers(&reply, &ask);
+        assert_eq!(got["damaged"], (Answer::Noul(0.9), true));
+        assert_eq!(got["queue"].0.chosen(), Some("billing"));
+        assert_eq!(got["urgency"].0.position(), Some(2.0));
+        // A PARTIAL REPLY IS AN ANSWER: the middle one missing, the other two
+        // still read as their own, never shifted onto a neighbour.
+        let partial = json!({"answers": [damaged, urgency]});
+        let got = decisions_answers(&partial, &ask);
+        assert_eq!(got.len(), 2);
+        assert!(got.contains_key("damaged") && got.contains_key("urgency"));
+        assert!(!got.contains_key("queue"));
+        // Unnamed answers are read by position, as the reference orders them.
+        let strip = |mut a: Value| {
+            a["name"] = Value::Null;
+            a
+        };
+        let unnamed = json!({"answers": [strip(damaged.clone()), strip(queue.clone()), strip(urgency.clone())]});
+        assert_eq!(decisions_answers(&unnamed, &ask).len(), 3);
+        // Short AND unnamed: which question was dropped cannot be told, so no
+        // unnamed answer is placed — never a neighbour's answer read as its
+        // own. A named answer in the same reply still is.
+        let other_noul = json!({"type": "predicate", "name": null, "probability": 0.2});
+        let short = json!({"answers": [other_noul, strip(urgency.clone())]});
+        assert!(decisions_answers(&short, &ask).is_empty());
+        let short = json!({"answers": [strip(damaged.clone()), urgency.clone()]});
+        let got = decisions_answers(&short, &ask);
+        assert_eq!(got.keys().collect::<Vec<_>>(), vec!["urgency"]);
+        // An answer that names a question we did not ask is nobody's.
+        let stray =
+            json!({"answers": [{"type": "predicate", "name": "other", "probability": 0.9}]});
+        assert!(decisions_answers(&stray, &ask).is_empty());
+        // No answers array, no answers — an object keyed by id is System
+        // One's shape, not this one.
+        assert!(decisions_answers(&json!({"answers": {"damaged": damaged}}), &ask).is_empty());
+        assert!(decisions_answers(&json!({"model": "m"}), &ask).is_empty());
+    }
+
+    #[test]
+    fn a_decisions_answer_of_another_kind_or_value_than_was_asked_is_not_read() {
+        let ask = vercel_ask();
+        let read = |answers: Value| decisions_answers(&json!({ "answers": answers }), &ask);
+        // A predicate where a choice was asked, a choice where a score was.
+        let swapped = read(json!([
+            {"type": "predicate", "name": "damaged", "probability": 0.8},
+            {"type": "predicate", "name": "queue", "probability": 0.8},
+            {"type": "choice", "name": "urgency", "choice": "high", "confidence": 0.9},
+        ]));
+        assert_eq!(swapped.keys().collect::<Vec<_>>(), vec!["damaged"]);
+        // VALUES ARE TYPED: a boolean is not the string id, and an id we did
+        // not offer is not an answer.
+        for choice in [json!(true), json!("legal")] {
+            let got = read(json!([
+                {"type": "predicate", "name": "damaged", "probability": 0.8},
+                {"type": "choice", "name": "queue", "choice": choice, "confidence": 0.9},
+            ]));
+            assert!(!got.contains_key("queue"), "{choice}");
+        }
+        // A probability over a value we did not offer weighs nothing; the
+        // rest renormalize over the offered ids.
+        let got = read(json!([
+            {"type": "predicate", "name": "damaged", "probability": 0.8},
+            {"type": "choice", "name": "queue", "choice": "billing", "confidence": 0.5,
+             "probabilities": [{"value": "billing", "probability": 0.5}, {"value": true, "probability": 0.25},
+                               {"value": "shipping", "probability": 0.25}]},
+        ]));
+        match &got["queue"].0 {
+            Answer::Choice { probabilities, .. } => {
+                assert!(
+                    close(probabilities["billing"], 2.0 / 3.0),
+                    "{probabilities:?}"
+                );
+                assert_eq!(probabilities.len(), 2);
+            }
+            other => panic!("{other:?}"),
+        }
+        // A score whose levels are not ours, or with none at all, keeps the
+        // stated score and says it is uncalibrated.
+        for probabilities in [
+            json!([{"value": 5, "label": "x", "probability": 1.0}]),
+            Value::Null,
+        ] {
+            let got = read(json!([
+                {"type": "score", "name": "urgency", "score": 1.0, "probabilities": probabilities},
+            ]));
+            // Positional pairing never moves the score onto the predicate.
+            assert!(!got.contains_key("damaged"));
+            let (a, calibrated) = &got["urgency"];
+            assert!(!calibrated, "{probabilities}");
+            assert_eq!(a.position(), Some(1.0));
+        }
+    }
+
+    #[test]
+    fn a_decisions_refusal_is_declined_and_its_neighbours_still_answer() {
+        // "A refusal has `type: "refusal"` and the question's `name`" — and
+        // the page committed as evidence says so.
+        let page =
+            crate::sources::tests::fixture_text("tests/fixtures/docs/openai-decisions-create.txt");
+        assert!(page.contains("Any question can return a refusal instead of an answer"));
+        let ask = vercel_ask();
+        let reply = json!({"answers": [
+            {"type": "predicate", "name": "damaged", "probability": 0.95},
+            {"type": "refusal", "name": "queue"},
+            {"type": "refusal", "name": null},
+        ]});
+        let got = decisions_answers(&reply, &ask);
+        assert_eq!(got.keys().collect::<Vec<_>>(), vec!["damaged"]);
+        assert_eq!(
+            decisions_declined(&reply, &ask),
+            vec!["queue".to_string(), "urgency".to_string()]
+        );
+        // Every question refused: nothing to read, and every one declined.
+        let all = json!({"answers": [
+            {"type": "refusal", "name": "damaged"},
+            {"type": "refusal", "name": "queue"},
+            {"type": "refusal", "name": "urgency"},
+        ]});
+        assert!(decisions_answers(&all, &ask).is_empty());
+        assert_eq!(decisions_declined(&all, &ask).len(), 3);
+    }
+
+    #[test]
+    fn a_decisions_2xx_carrying_an_error_is_refused_and_a_4xx_is_quoted_word_for_word() {
+        // The OpenAI error format Vercel documents for this route, arriving
+        // with a 2xx and no answers: the host's sentence, not "unreadable".
+        let body = json!({"error": {
+            "message": "Images must be base64-encoded image data URLs. External URLs and file IDs are not supported.",
+            "type": "invalid_request_error",
+            "param": "input[0].content[1].image_url",
+            "code": "invalid_request_error",
+        }});
+        assert_eq!(
+            refusal_in_body(&body, None),
+            Some(NoAnswer::Refused {
+                status: 200,
+                message: "Images must be base64-encoded image data URLs. External URLs and file IDs are not supported.".into(),
+            })
+        );
+        assert!(decisions_answers(&body, &vercel_ask()).is_empty());
+        // Answers beside an error: the answers win.
+        assert_eq!(
+            refusal_in_body(
+                &json!({"answers": [{"type": "predicate", "name": "damaged", "probability": 0.5}], "error": {"message": "x"}}),
+                None
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn vercels_own_refusal_of_a_system_one_body_is_quoted_word_for_word() {
+        // Observed: the gateway's /v1/decisions answered a System One body
+        // (no `input`) with this 400. Its message is the whole refusal.
+        let body =
+            crate::sources::tests::fixture_text("tests/fixtures/answers/vercel-decisions-400.json");
+        let http: HttpFetch = std::sync::Arc::new(
+            move |_m: &str, _u: &str, _b: Option<&Value>, _h: &[(&str, &str)], _t: u64| {
+                let body = body.clone();
+                Box::pin(async move { Ok::<(u16, String), String>((400, body)) })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<(u16, String), String>> + Send>,
+                    >
+            },
+        );
+        let got = send(
+            &http,
+            "POST",
+            "https://ai-gateway.vercel.sh/v1/decisions",
+            Some(&json!({})),
+            None,
+            1_000,
+        )
+        .await;
+        assert_eq!(
+            got,
+            Err(NoAnswer::Refused {
+                status: 400,
+                message: "input: Invalid input: expected string, received undefined".into(),
+            })
+        );
     }
 }

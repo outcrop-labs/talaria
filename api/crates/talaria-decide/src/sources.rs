@@ -185,6 +185,75 @@ pub const SOURCES: &[Source] = &[
         taken: "verbatim — Perplexity's decisions reference (markdown with its OpenAPI YAML): server https://api.perplexity.ai, `post /v1/decisions` taking the System One body, and the models `pplx-decider-v1.3`, `pplx-decider-flash-v1.3`, `pplx-decider-v1.2`, `pplx-decider-flash-v1.2` and two aliases",
         observed: false,
     },
+    // ── The OpenAI Decisions wire: Vercel AI Gateway and OpenAI ─────────────
+    //
+    // NO DECISION REPLY OF THIS SHAPE WAS OBSERVED: neither host answers one
+    // without a key. Its reader is pinned against the two vendors' own
+    // documented examples, and says so. What was observed is Vercel's public
+    // catalog and its refusal of a System One body on the same route.
+    Source {
+        fixture: "tests/fixtures/catalog/vercel-models.json",
+        url: "https://ai-gateway.vercel.sh/v1/models",
+        captured: "2026-12-03",
+        taken: "rows of the public model list, read with no key — {object, data:[…]} of 529 rows (about 600 KB). Kept: every row whose `type` is \"evaluation\" (27, Vercel's word for a decision model) and the first row of each other `type` (9), in the order served, each row's members and values as served and only the indentation changed. A decision row states `regions`, `zdr`, `no_training` and `pricing`",
+        observed: true,
+    },
+    Source {
+        fixture: "tests/fixtures/answers/vercel-decisions-400.json",
+        url: "https://ai-gateway.vercel.sh/v1/decisions",
+        captured: "2026-12-03",
+        taken: "verbatim — the body of a POST carrying the System One body ({state, questions:{…}}) with no key, which the gateway answers 400 (application/json): the route reads `input`, the OpenAI Decisions shape",
+        observed: true,
+    },
+    Source {
+        fixture: "tests/fixtures/docs/vercel-openai-decisions.txt",
+        url: "https://vercel.com/docs/llms-full.txt",
+        captured: "2026-12-03",
+        taken: "the section \"OpenAI-Compatible Decisions API with AI Gateway\" (its own source: https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-decisions), verbatim: base https://ai-gateway.vercel.sh/v1, `POST /decisions` in \"the same request and response shapes as the OpenAI Decisions API\", answers in question order, a refusal `{\"type\": \"refusal\", \"name\": ...}` in its question's position, and the error format",
+        observed: false,
+    },
+    Source {
+        fixture: "tests/fixtures/docs/vercel-decision.txt",
+        url: "https://vercel.com/docs/llms-full.txt",
+        captured: "2026-12-03",
+        taken: "the section \"AI Gateway Decision\" (its own source: https://vercel.com/docs/ai-gateway/modalities/decision), verbatim. Its `/v1/evaluate` table says how a System One request becomes this shape: a text state is `input`, an object or array of objects is one user message's `input_json` part, any other value is its JSON text; a boolean's criteria are written into a predicate's instructions",
+        observed: false,
+    },
+    Source {
+        fixture: "tests/fixtures/requests/vercel-decisions.json",
+        url: "https://vercel.com/docs/llms-full.txt",
+        captured: "2026-12-03",
+        taken: "the cURL example's `-d` body in \"OpenAI-Compatible Decisions API with AI Gateway\", verbatim: a predicate, a choice and a score, each named, in that order",
+        observed: false,
+    },
+    Source {
+        fixture: "tests/fixtures/answers/vercel-decisions-200.json",
+        url: "https://vercel.com/docs/llms-full.txt",
+        captured: "2026-12-03",
+        taken: "the \"Response format\" JSON block in \"OpenAI-Compatible Decisions API with AI Gateway\", verbatim — the answers to the cURL example in question order: a choice's probabilities as [{value, probability}], a score's as [{value, label, probability}] with value the level's index from 0, usage, and the gateway's cost",
+        observed: false,
+    },
+    Source {
+        fixture: "tests/fixtures/docs/openai-decisions-create.txt",
+        url: "https://developers.openai.com/api/reference/resources/decisions/methods/create/index.md",
+        captured: "2026-12-03",
+        taken: "verbatim — OpenAI's \"Create a decision\" reference (markdown): `post /decisions`, `model` \"Only `gpt-6-luna` is supported\", 1–400 `questions` (predicate, choice, score) answered \"in the same order\", a `Refusal` answer per question, and `usage`",
+        observed: false,
+    },
+    Source {
+        fixture: "tests/fixtures/requests/openai-decisions.json",
+        url: "https://developers.openai.com/api/reference/resources/decisions/methods/create/index.md",
+        captured: "2026-12-03",
+        taken: "the cURL example's `-d` body, verbatim: one named predicate over a text input",
+        observed: false,
+    },
+    Source {
+        fixture: "tests/fixtures/answers/openai-decisions-200.json",
+        url: "https://developers.openai.com/api/reference/resources/decisions/methods/create/index.md",
+        captured: "2026-12-03",
+        taken: "the \"Response example\" JSON block, verbatim: the predicate's probability, the model, and usage with its details",
+        observed: false,
+    },
 ];
 
 #[cfg(test)]
