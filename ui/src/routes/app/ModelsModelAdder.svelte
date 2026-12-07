@@ -33,8 +33,14 @@
   // adds a row above it with no event to say so.
   let row = $state<HTMLDivElement | null>(null)
   let panelEl = $state<HTMLDivElement | null>(null)
-  let pos = $state<{ top?: number; bottom?: number; left: number; width: number } | null>(null)
+  let pos = $state<{ top?: number; bottom?: number; left: number; width: number; max: number } | null>(null)
   const OFFSET = 4
+  // The viewport margin `opensUpward` keeps; MAX is the list's ceiling
+  // (13rem), FLOOR the least it shrinks to (three rows) when a short window
+  // has little room on either side.
+  const MARGIN = 8
+  const MAX = 208
+  const FLOOR = 96
 
   $effect(() => {
     if (!open) return
@@ -44,12 +50,16 @@
       frame = requestAnimationFrame(place)
       const r = row?.getBoundingClientRect()
       if (!r) return
-      // `max-h-52` until the panel has laid out; its own height after.
-      const height = panelEl?.offsetHeight ?? 208
-      const next = opensUpward(r, height, window.innerHeight, OFFSET)
-        ? { bottom: window.innerHeight - r.top + OFFSET, left: r.left, width: r.width }
-        : { top: r.bottom + OFFSET, left: r.left, width: r.width }
-      const key = `${next.top}:${next.bottom}:${next.left}:${next.width}`
+      // The list's full height, uncapped by the room it was last given, so
+      // the side it opens on does not depend on where it opened before.
+      const height = panelEl ? Math.min(MAX, panelEl.offsetHeight - panelEl.clientHeight + panelEl.scrollHeight) : MAX
+      const up = opensUpward(r, height, window.innerHeight, OFFSET, MARGIN)
+      const room = (up ? r.top : window.innerHeight - r.bottom) - OFFSET - MARGIN
+      const max = Math.max(FLOOR, Math.min(MAX, room))
+      const next = up
+        ? { bottom: window.innerHeight - r.top + OFFSET, left: r.left, width: r.width, max }
+        : { top: r.bottom + OFFSET, left: r.left, width: r.width, max }
+      const key = `${next.top}:${next.bottom}:${next.left}:${next.width}:${max}`
       if (key === last) return
       last = key
       pos = next
@@ -75,8 +85,9 @@
   </Button>
 </div>
 {#if open && pos && suggestions.length > 0}
-  <!-- A press anywhere on the list (a row, its scrollbar) keeps focus in the
-       field, so the blur that closes the list never fires mid-pick. -->
+  <!-- A press on the list keeps focus in the field, so the blur that closes
+       the list never fires mid-pick. A press on its scrollbar is left to the
+       browser, to scroll the list — it does not move focus anyway. -->
   <div
     use:portal
     bind:this={panelEl}
@@ -84,16 +95,20 @@
     in:pop={POPOVER}
     out:fade={QUICK}
     role="presentation"
-    onmousedown={(e) => e.preventDefault()}
+    onmousedown={(e) => {
+      const el = e.currentTarget
+      if (e.clientX < el.getBoundingClientRect().left + el.clientLeft + el.clientWidth) e.preventDefault()
+    }}
     class={cn(
       popPanel,
-      'fixed z-[60] max-h-52 overflow-y-auto',
+      'fixed z-[60] overflow-y-auto',
       pos.bottom !== undefined ? 'origin-bottom' : 'origin-top',
     )}
     style:top={pos.top !== undefined ? `${pos.top}px` : undefined}
     style:bottom={pos.bottom !== undefined ? `${pos.bottom}px` : undefined}
     style:left={`${pos.left}px`}
     style:width={`${pos.width}px`}
+    style:max-height={`${pos.max}px`}
   >
     {#each suggestions as m (m)}
       <button
