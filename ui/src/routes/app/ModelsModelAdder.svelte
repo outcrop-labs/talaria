@@ -26,9 +26,11 @@
   // The list renders in a body portal, fixed under the field. Its host is the
   // provider modal, whose body scrolls: an absolute list inside it was clipped
   // by that box, and the field sits near the modal's end, so the catalog hid
-  // behind the modal's edge. Placement follows the field on scroll (the
-  // Combobox's rule) and opens upward when the room below runs out. Closing
-  // stays the field's blur — the list's rows keep focus in the field.
+  // behind the modal's edge. The list opens upward when the room below runs
+  // out. Closing stays the field's blur — the list's rows keep focus in the
+  // field. Placement re-measures the field every frame while the list is
+  // open: a scroll or a resize moves the field, and so does a pick, which
+  // adds a row above it with no event to say so.
   let row = $state<HTMLDivElement | null>(null)
   let panelEl = $state<HTMLDivElement | null>(null)
   let pos = $state<{ top?: number; bottom?: number; left: number; width: number } | null>(null)
@@ -36,22 +38,24 @@
 
   $effect(() => {
     if (!open) return
+    let frame = 0
+    let last = ''
     const place = () => {
+      frame = requestAnimationFrame(place)
       const r = row?.getBoundingClientRect()
       if (!r) return
       // `max-h-52` until the panel has laid out; its own height after.
       const height = panelEl?.offsetHeight ?? 208
-      pos = opensUpward(r, height, window.innerHeight, OFFSET)
+      const next = opensUpward(r, height, window.innerHeight, OFFSET)
         ? { bottom: window.innerHeight - r.top + OFFSET, left: r.left, width: r.width }
         : { top: r.bottom + OFFSET, left: r.left, width: r.width }
+      const key = `${next.top}:${next.bottom}:${next.left}:${next.width}`
+      if (key === last) return
+      last = key
+      pos = next
     }
     place()
-    window.addEventListener('resize', place)
-    window.addEventListener('scroll', place, true)
-    return () => {
-      window.removeEventListener('resize', place)
-      window.removeEventListener('scroll', place, true)
-    }
+    return () => cancelAnimationFrame(frame)
   })
 </script>
 
