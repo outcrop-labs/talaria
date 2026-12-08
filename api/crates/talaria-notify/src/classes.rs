@@ -120,6 +120,22 @@ pub const KIND_CLASS: &[(&str, &str, &str)] = &[
     // to down. In-app by default — an admin fixes it from the MCP page.
     ("gap_reported", "gap_reported", "Capability gap"),
     ("mcp_server_down", "gap_reported", "MCP server down"),
+    // An installed package server's upkeep (talaria-mcp `upkeep`): a newer
+    // release is out (once per release, to the admins), an update, rebuild,
+    // roll back or install build finished, or one failed — rolled back when
+    // it had switched. News for whoever started it; a failure is the
+    // workspace's own health, like a server down.
+    (
+        "mcp_update_available",
+        "work_complete",
+        "MCP server update available",
+    ),
+    ("mcp_server_updated", "work_complete", "MCP server updated"),
+    (
+        "mcp_update_failed",
+        "gap_reported",
+        "MCP server update failed",
+    ),
     // The agent image's stable channel stopped a rollout: the canary or an
     // agent failed on a new Hermes image, which is marked bad and never
     // rolled out again, and the agents stay on the last known good. The

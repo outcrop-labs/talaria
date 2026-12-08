@@ -15,7 +15,7 @@
 
 use serde::Serialize;
 use sqlx::PgPool;
-use talaria_gateway::usage::{AdminPricing, priced_view};
+use talaria_gateway::usage::{AdminPricing, DECISION_PREFIX, priced_view};
 
 /// The window the list, the alert and the cost page all read.
 pub const WINDOW_DAYS: i32 = 30;
@@ -43,6 +43,14 @@ pub struct Lookup<'a> {
     pub detail: Option<&'a str>,
 }
 
+/// IS THIS LEDGER TEXT A DECISION HOST'S? `decide:<host id>` is what
+/// talaria-decide books an added host's calls under — unless a Language-models
+/// endpoint really has that name: one made before the fleet refused such names
+/// keeps its own calls, priceable as any endpoint's.
+pub fn is_decision_host(endpoint: &str, endpoint_exists: bool) -> bool {
+    !endpoint_exists && endpoint.starts_with(DECISION_PREFIX)
+}
+
 /// THE REASON DECISION: what to tell an admin about one unpriced (endpoint,
 /// model), from what the ledger and the oracle know. Pure, so every branch
 /// is pinned by a unit test. When a source spoke, its own words are the
@@ -58,6 +66,21 @@ pub fn unpriced_reason(
         text,
         checked_at: None,
     };
+    // A DECISION HOST'S CALL (`decide:<host id>`, talaria-decide meter.rs).
+    // Only the charge on the host's own reply prices one — there is no
+    // catalog price to look up for a decision host, and no price an admin
+    // sets reaches it — so the row says that instead of sending anyone to a
+    // provider that cannot fix it.
+    if is_decision_host(endpoint, endpoint_exists) {
+        return reason(
+            "decision_host",
+            "A decision host's calls. They are priced by the charge the host puts on its own reply \
+             (OpenRouter and Vercel AI Gateway put one on every decision), or at $0 on a host you \
+             run (LM Studio, or a host at a private address); this host's replies carried none, and \
+             no price can be set for a decision host's model."
+                .into(),
+        );
+    }
     if model.is_empty() {
         return reason(
             "no_model",
@@ -157,6 +180,13 @@ pub struct UnpricedModel {
     /// last path segment — offered as a manual price, never applied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suggestion: Option<Suggestion>,
+    /// The decision host whose calls these are, when an added decision host
+    /// booked them (`decide:<host id>`): nothing an admin sets prices them,
+    /// so the list offers no fix. Its name is the route's to fill.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_host_label: Option<String>,
 }
 
 /// A suggested price: the catalog entry and its rates per 1M tokens.
@@ -251,6 +281,28 @@ pub struct PriceInput {
     pub price_cache_write_per_mtok: Option<f64>,
     pub price_cache_read_per_mtok: Option<f64>,
     pub note: Option<String>,
+}
+
+/// A decision host's calls are priced by the charge on the host's own reply
+/// or not at all (see `unpriced_reason`); a price stored for one would be the
+/// one thing that contradicts what the unpriced list says. The Err is the
+/// 400's sentence.
+pub fn refuse_decision_host_price(endpoint: &str, endpoint_exists: bool) -> Result<(), String> {
+    if is_decision_host(endpoint, endpoint_exists) {
+        return Err(
+            "a decision host's calls are priced only by the charge on its own reply — no price can be set for them"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Does a Language-models endpoint by this exact name exist?
+pub async fn endpoint_exists(pg: &sqlx::PgPool, name: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("select exists(select 1 from llm_endpoints where name = $1)")
+        .bind(name)
+        .fetch_one(pg)
+        .await
 }
 
 /// Validate a decision's MEANING (the route has already checked types and
@@ -402,6 +454,8 @@ async fn list_unpriced_where(
                 });
                 let mut reason = unpriced_reason(&endpoint, endpoint_exists, &model, lookup);
                 reason.checked_at = checked_at;
+                let decision_host = is_decision_host(&endpoint, endpoint_exists)
+                    .then(|| endpoint.trim_start_matches(DECISION_PREFIX).to_string());
                 UnpricedModel {
                     endpoint,
                     endpoint_exists,
@@ -417,6 +471,8 @@ async fn list_unpriced_where(
                     last_seen,
                     reason,
                     suggestion,
+                    decision_host,
+                    decision_host_label: None,
                 }
             },
         )
@@ -690,6 +746,21 @@ mod tests {
         let gone = r("old-openrouter", false, "anthropic/claude-sonnet-4.5", None);
         assert_eq!(gone.code, "endpoint_gone");
         assert!(gone.text.contains("old-openrouter"));
+        // A decision host's calls: no endpoint by that name is "gone" — it
+        // never was one — and no price of an admin's reaches them, so the
+        // reason says what does price them instead.
+        let decision = r("decide:requesty", false, "gpt-6-luna", None);
+        assert_eq!(decision.code, "decision_host");
+        // An endpoint of that name that exists is an endpoint, not a host.
+        assert_ne!(
+            r("decide:lab", true, "gpt-6-luna", None).code,
+            "decision_host"
+        );
+        assert!(
+            decision.text.contains("no price can be set"),
+            "{}",
+            decision.text
+        );
         assert_eq!(r("openai", true, "m", None).code, "not_checked");
         // A failed source is quoted, not paraphrased.
         let failed = r(
@@ -821,6 +892,36 @@ mod tests {
         assert!(validate_price(&p).is_err());
         p.price_in_per_mtok = Some(MAX_RATE_PER_MTOK);
         assert_eq!(validate_price(&p), Ok(()));
+    }
+
+    #[test]
+    fn a_decision_hosts_calls_take_no_price_of_an_admins() {
+        // What the unpriced list says of them ("no price can be set") is
+        // true at the route as well as on the page: a manual rate and
+        // "included" are both refused for a `decide:<host>` text.
+        for mode in [AdminPricing::Manual, AdminPricing::Included] {
+            let mut p = input(mode);
+            p.endpoint = "decide:requesty".into();
+            if mode == AdminPricing::Manual {
+                p.price_in_per_mtok = Some(1.0);
+                p.price_out_per_mtok = Some(2.0);
+            }
+            assert_eq!(
+                validate_price(&p),
+                Ok(()),
+                "{mode:?}: the rate itself is fine"
+            );
+            assert!(
+                refuse_decision_host_price(&p.endpoint, false)
+                    .unwrap_err()
+                    .contains("decision host"),
+                "{mode:?}"
+            );
+            // A Language-models endpoint that really has that name — made
+            // before the fleet refused one — is priced as any endpoint.
+            assert_eq!(refuse_decision_host_price(&p.endpoint, true), Ok(()));
+        }
+        assert_eq!(refuse_decision_host_price("openrouter", false), Ok(()));
     }
 
     #[test]

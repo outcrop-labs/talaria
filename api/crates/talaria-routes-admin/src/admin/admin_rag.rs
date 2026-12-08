@@ -2,7 +2,9 @@
 // runs' projections + the upgrade status + reranker providers/config +
 // KB-space brain bindings. PUT → reranker config and/or a space↔brain
 // binding. POST → kick a repair run (detached), or { models, key? } → a
-// provider's live model catalog. Admins only.
+// provider's live model catalog. Admins only. The reranker is set on
+// Models › Retrieval models, which reads /api/admin/rag/rerank and writes
+// here; Knowledge search reads its summary from this GET.
 
 use axum::Json;
 use axum::extract::State;

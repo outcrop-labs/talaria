@@ -1,0 +1,14 @@
+{
+  "answers": {
+    "positive": {
+      "type": "refusal"
+    }
+  },
+  "id": "rqsty-dcsn-75924058-d3b3-471a-b19c-4e003550bcc7",
+  "model": "gpt-6-luna",
+  "provider": "openai",
+  "usage": {
+    "input_tokens": 5,
+    "output_tokens": 0
+  }
+}

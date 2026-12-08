@@ -195,6 +195,7 @@ async fn matched_ticket(
     let ask = talaria_decide::Ask::new(serde_json::json!({
         "proposal": { "title": proposal.title, "description": description },
     }))
+    .site("ticket-dupe")
     .q(
         "same",
         talaria_decide::Question::choice(

@@ -1,0 +1,1461 @@
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "alibaba/qwen-3-14b",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1745798400,
+      "owned_by": "alibaba",
+      "name": "Qwen3-14B",
+      "description": "Qwen3 is the latest generation of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models. Built upon extensive training, Qwen3 delivers groundbreaking advancements in reasoning, instruction-following, agent capabilities, and multilingual support",
+      "context_window": 40960,
+      "max_tokens": 16384,
+      "type": "language",
+      "zdr": "none",
+      "no_training": "all",
+      "tags": [
+        "reasoning",
+        "tool-use",
+        "structured-output",
+        "open-weights"
+      ],
+      "supported_specifications": [
+        "v2",
+        "v3",
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "supported_parameters": [
+        "max_tokens",
+        "temperature",
+        "stop",
+        "tools",
+        "tool_choice",
+        "reasoning",
+        "include_reasoning",
+        "response_format",
+        "structured_outputs"
+      ],
+      "temperature": true,
+      "reasoning_options": [
+        {
+          "type": "toggle"
+        }
+      ],
+      "knowledge": "2025-04",
+      "pricing": {
+        "input": "0.00000012",
+        "output": "0.00000024"
+      }
+    },
+    {
+      "id": "alibaba/qwen3-embedding-0.6b",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1763078400,
+      "owned_by": "alibaba",
+      "name": "Qwen3 Embedding 0.6B",
+      "description": "The Qwen3 Embedding model series is the latest proprietary model of the Qwen family, specifically designed for text embedding and ranking tasks. Building upon the dense foundational models of the Qwen3 series, it provides a comprehensive range of text embeddings and reranking models in various sizes (0.6B, 4B, and 8B).",
+      "context_window": 32768,
+      "max_tokens": 32768,
+      "type": "embedding",
+      "zdr": "none",
+      "no_training": "all",
+      "tags": [
+        "open-weights"
+      ],
+      "supported_specifications": [
+        "v2",
+        "v3",
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000001"
+      }
+    },
+    {
+      "id": "alibaba/wan-v2.5-t2v-preview",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1758672000,
+      "owned_by": "alibaba",
+      "name": "Wan v2.5 Text-to-Video Preview",
+      "description": "",
+      "context_window": 0,
+      "max_tokens": 0,
+      "type": "video",
+      "zdr": "none",
+      "no_training": "all",
+      "supported_specifications": [
+        "v3",
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "video"
+        ]
+      },
+      "video_capabilities": {
+        "supported_operations": [
+          "text-to-video"
+        ],
+        "supported_resolutions": [
+          "480p",
+          "720p",
+          "1080p"
+        ],
+        "supported_aspect_ratios": [
+          "16:9",
+          "9:16",
+          "1:1",
+          "4:3",
+          "3:4"
+        ],
+        "supported_durations_seconds": [
+          5,
+          10
+        ],
+        "generate_audio": true,
+        "supported_fps": [
+          24
+        ],
+        "input_limits": {
+          "text": {
+            "max_chars": 1500
+          },
+          "audio": {
+            "max_file_size_mb": 15,
+            "supported_formats": [
+              "wav",
+              "mp3"
+            ],
+            "supported_sources": [
+              "url"
+            ],
+            "min_duration_seconds": 3,
+            "max_duration_seconds": 30
+          }
+        }
+      },
+      "pricing": {
+        "video_duration_pricing": [
+          {
+            "resolution": "480p",
+            "cost_per_second": "0.05"
+          },
+          {
+            "resolution": "720p",
+            "cost_per_second": "0.1"
+          },
+          {
+            "resolution": "1080p",
+            "cost_per_second": "0.15"
+          }
+        ]
+      }
+    },
+    {
+      "id": "assemblyai/stt-3.7",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1795737600,
+      "owned_by": "assemblyai",
+      "name": "STT-3.7",
+      "description": "AssemblyAI's flagship pre-recorded speech-to-text model. Transcribes audio in 32 languages and returns the transcript, its duration, and word-level timestamps.",
+      "type": "transcription",
+      "zdr": "none",
+      "no_training": "none",
+      "supported_specifications": [
+        "v3",
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "audio"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0",
+        "transcription_duration_cost_per_second": "0.00005834"
+      }
+    },
+    {
+      "id": "assemblyai/tts-1",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1795737600,
+      "owned_by": "assemblyai",
+      "name": "TTS-1",
+      "description": "AssemblyAI's text-to-speech model. Generates speech in English, Spanish, German, Italian, Portuguese, and French from a library of more than 4,000 voices.",
+      "type": "speech",
+      "zdr": "none",
+      "no_training": "none",
+      "supported_specifications": [
+        "v3",
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "audio"
+        ]
+      },
+      "pricing": {
+        "input": "0.000015",
+        "speech_input_character_cost": "0.000015"
+      }
+    },
+    {
+      "id": "baseten/bison-1",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1795132800,
+      "owned_by": "baseten",
+      "name": "Bison-1",
+      "description": "Bison-1 is a 31B decision model from Baseten's Base Labs, post-trained from Gemma 4 31B for classification, routing, and scoring. It answers choice, yes/no, and ordered scoring questions about text and images with probabilities over predefined options rather than generated text, with a 131,072-token context window.",
+      "context_window": 131072,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "all",
+      "no_training": "all",
+      "tags": [
+        "vision",
+        "open-weights"
+      ],
+      "regions": [
+        "us"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.0000001",
+        "output": "0",
+        "regional": {
+          "us": {
+            "input": "0.0000001"
+          }
+        }
+      }
+    },
+    {
+      "id": "baseten/elephant-1",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1792540800,
+      "owned_by": "baseten",
+      "name": "Elephant-1",
+      "description": "Elephant-1 is a 9B decision model from Baseten's Base Labs for classification, routing, and scoring. It evaluates structured context against choice, yes/no, and ordered scoring questions and returns answer probabilities and confidence in a single forward pass, without generating free-form text. Applications can use these probabilities to select answers or set confidence thresholds.",
+      "context_window": 16384,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "all",
+      "no_training": "all",
+      "tags": [
+        "open-weights"
+      ],
+      "regions": [
+        "us"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.000000035",
+        "output": "0",
+        "regional": {
+          "us": {
+            "input": "0.000000035"
+          }
+        }
+      }
+    },
+    {
+      "id": "baseten/groundhog-1",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1795132800,
+      "owned_by": "baseten",
+      "name": "Groundhog-1",
+      "description": "Groundhog-1 is a 26B mixture-of-experts decision model (about 4B active parameters) from Baseten's Base Labs, post-trained from Gemma 4 26B A4B for classification, routing, and scoring. It answers choice, yes/no, and ordered scoring questions about text and images with probabilities over predefined options rather than generated text, with a 131,072-token context window at low latency and cost.",
+      "context_window": 131072,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "all",
+      "no_training": "all",
+      "tags": [
+        "vision",
+        "open-weights"
+      ],
+      "regions": [
+        "us"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.000000035",
+        "output": "0",
+        "regional": {
+          "us": {
+            "input": "0.000000035"
+          }
+        }
+      }
+    },
+    {
+      "id": "baseten/joey-1",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1793232000,
+      "owned_by": "baseten",
+      "name": "Joey-1",
+      "description": "Joey-1 is a 2B decision model from Baseten's Base Labs for classification, routing, and scoring. It evaluates text context against choice, yes/no, and ordered scoring questions, returning answer probabilities and confidence in a single forward pass without generating free-form text.",
+      "context_window": 16384,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "all",
+      "no_training": "all",
+      "regions": [
+        "us"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000001",
+        "output": "0",
+        "regional": {
+          "us": {
+            "input": "0.00000001"
+          }
+        }
+      }
+    },
+    {
+      "id": "baseten/mammoth-1",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1792540800,
+      "owned_by": "baseten",
+      "name": "Mammoth-1",
+      "description": "Mammoth-1 is a 27B decision model from Baseten's Base Labs, fine-tuned from Qwen3.5-27B for classification, routing, and scoring. It answers multiple-choice, yes/no, and ordered scoring questions with probabilities over predefined options rather than generated text. Shared-prefix caching reuses context across questions, while per-option probabilities support confidence thresholds and escalation decisions.",
+      "context_window": 16384,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "all",
+      "no_training": "all",
+      "tags": [
+        "open-weights"
+      ],
+      "regions": [
+        "us"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.0000001",
+        "output": "0",
+        "regional": {
+          "us": {
+            "input": "0.0000001"
+          }
+        }
+      }
+    },
+    {
+      "id": "bfl/flux-2-flex",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1764028800,
+      "owned_by": "bfl",
+      "name": "FLUX.2 [flex]",
+      "description": "FLUX.2 is a completely new base model trained for visual intelligence, not just pixel generation, setting a new standard for both image generation and image editing. With FLUX.2 models you can expect the highest quality, higher resolutions (up to 4MP), and new capabilities like multi-ref images. FLUX.2 [flex] supports customizable image generation and editing with adjustable steps and guidance. It's better at typography and text rendering. It supports up to 10 reference images (up to 14 MP total input).\nThis provider gives the option to change the moderation level for inputs and outputs. The control is under safety tolerance and is by default 2 on a range from 0 (more strict) through 6 (more permissive).",
+      "context_window": 0,
+      "max_tokens": 0,
+      "type": "image",
+      "zdr": "none",
+      "no_training": "none",
+      "tags": [
+        "image-generation"
+      ],
+      "supported_specifications": [
+        "v2",
+        "v3",
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "image"
+        ]
+      },
+      "pricing": {}
+    },
+    {
+      "id": "cohere/rerank-v3.5",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1733097600,
+      "owned_by": "cohere",
+      "name": "Cohere Rerank 3.5",
+      "description": "A model that allows for re-ranking English Language documents and semi-structured data (JSON).",
+      "context_window": 4096,
+      "max_tokens": 4096,
+      "type": "reranking",
+      "zdr": "all",
+      "no_training": "all",
+      "regions": [
+        "us"
+      ],
+      "supported_specifications": [
+        "v2",
+        "v3",
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {}
+    },
+    {
+      "id": "convaiinnovations/laya",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1790812800,
+      "owned_by": "convaiinnovations",
+      "name": "Laya",
+      "description": "Laya is Convai Innovations’ System One evaluation model for fast, structured decisions. It evaluates shared state against choice, score, and yes/no questions and returns typed answers with probabilities in a single forward pass. It supports classification, routing, guardrail checks, and rubric-based assessment without generating free-form text.",
+      "context_window": 8192,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "none",
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.0000000105",
+        "output": "0"
+      }
+    },
+    {
+      "id": "elevenlabs/eleven-realtime-v1-max",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1793059200,
+      "owned_by": "elevenlabs",
+      "name": "Eleven Realtime v1 Max",
+      "description": "A speech-to-speech voice agent optimized for complex instructions, reasoning, and multi-step tool use, with speech recognition, turn-taking, and voice generation tuned as one system. Supports more than 90 languages through an OpenAI-compatible Realtime WebSocket API. Billed for connected session duration plus input and output tokens.",
+      "context_window": 0,
+      "max_tokens": 0,
+      "type": "realtime",
+      "zdr": "none",
+      "no_training": "none",
+      "supported_specifications": [
+        "v3",
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "audio"
+        ],
+        "output": [
+          "text",
+          "audio"
+        ]
+      },
+      "supported_parameters": [
+        "max_tokens",
+        "temperature",
+        "stop"
+      ],
+      "temperature": true,
+      "pricing": {
+        "input": "0.0000018",
+        "output": "0.000009",
+        "input_cache_read": "0.00000018",
+        "realtime_session_duration_cost_per_second": "0.0013334"
+      }
+    },
+    {
+      "id": "google/gemini-decision-1",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1794355200,
+      "owned_by": "google",
+      "name": "Gemini Decision 1",
+      "description": "Gemini Decisions is Google's evaluation model for classification, routing, and scoring. It answers structured questions with Boolean probabilities, choices, and scores, returning confidence values and probability distributions to help applications interpret the results. Developers can use it to triage support requests, categorize content, and evaluate inputs against defined criteria.",
+      "context_window": 262144,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "all",
+      "tags": [
+        "vision",
+        "file-input"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "reasoning_options": [
+        {
+          "type": "effort",
+          "values": [
+            "low",
+            "medium",
+            "high"
+          ]
+        }
+      ],
+      "pricing": {
+        "input": "0.0000001",
+        "output": "0"
+      }
+    },
+    {
+      "id": "heygen/heygen-decision-1",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1794787200,
+      "owned_by": "heygen",
+      "name": "HeyGen Decision 1",
+      "description": "HeyGen Decision 1 is HeyGen's decision model for classification, routing, and scoring. It evaluates text, structured JSON, up to four images, and one video against yes/no questions, custom choices, and ordered rubrics, returning typed answers with probabilities. It answers up to 400 questions over shared content per request with a 128K context window.",
+      "context_window": 131072,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "none",
+      "tags": [
+        "vision",
+        "video-input"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000014",
+        "output": "0"
+      }
+    },
+    {
+      "id": "heygen/heygen-decision-1-turbo",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1794787200,
+      "owned_by": "heygen",
+      "name": "HeyGen Decision 1 Turbo",
+      "description": "HeyGen Decision 1 Turbo is a lower-cost, longer-context variant of HeyGen Decision 1 for high-volume classification, routing, and scoring. It evaluates text, structured JSON, up to four images, and one video against yes/no questions, custom choices, and ordered rubrics, returning typed answers with probabilities. It supports a 256K context window and is in preview.",
+      "context_window": 262144,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "none",
+      "tags": [
+        "vision",
+        "video-input"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "video"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000009",
+        "output": "0"
+      }
+    },
+    {
+      "id": "liquid/d1.2",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1794787200,
+      "owned_by": "liquid",
+      "name": "Liquid d1.2",
+      "description": "Liquid d1.2 is a decision model for classification, routing, and scoring across text and images. It answers typed yes/no, multiple-choice, and scale questions about shared state in a single forward pass and returns structured answers with calibrated probabilities, without generating output tokens.",
+      "context_window": 65536,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "none",
+      "tags": [
+        "vision"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000002",
+        "output": "0"
+      }
+    },
+    {
+      "id": "liquid/d1.2-ultra",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1794787200,
+      "owned_by": "liquid",
+      "name": "Liquid d1.2 Ultra",
+      "description": "Liquid d1.2-ultra is Liquid AI's most accurate decision model for classification, routing, and scoring across text and images. It answers typed yes/no, multiple-choice, and scale questions in a single forward pass and returns calibrated probabilities without generating output tokens, for demanding tasks such as document review and visual inspection.",
+      "context_window": 65536,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "none",
+      "tags": [
+        "vision"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.000000042",
+        "output": "0"
+      }
+    },
+    {
+      "id": "liquid/d1.3-ultra",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1796083200,
+      "owned_by": "liquid",
+      "name": "Liquid d1.3 Ultra",
+      "description": "Liquid d1.3-ultra is a decision model for classification, routing, and scoring across text and images. It answers typed yes/no, multiple-choice, and scale questions in a single forward pass and returns calibrated probabilities without generating output tokens, with a 65,536-token input limit per question, images included.",
+      "context_window": 65536,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "none",
+      "tags": [
+        "vision"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.000000042",
+        "output": "0"
+      }
+    },
+    {
+      "id": "microsoft/decision-1.1",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1794873600,
+      "owned_by": "microsoft",
+      "name": "Decision-1.1",
+      "description": "Microsoft Decision-1.1 is a text decision model from Microsoft AI for classification, routing, and evaluation. It answers yes/no questions, selects among predefined options, and scores inputs against custom criteria, returning calibrated probabilities and confidence values. With support for multiple questions per request and a 32,768-token context window, it helps developers triage support requests, guide automated workflows, and evaluate AI responses against a rubric.",
+      "context_window": 0,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "all",
+      "no_training": "all",
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.000000042",
+        "output": "0"
+      }
+    },
+    {
+      "id": "microsoft/microsoft-decision-1",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1791504000,
+      "owned_by": "microsoft",
+      "name": "Decision-1",
+      "description": "Microsoft Decision-1 is a text decision model from Microsoft AI for classification, routing, and evaluation. It answers yes/no questions, selects among predefined options, and scores inputs against custom criteria, returning calibrated probabilities and confidence values. With support for multiple questions per request and a 32,768-token context window, it helps developers triage support requests, guide automated workflows, and evaluate AI responses against a rubric.",
+      "context_window": 32768,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "all",
+      "no_training": "all",
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.000000042",
+        "output": "0"
+      }
+    },
+    {
+      "id": "modaic/mo",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1795046400,
+      "owned_by": "modaic",
+      "name": "Mo",
+      "description": "Mo is Modaic's System One decision model for zero-shot judgments over text, JSON, and images. It answers boolean, choice, and score questions with typed answers, per-option probabilities, and calibrated confidence, supporting classification, routing, rubric scoring, and review workflows. It reads a 262,144-token context and up to four images per request.",
+      "context_window": 262144,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "none",
+      "tags": [
+        "vision"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000004",
+        "output": "0"
+      }
+    },
+    {
+      "id": "nace-ai/drex-max-v1.2",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1795564800,
+      "owned_by": "nace-ai",
+      "name": "Drex Max v1.2",
+      "description": "Drex Max v1.2 is Nace AI's multimodal evaluation model for boolean, choice, and score questions over text and images. It returns structured answers and probability distributions. Its 262,144-token limit applies to the whole packed request, including shared state, images, all questions, formatting, and decision markers.",
+      "context_window": 262144,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "none",
+      "tags": [
+        "vision"
+      ],
+      "regions": [
+        "us"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000004",
+        "output": "0",
+        "regional": {
+          "us": {
+            "input": "0.00000004"
+          }
+        }
+      }
+    },
+    {
+      "id": "openai/gpt-6-luna-decisions",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1791244800,
+      "owned_by": "openai",
+      "name": "GPT-6 Luna Decisions",
+      "description": "GPT-6 Luna Decisions evaluates classification and scoring questions against shared text and image input using OpenAI's Decisions API. It supports predicate, choice, and score questions with probabilities and confidence values.",
+      "context_window": 1050000,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "all",
+      "no_training": "all",
+      "regions": [
+        "eu",
+        "us"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "reasoning_options": [
+        {
+          "type": "toggle"
+        },
+        {
+          "type": "effort",
+          "values": [
+            "none",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ]
+        }
+      ],
+      "pricing": {
+        "input": "0.0000001",
+        "input_tiers": [
+          {
+            "cost": "0.0000001",
+            "min": 0,
+            "max": 272001
+          },
+          {
+            "cost": "0.0000002",
+            "min": 272001
+          }
+        ],
+        "output": "0",
+        "input_cache_read": "0.00000001",
+        "input_cache_read_tiers": [
+          {
+            "cost": "0.00000001",
+            "min": 0,
+            "max": 272001
+          },
+          {
+            "cost": "0.00000002",
+            "min": 272001
+          }
+        ],
+        "input_cache_write": "0.000000125",
+        "input_cache_write_tiers": [
+          {
+            "cost": "0.000000125",
+            "min": 0,
+            "max": 272001
+          },
+          {
+            "cost": "0.00000025",
+            "min": 272001
+          }
+        ],
+        "regional": {
+          "eu": {
+            "input": "0.00000011",
+            "input_tiers": [
+              {
+                "cost": "0.00000011",
+                "min": 0,
+                "max": 272001
+              },
+              {
+                "cost": "0.00000022",
+                "min": 272001
+              }
+            ],
+            "input_cache_read": "0.000000011",
+            "input_cache_read_tiers": [
+              {
+                "cost": "0.000000011",
+                "min": 0,
+                "max": 272001
+              },
+              {
+                "cost": "0.000000022",
+                "min": 272001
+              }
+            ],
+            "input_cache_write": "0.0000001375",
+            "input_cache_write_tiers": [
+              {
+                "cost": "0.0000001375",
+                "min": 0,
+                "max": 272001
+              },
+              {
+                "cost": "0.000000275",
+                "min": 272001
+              }
+            ]
+          },
+          "us": {
+            "input": "0.00000011",
+            "input_tiers": [
+              {
+                "cost": "0.00000011",
+                "min": 0,
+                "max": 272001
+              },
+              {
+                "cost": "0.00000022",
+                "min": 272001
+              }
+            ],
+            "input_cache_read": "0.000000011",
+            "input_cache_read_tiers": [
+              {
+                "cost": "0.000000011",
+                "min": 0,
+                "max": 272001
+              },
+              {
+                "cost": "0.000000022",
+                "min": 272001
+              }
+            ],
+            "input_cache_write": "0.0000001375",
+            "input_cache_write_tiers": [
+              {
+                "cost": "0.0000001375",
+                "min": 0,
+                "max": 272001
+              },
+              {
+                "cost": "0.000000275",
+                "min": 272001
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "parallel/parallel-decisions-fast",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1794528000,
+      "owned_by": "parallel",
+      "name": "Decisions Fast",
+      "description": "Decisions Fast is Parallel AI’s evaluation model for fast classification and scoring grounded in live web evidence. It answers yes/no, multiple-choice, and ordered scoring questions with probabilities and citations. Each request supports up to 100 related questions sharing the same context and retrieved evidence, with flat per-request pricing.",
+      "context_window": 32000,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "all",
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "request": "0.001"
+      }
+    },
+    {
+      "id": "perplexity/pplx-decider-flash-v1.2",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1792108800,
+      "owned_by": "perplexity",
+      "name": "Decider Flash V1.2 4B",
+      "description": "Perplexity Decider Flash V1.2 is a 4B multimodal decision model for high-volume classification, routing, labeling, and filtering. It evaluates text, structured JSON, and images against yes/no questions, custom choices, and ordered rubrics, returning typed answers with probabilities. It supports a 256K context window.",
+      "context_window": 262144,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "all",
+      "tags": [
+        "vision"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000001",
+        "output": "0",
+        "web_search": "1"
+      }
+    },
+    {
+      "id": "perplexity/pplx-decider-flash-v1.3",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1794441600,
+      "owned_by": "perplexity",
+      "name": "Decider Flash V1.3",
+      "description": "Perplexity Decider Flash V1.3 is a multimodal decision model for high-volume classification, routing, labeling, and filtering. It evaluates text, structured JSON, and images against yes/no questions, custom choices, and ordered rubrics, returning typed answers with probabilities. It supports a 256K context window.",
+      "context_window": 262144,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "all",
+      "tags": [
+        "vision",
+        "open-weights"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000001",
+        "output": "0",
+        "web_search": "1"
+      }
+    },
+    {
+      "id": "perplexity/pplx-decider-v1.2",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1792108800,
+      "owned_by": "perplexity",
+      "name": "Decider V1.2 27B",
+      "description": "Perplexity Decider V1.2 is a 27B multimodal decision model for classification, routing, and scoring. It evaluates text, structured JSON, and images against yes/no questions, custom choices, and ordered rubrics, returning typed answers with probabilities. It supports multiple questions over shared content and a 256K context window.",
+      "context_window": 262144,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "all",
+      "tags": [
+        "vision"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000002",
+        "output": "0",
+        "web_search": "1"
+      }
+    },
+    {
+      "id": "perplexity/pplx-decider-v1.3",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1794441600,
+      "owned_by": "perplexity",
+      "name": "Decider V1.3",
+      "description": "Perplexity Decider V1.3 is a multimodal decision model for classification, routing, and scoring. It evaluates text, structured JSON, and images against yes/no questions, custom choices, and ordered rubrics, returning typed answers with probabilities. It supports multiple questions over shared content and a 256K context window.",
+      "context_window": 262144,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "all",
+      "tags": [
+        "vision",
+        "open-weights"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000002",
+        "output": "0",
+        "web_search": "1"
+      }
+    },
+    {
+      "id": "scaledown/extract-1",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1792454400,
+      "owned_by": "scaledown",
+      "name": "Extract-1",
+      "description": "ScaleDown Extract-1 is a task-specific model for extracting structured data from unstructured text using a custom JSON schema. It identifies domain-specific entities with confidence scores, character offsets, and surrounding context, and supports nested objects and arrays for workflows such as invoice processing, contract analysis, and record parsing.",
+      "context_window": 1000000,
+      "max_tokens": 0,
+      "type": "extraction",
+      "zdr": "none",
+      "no_training": "none",
+      "tags": [
+        "file-input",
+        "vision"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000005",
+        "output": "0"
+      }
+    },
+    {
+      "id": "scaledown/scaledown-classify-1",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1791849600,
+      "owned_by": "scaledown",
+      "name": "Classify-1",
+      "description": "ScaleDown Classify-1 is a task-specific small language model for text classification. It assigns text to custom labels and returns probability scores, supporting intent detection, content categorization, and routing workflows. Its deterministic, encoder-only approach produces consistent classification results without sampling variability.",
+      "context_window": 0,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "none",
+      "tags": [
+        "file-input",
+        "vision"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image",
+          "pdf"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000005",
+        "output": "0"
+      }
+    },
+    {
+      "id": "subquadratic/subq-snap-1.2",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1796169600,
+      "owned_by": "subquadratic",
+      "name": "SubQ Snap 1.2",
+      "description": "SubQ Snap 1.2 is Subquadratic's decision model for classification, routing, and scoring across text and images. It answers typed yes/no, multiple-choice, and scale questions about shared state and returns calibrated probabilities without generating output tokens, with a 393,216-token context window.",
+      "context_window": 393216,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "none",
+      "no_training": "none",
+      "tags": [
+        "vision"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.00000004",
+        "output": "0"
+      }
+    },
+    {
+      "id": "typesafe-ai/jev",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1789430400,
+      "owned_by": "typesafe-ai",
+      "name": "Jev",
+      "description": "Jev is TypeSafe AI’s System One decision model for fast, structured decisions in software. It evaluates shared state against typed questions and returns choices, scores, and boolean probabilities, supporting classification, routing, rubric-based assessment, and automated verification. Multiple questions can be evaluated in parallel within a single request.",
+      "context_window": 32000,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "all",
+      "no_training": "all",
+      "regions": [
+        "us"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.000000042",
+        "output": "0",
+        "regional": {
+          "us": {
+            "input": "0.000000042"
+          }
+        }
+      }
+    },
+    {
+      "id": "typesafe-ai/jev-1.13.0",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1789430400,
+      "owned_by": "typesafe-ai",
+      "name": "Jev 1.13.0",
+      "description": "TypeSafe AI System One decision model (Jev 1.13.0). Accepts shared state and typed questions, returning choices, scores, and boolean probabilities. Limits: 64,000 tokens total per request; 32,000 tokens for the state plus the longest question. No streaming or output-token limit.",
+      "context_window": 32000,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "some",
+      "no_training": "all",
+      "tags": [
+        "vision"
+      ],
+      "regions": [
+        "us"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.000000042",
+        "output": "0",
+        "regional": {
+          "us": {
+            "input": "0.000000042"
+          }
+        }
+      }
+    },
+    {
+      "id": "typesafe-ai/jev-1.14.0",
+      "object": "model",
+      "created": 1755815280,
+      "released": 1792022400,
+      "owned_by": "typesafe-ai",
+      "name": "Jev 1.14.0",
+      "description": "Jev 1.14.0 is TypeSafe AI’s System One evaluation model for fast, structured decisions in software. It evaluates shared state against typed questions and returns choices, scores, and boolean probabilities, supporting classification, routing, rubric-based assessment, and automated verification. Multiple questions can be evaluated in parallel within a single request.",
+      "context_window": 32000,
+      "max_tokens": 0,
+      "type": "evaluation",
+      "zdr": "all",
+      "no_training": "all",
+      "tags": [
+        "vision"
+      ],
+      "regions": [
+        "us"
+      ],
+      "supported_specifications": [
+        "v4"
+      ],
+      "modalities": {
+        "input": [
+          "text",
+          "image"
+        ],
+        "output": [
+          "text"
+        ]
+      },
+      "pricing": {
+        "input": "0.000000042",
+        "output": "0",
+        "regional": {
+          "us": {
+            "input": "0.000000042"
+          }
+        }
+      }
+    }
+  ]
+}

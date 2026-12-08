@@ -16,28 +16,30 @@ use talaria_uploads::{
     UploadViewer, can_access_upload, get_upload, serve_upload, upload_not_found,
 };
 
-pub async fn get(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Response, Response> {
-    // Bytes only for viewers who can reach this upload through something
-    // they can already read — never by id alone.
-    let caller = agent_caller(&state.pg, &headers).await?;
+/// May this caller read upload `id`? Only through something they can already
+/// read — never by id alone. An agent key reads what its agent was handed; a
+/// signed-in user what they can reach. Shared with the text read
+/// (uploads_id_text), so the bytes and the words answer to one rule.
+pub(crate) async fn may_read_upload(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<bool, Response> {
+    let caller = agent_caller(&state.pg, headers).await?;
     let allowed = if let Some(caller) = caller {
         can_access_upload(
             &state.pg,
-            &id,
+            id,
             UploadViewer::Agent {
                 model: &caller.model,
             },
         )
         .await
     } else {
-        let user = require_user(&state, &headers).await?;
+        let user = require_user(state, headers).await?;
         can_access_upload(
             &state.pg,
-            &id,
+            id,
             UploadViewer::Human {
                 user_id: &user.id,
                 who: who_of(&user).as_deref(),
@@ -49,7 +51,15 @@ pub async fn get(
     // An admin passes the access check without a read, so a mangled id
     // reached the blob read's `$1::uuid` cast and answered 500: it names no
     // upload, the same miss as one that is gone.
-    if !allowed || !talaria_params::uuid_shaped(&id) {
+    Ok(allowed && talaria_params::uuid_shaped(id))
+}
+
+pub async fn get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, Response> {
+    if !may_read_upload(&state, &headers, &id).await? {
         return Ok(upload_not_found());
     }
     let sb = state.secretbox().await.unwrap_or_default();

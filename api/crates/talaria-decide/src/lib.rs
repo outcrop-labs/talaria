@@ -15,13 +15,15 @@
 //   probability. That is the whole of what this port buys: the answer is a
 //   type, and the uncertainty is a number a threshold can be chosen against.
 //
-// IT IS A REGISTRY, NOT AN INTEGRATION. An operator runs whichever decision
-// model they want — a hosted one, a classifier on their own GPU, a chat model
-// they already registered, or something that does not exist yet. The shipped
-// adapters are a convenience and never a ceiling: `custom` takes a URL and a
-// declaration of which wire shape it speaks, so a provider we have never
-// heard of needs no code from us. There is no blessed default and no
-// recommended model — `config.rs` carries that reasoning in full.
+// IT IS A REGISTRY, NOT AN INTEGRATION. An operator adds the hosts they want —
+// a hosted decision API, a classifier on their own GPU, the chat models they
+// already registered on Language models, or something that does not exist
+// yet — and picks one model on one of them. The shipped presets are a
+// convenience and never a ceiling: `custom` takes a URL and a declaration of
+// which wire shape it speaks, so a host we have never heard of needs no code
+// from us. There is no blessed default and no recommended model — `config.rs`
+// carries that reasoning in full; `hosts.rs` resolves a pick to a request,
+// `catalog.rs` reads each host's live catalog, and `probe.rs` is the Test.
 //
 // THE CONTRACT IS `Option`, AND THAT IS DELIBERATE. `decide` answers
 // `Option<_>`, and `None` means "run your own path" — exactly the shape
@@ -51,24 +53,28 @@ use talaria_retrieval_http::HttpFetch;
 use talaria_state::AppState;
 
 pub mod action;
+pub mod catalog;
 pub mod config;
 pub mod enough;
 pub mod focus;
 pub mod guard;
+pub mod hosts;
+pub mod meter;
+pub mod probe;
 pub mod scope;
 pub mod shadow;
 pub mod sites;
+pub mod sources;
 pub mod speech;
 mod wire;
 
 pub use sites::{DECIDE_SITES, SiteDef, SiteGate, acted, gate_of, sites_public};
-pub use wire::ModelInfo;
 
 pub use config::{
-    ALL_WIRES, DECIDE_PROVIDERS, DecideConfig, DecidePatch, DecideProviderMeta,
-    DecideProviderPublic, configured, decide_config_public, get_decide_config, providers_public,
-    set_decide_config,
+    ALL_WIRES, BUILTIN_HOST, DECIDE_PROVIDERS, DecideProviderMeta, DecideState, Host, MAX_HOSTS,
+    Pick, Sheet, get_state, port_off, presets_public, sheet, update_state,
 };
+pub use hosts::{EndpointUse, endpoint_in_use, release_endpoint};
 
 // ── The question ─────────────────────────────────────────────────────────────
 
@@ -156,9 +162,9 @@ impl Question {
         }
     }
 
-    /// The primitive's wire name — also the key `DecideProviderMeta.primitives`
-    /// is matched against, so a provider that cannot serve a shape refuses
-    /// before a request is built rather than after one fails.
+    /// The primitive's wire name — also the key a wire's `Sheet.primitives`
+    /// is matched against, so a wire that cannot serve a shape refuses before
+    /// a request is built rather than after one fails.
     pub fn primitive(&self) -> &'static str {
         match self {
             Question::Noul { .. } => "noul",
@@ -208,6 +214,11 @@ pub struct Ask {
     /// Question id → question. Ids are for code and are never sent, so the
     /// question text must carry its whole meaning on its own.
     pub questions: BTreeMap<String, Question>,
+    /// WHO IS ASKING — a site id from `DECIDE_SITES`, or `meter::TEST` for an
+    /// admin's Test. Never sent: it is what the token ledger books each
+    /// request under (`decide:<site>`), so the cost page can say which site
+    /// spent what. An ask that names none is booked as `unattributed`.
+    pub site: Option<&'static str>,
 }
 
 impl Ask {
@@ -215,11 +226,18 @@ impl Ask {
         Ask {
             state,
             questions: BTreeMap::new(),
+            site: None,
         }
     }
 
     pub fn q(mut self, id: impl Into<String>, question: Question) -> Ask {
         self.questions.insert(id.into(), question);
+        self
+    }
+
+    /// The same ask, booked under `site`.
+    pub fn site(mut self, site: &'static str) -> Ask {
+        self.site = Some(site);
         self
     }
 }
@@ -315,21 +333,24 @@ pub struct Judgment {
     /// and deciding whether to trust a model is the only thing that ledger is
     /// for. Falls back to the requested id on a wire that reports nothing.
     pub model: Option<String>,
+    /// THE TIME OF THE REQUEST THIS JUDGMENT CAME FROM — its own, where the
+    /// wire makes one request per question (chat, predict), and the one
+    /// request's where it answered several at once (`fanned` > 1). Never the
+    /// whole ask's: a chat host asked three questions of a 20 s model took
+    /// 20 s for each, not 60.
     pub latency_ms: u64,
     /// BILLABLE INPUT TOKENS for the request this judgment came from, where
-    /// the provider reports them. Recorded per judgment because a decision
-    /// port's cost is invisible otherwise: these calls do not go through the
-    /// metered relay (a decision is not a conversation) and so never reach the
-    /// token ledger. Without this an operator who switches five sites on has
-    /// no way to find out what that cost.
+    /// the provider reports them — the decision census's per-site figure.
+    /// The token ledger books the same request once, as its own row
+    /// (`meter.rs`), whatever this says.
     ///
-    /// On a fan-out the whole request's usage is attributed to EVERY judgment
-    /// it answered, because the request is what was billed and splitting it
-    /// per question would invent a number. `fanned` says how many answers
-    /// shared it, so a reader can divide.
+    /// When one request answered several questions its usage is attributed
+    /// to EVERY judgment it answered, because the request is what was billed
+    /// and splitting it per question would invent a number. `fanned` says how
+    /// many answers shared it, so a reader can divide.
     pub tokens_in: Option<u32>,
     pub tokens_out: Option<u32>,
-    /// How many judgments this one request answered.
+    /// How many judgments the request this one came from answered.
     pub fanned: u32,
 }
 
@@ -383,7 +404,20 @@ pub enum NoAnswer {
     /// The request never reached the endpoint: DNS, TLS, refused, timed out.
     Unreachable(String),
     /// It answered, and refused — `message` is the ENDPOINT'S own words.
+    ///
+    /// A 2xx can be a refusal too. A router that has already sent its
+    /// headers cannot change the status, so a provider failing after that
+    /// arrives as `200` with `{"error":{"code","message"}}` in the body —
+    /// OpenRouter documents exactly this. `status` is then the error's own
+    /// `code` where it is an HTTP status, and the 200 that arrived where it
+    /// is not.
     Refused { status: u16, message: String },
+    /// The model was asked and DECLINED — a documented answer, not a fault.
+    /// System One hosts answer a question they will not judge with
+    /// `{"type":"refusal"}`, which carries no words; a chat model's refusal
+    /// carries its own sentence (`message.refusal`). The string is the
+    /// model's words, empty when it gave none.
+    Declined(String),
     /// A 2xx whose body this wire does not recognize as answers.
     Unreadable,
 }
@@ -397,6 +431,7 @@ impl NoAnswer {
             NoAnswer::Unusable(_) => "unusable",
             NoAnswer::Unreachable(_) => "unreachable",
             NoAnswer::Refused { .. } => "refused",
+            NoAnswer::Declined(_) => "declined",
             NoAnswer::Unreadable => "unreadable",
         }
     }
@@ -408,11 +443,21 @@ impl NoAnswer {
         match self {
             NoAnswer::NotConfigured => "No decision model is configured yet.".into(),
             NoAnswer::Unusable(why) => why.clone(),
+            // A request past its budget says so in the budget's terms ("No
+            // answer within 4000 ms (the timeout)."): it was not unreachable,
+            // it was slow, and the fix is the time budget or the host.
+            NoAnswer::Unreachable(why) if talaria_retrieval_http::is_timed_out(why) => why.clone(),
             NoAnswer::Unreachable(why) => {
                 format!("The endpoint could not be reached: {why}")
             }
             NoAnswer::Refused { status, message } => {
                 format!("The provider refused ({status}): {message}")
+            }
+            NoAnswer::Declined(words) if words.trim().is_empty() => {
+                "The model declined to answer.".into()
+            }
+            NoAnswer::Declined(words) => {
+                format!("The model declined to answer: {}", words.trim())
             }
             NoAnswer::Unreadable => "The provider answered, but in a shape this wire does not recognize. Check that the URL points at the right protocol and that the model serves typed judgments.".into(),
         }
@@ -421,22 +466,93 @@ impl NoAnswer {
 
 // ── Asking ───────────────────────────────────────────────────────────────────
 
-/// Ask one question and take the judgment. The common case; `decide` is the
-/// fan-out.
+/// Ask one question and take the judgment, booked under `site`. The common
+/// case; `decide` is the fan-out.
 pub async fn ask_one(
     state: &AppState,
     http: &HttpFetch,
+    site: &'static str,
     subject: Value,
     question: Question,
 ) -> Option<Judgment> {
-    let ask = Ask::new(subject).q("q", question);
-    decide(state, http, &ask).await?.remove("q")
+    measure_one(state, http, site, subject, question)
+        .await
+        .answer()
+}
+
+/// What a MEASURING site got back — the one distinction `decide`'s `Option`
+/// folds away and a ledger cannot: whether the port was asked at all.
+///
+/// A site in shadow mode records every call, silences included, because an
+/// agreement rate over only the calls that worked is not one. But a silence is
+/// a measurement of a port that was ON. With no decision model chosen there is
+/// nothing to measure, and a row per call would fill the census with "silent
+/// on N of N" on every install that never switched the port on — the default
+/// — mixing "off" with "failed" until neither could be read.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Measured<T> {
+    /// NOTHING WAS ASKED: the port is off (`port_off`), or the site had
+    /// nothing to ask about. Not a silence — a ledger row here would count a
+    /// question nobody put.
+    NotAsked,
+    /// The port was asked. `None` is a SILENCE — a model is chosen and said
+    /// nothing (unreachable, refused, missing its key) — and a silence
+    /// belongs in the denominator.
+    Asked(Option<T>),
+}
+
+impl<T> Measured<T> {
+    /// The answer as `decide` gives it: not asked and silent both read as
+    /// None, because a call site does the same thing in both.
+    pub fn answer(self) -> Option<T> {
+        match self {
+            Measured::Asked(a) => a,
+            Measured::NotAsked => None,
+        }
+    }
+
+    /// Narrow an asked result, keeping "not asked" as it is.
+    pub fn and_then<U>(self, f: impl FnOnce(T) -> Option<U>) -> Measured<U> {
+        match self {
+            Measured::Asked(a) => Measured::Asked(a.and_then(f)),
+            Measured::NotAsked => Measured::NotAsked,
+        }
+    }
+}
+
+/// `decide`, for a site that RECORDS what came back: an off port answers
+/// `NotAsked` before any request is built, so the caller writes no row. One
+/// config read either way — the same read `decide` makes.
+pub async fn measure(
+    state: &AppState,
+    http: &HttpFetch,
+    ask: &Ask,
+) -> Measured<BTreeMap<String, Judgment>> {
+    let s = config::get_state_hot(&state.pg).await;
+    if config::port_off(&s) {
+        return Measured::NotAsked;
+    }
+    Measured::Asked(decide_with(state, http, &s, ask).await.ok())
+}
+
+/// `measure`, one question, booked under `site`.
+pub async fn measure_one(
+    state: &AppState,
+    http: &HttpFetch,
+    site: &'static str,
+    subject: Value,
+    question: Question,
+) -> Measured<Judgment> {
+    let ask = Ask::new(subject).site(site).q("q", question);
+    measure(state, http, &ask)
+        .await
+        .and_then(|mut m| m.remove("q"))
 }
 
 /// Ask every question in `ask` over its state, and answer by question id.
 ///
 /// `None` — the port has nothing and the caller runs its own path — covers
-/// every one of: the provider is `off`, the config is incomplete, the provider
+/// every one of: decisions are off, the pick is incomplete, the host
 /// cannot serve a primitive that was asked, a question is malformed, the
 /// endpoint refused or timed out, and the reply did not carry the answers.
 /// Those are deliberately NOT distinguished in the return type: a call site
@@ -464,6 +580,33 @@ pub async fn try_decide(
     http: &HttpFetch,
     ask: &Ask,
 ) -> Result<BTreeMap<String, Judgment>, NoAnswer> {
+    let s = config::get_state_hot(&state.pg).await;
+    decide_with(state, http, &s, ask).await
+}
+
+/// The ask, against a registry already read — so `measure` and `try_decide`
+/// share one read and one set of refusals.
+async fn decide_with(
+    state: &AppState,
+    http: &HttpFetch,
+    s: &DecideState,
+    ask: &Ask,
+) -> Result<BTreeMap<String, Judgment>, NoAnswer> {
+    let Some(pick) = &s.pick else {
+        return Err(NoAnswer::NotConfigured);
+    };
+    ask_pick(state, http, s, pick, ask).await
+}
+
+/// ASK ONE PICK — the active one, or (for Test) any host and model. The
+/// question checks, the target, the wire's sheet, then the request.
+pub async fn ask_pick(
+    state: &AppState,
+    http: &HttpFetch,
+    s: &DecideState,
+    pick: &Pick,
+    ask: &Ask,
+) -> Result<BTreeMap<String, Judgment>, NoAnswer> {
     if ask.questions.is_empty() {
         return Err(NoAnswer::Unusable("Nothing was asked.".into()));
     }
@@ -472,51 +615,45 @@ pub async fn try_decide(
             "The question \"{id}\" is malformed — a judgment needs instructions and, for a choice or a score, at least two things to choose between."
         )));
     }
-    let cfg = get_decide_config(&state.pg).await;
-    let Some(meta) = config::meta_of(&cfg.provider) else {
-        return Err(NoAnswer::NotConfigured);
-    };
-    // A primitive the provider does not serve refuses HERE, before a request
-    // is built — the alternative is a 422 from a vendor, or worse, a
-    // classifier quietly answering a Score question as a two-way split.
-    if let Some((_, q)) = ask
-        .questions
-        .iter()
-        .find(|(_, q)| !meta.primitives.contains(&q.primitive()))
-    {
-        return Err(NoAnswer::Unusable(format!(
-            "{} does not answer {} questions — it serves {}.",
-            meta.label,
-            q.primitive(),
-            meta.primitives.join(", ")
-        )));
-    }
-    // A provider that cannot fan out answers one question per round trip.
-    // Asking it five is five calls, which is a cost the CALLER should have
-    // chosen, so the port refuses rather than quietly spending it.
-    if !meta.fans_out && ask.questions.len() > 1 {
-        return Err(NoAnswer::Unusable(format!(
-            "{} answers one question per request, and {} were asked in one.",
-            meta.label,
-            ask.questions.len()
-        )));
-    }
-    let out = wire::dispatch(state, http, &cfg, meta, ask).await?;
+    let t = hosts::target(state, s, pick).await?;
+    servable(&t.label, t.wire, ask)?;
+    let out = wire::dispatch(state, http, &t, ask).await?;
     if out.is_empty() {
         return Err(NoAnswer::Unreadable);
     }
     Ok(out)
 }
 
-/// The models this endpoint says it will accept in `model`, asked of the
-/// endpoint itself. See `wire::list_models` for what each wire is asked and
-/// why the registered-model provider is answered without a request at all.
-pub async fn list_models(state: &AppState, http: &HttpFetch) -> Result<Vec<ModelInfo>, NoAnswer> {
-    let cfg = get_decide_config(&state.pg).await;
-    let Some(meta) = config::meta_of(&cfg.provider) else {
-        return Err(NoAnswer::NotConfigured);
-    };
-    wire::list_models(state, http, &cfg, meta).await
+/// CAN THIS WIRE ANSWER THIS ASK AT ALL? Read off the wire's sheet, never the
+/// provider's: `custom` speaking `predict` is a classifier, and a classifier
+/// has no Score and one question per forward pass however its entry is
+/// labelled.
+fn servable(label: &str, wire: &str, ask: &Ask) -> Result<(), NoAnswer> {
+    let sheet = config::sheet(wire);
+    // A primitive the wire does not serve refuses HERE, before a request is
+    // built — the alternative is a 422 from a vendor, or worse, a classifier
+    // quietly answering a Score question as a two-way split.
+    if let Some((_, q)) = ask
+        .questions
+        .iter()
+        .find(|(_, q)| !sheet.primitives.contains(&q.primitive()))
+    {
+        return Err(NoAnswer::Unusable(format!(
+            "{label}, speaking {wire}, does not answer {} questions — that wire serves {}.",
+            q.primitive(),
+            sheet.primitives.join(", ")
+        )));
+    }
+    // A wire that cannot fan out answers one question per round trip. Asking
+    // it five is five calls, which is a cost the CALLER should have chosen,
+    // so the port refuses rather than quietly spending it.
+    if !sheet.fans_out && ask.questions.len() > 1 {
+        return Err(NoAnswer::Unusable(format!(
+            "{label}, speaking {wire}, answers one question per request, and {} were asked in one.",
+            ask.questions.len()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -621,14 +758,103 @@ mod tests {
             Question::score("x", vec!["a".into(), "b".into()]).primitive(),
             "score"
         );
-        // Every primitive a question can be must be a primitive a provider can
-        // declare, or `decide` would refuse a well-formed ask forever.
+        // Every primitive a question can be must be one some wire serves, or
+        // `decide` would refuse a well-formed ask forever.
         for p in ["noul", "choice", "score"] {
             assert!(
-                DECIDE_PROVIDERS.iter().any(|m| m.primitives.contains(&p)),
-                "no provider serves {p}"
+                ALL_WIRES.iter().any(|w| sheet(w).primitives.contains(&p)),
+                "no wire serves {p}"
             );
         }
+    }
+
+    fn levels() -> Vec<String> {
+        vec!["low".into(), "high".into()]
+    }
+
+    #[test]
+    fn a_custom_endpoint_speaking_predict_no_longer_claims_score_or_fan_out() {
+        // THE BUG THE WIRE SHEET FIXES. `custom` used to carry its own
+        // optimistic sheet, so a custom classifier was "able" to answer a
+        // Score and several questions at once — and then failed every such
+        // ask as unreadable. Its declared wire decides now.
+        let score = Ask::new(serde_json::json!("x")).q("s", Question::score("how much", levels()));
+        let why = servable("Custom endpoint", config::WIRE_PREDICT, &score)
+            .expect_err("a classifier has no Score");
+        assert_eq!(why.kind(), "unusable");
+        assert!(
+            why.sentence().contains("speaking predict"),
+            "{}",
+            why.sentence()
+        );
+        assert!(
+            why.sentence().contains("noul, choice"),
+            "{}",
+            why.sentence()
+        );
+
+        let two = Ask::new(serde_json::json!("x"))
+            .q("a", Question::noul("one"))
+            .q("b", Question::noul("two"));
+        let why = servable("Custom endpoint", config::WIRE_PREDICT, &two)
+            .expect_err("one question per forward pass");
+        assert!(
+            why.sentence().contains("2 were asked"),
+            "{}",
+            why.sentence()
+        );
+
+        // One Noul is exactly what a classifier serves.
+        let one = Ask::new(serde_json::json!("x")).q("a", Question::noul("one"));
+        assert!(servable("Custom endpoint", config::WIRE_PREDICT, &one).is_ok());
+
+        // The same custom entry declaring systemone, decisions or chat serves
+        // all three primitives, several at once — every wire, not a sample.
+        let all = Ask::new(serde_json::json!("x"))
+            .q("n", Question::noul("one"))
+            .q("c", Question::choice("pick", opts()))
+            .q("s", Question::score("how much", levels()));
+        for wire in [
+            config::WIRE_SYSTEMONE,
+            config::WIRE_DECISIONS,
+            config::WIRE_CHAT,
+        ] {
+            assert!(servable("Custom endpoint", wire, &all).is_ok(), "{wire}");
+        }
+        // And a wire this build does not speak serves nothing.
+        assert!(servable("Custom endpoint", "grpc", &one).is_err());
+    }
+
+    #[test]
+    fn a_declined_answer_has_its_own_kind_and_quotes_the_model_when_it_said_anything() {
+        let silent = NoAnswer::Declined(String::new());
+        assert_eq!(silent.kind(), "declined");
+        assert_eq!(silent.sentence(), "The model declined to answer.");
+        let said = NoAnswer::Declined("I can't help with that.".into());
+        assert_eq!(
+            said.sentence(),
+            "The model declined to answer: I can't help with that."
+        );
+    }
+
+    #[test]
+    fn a_measurement_that_was_never_asked_is_not_a_silence() {
+        // The two halves a ledger must keep apart, and the one `decide`
+        // folds together for a call site that acts the same in both.
+        let off: Measured<u8> = Measured::NotAsked;
+        let silent: Measured<u8> = Measured::Asked(None);
+        assert_ne!(off, silent);
+        assert_eq!(off.clone().answer(), None);
+        assert_eq!(silent.clone().answer(), None);
+        assert_eq!(Measured::Asked(Some(3)).answer(), Some(3));
+        // Narrowing keeps "not asked" not asked, and an answer that lacks
+        // the id narrows to a silence rather than to not-asked.
+        assert_eq!(off.and_then(|n| Some(n + 1)), Measured::NotAsked);
+        assert_eq!(
+            Measured::Asked(Some(3)).and_then(|_| None::<u8>),
+            Measured::Asked(None)
+        );
+        assert_eq!(silent.and_then(|n| Some(n + 1)), Measured::Asked(None));
     }
 
     #[test]

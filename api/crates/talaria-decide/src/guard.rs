@@ -36,6 +36,10 @@ use talaria_state::AppState;
 
 use crate::{Answer, Ask, Question, decide};
 
+/// This site's census id (`sites.rs`), and what the token ledger books its
+/// requests under.
+pub const SITE: &str = "guard-semantic";
+
 /// One semantic rule: the id the finding is filed under, the judgment, and
 /// what a reader is told when it fires.
 struct SemanticRule {
@@ -131,7 +135,7 @@ pub async fn semantic_findings_among(
         return Vec::new();
     }
 
-    let mut ask = Ask::new(subject(answer, tools));
+    let mut ask = Ask::new(subject(answer, tools)).site(SITE);
     for r in &enabled {
         ask = ask.q(r.id, Question::noul_meaning(r.instructions, r.yes, r.no));
     }

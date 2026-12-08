@@ -1,0 +1,11 @@
+{
+  "choices": [{
+    "message": { "role": "assistant", "content": "partial output..." },
+    "finish_reason": "error",
+    "error": {
+      "code": 502,
+      "message": "Provider disconnected mid-stream",
+      "metadata": { "error_type": "provider_unavailable" }
+    }
+  }]
+}

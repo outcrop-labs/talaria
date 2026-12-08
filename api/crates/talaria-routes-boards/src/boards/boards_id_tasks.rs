@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use talaria_agent_auth::{AgentSubject, agent_caller};
-use talaria_boards::{board_allows_agent, board_role, can_edit, invalid_assignee, list_members};
+use talaria_boards::{board_allows_agent, board_role, can_edit, invalid_assignee, list_audience};
 use talaria_body::{
     nullish_datetime_member, nullish_enum_member, optional_enum_member, optional_max_string_member,
     optional_string_array_member, optional_uuid_member, parse, string_member,
@@ -279,7 +279,8 @@ pub async fn post(
     // at most 15 min behind, keyed on updated_at), so search lags until it
     // runs.
     //
-    // A description born with an @mention notifies board members — same
+    // A description born with an @mention notifies the board's audience
+    // (`list_audience`: direct members and the owning team's) — same
     // contract as editing one in (tasks/{id} PUT). Template seeds carry no
     // mentions, so only author-written descriptions can fire this: the test
     // is the RAW body description, not the seeded one.
@@ -307,7 +308,7 @@ pub async fn post(
         let task_id = task.id.clone();
         let actor_model = actor.clone();
         tokio::spawn(async move {
-            let Ok(members) = list_members(&pg, &board_id).await else {
+            let Ok(members) = list_audience(&pg, &board_id).await else {
                 return;
             };
             let members: Vec<Mentionee> = members

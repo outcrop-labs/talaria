@@ -4,6 +4,7 @@
   import { publicIconDomain } from '@/lib/icon-domain'
   import SettingsField from '@/components/settings/SettingsField.svelte'
   import SettingsRow from '@/components/settings/SettingsRow.svelte'
+  import SettingsRowAction from '@/components/settings/SettingsRowAction.svelte'
   import SettingsRowMenu from '@/components/settings/SettingsRowMenu.svelte'
   import FactsList from '@/components/admin/FactsList.svelte'
   import NoticeRow from '@/components/admin/NoticeRow.svelte'
@@ -54,8 +55,19 @@
    *  the most an admin may grant an agent, and no agent's token carries any
    *  of it until an admin does, in Agent policy › GitHub access (linked
    *  here). What the installation accepted that no agent's set names is said
-   *  as such. */
-  let { host }: { host: GitHost } = $props()
+   *  as such. A host whose connection needs a person ends its row in the
+   *  button named for it — Connect or Reconnect — and a GitHub host's dialog
+   *  opens its connection too: the App ID, key and installations, or a token,
+   *  live in that dialog and nowhere else. */
+  let {
+    host,
+    connectFirst = false,
+  }: {
+    host: GitHost
+    /** The host was just added from the page header: its connection opens
+     *  at once, since a GitHub host does nothing until it is connected. */
+    connectFirst?: boolean
+  } = $props()
 
   const live = useGitHost(() => host.id)
   const refresh = useGitHostsRefresh()
@@ -213,6 +225,21 @@
     if (current.kind === 'github') connecting = true
     else edit()
   }
+  // The host's dialog hands over to its connection, as the connection hands
+  // over to its setup guide.
+  const connectLabel = $derived(fix ?? 'Change connection')
+  const connectFromDialog = () => {
+    open = false
+    connecting = true
+  }
+  // Once per mount: a later read of the host must not reopen a dialog the
+  // admin closed.
+  let connectedFirst = false
+  $effect(() => {
+    if (!connectFirst || connectedFirst) return
+    connectedFirst = true
+    connecting = true
+  })
   // The host's own mark: GitHub's for any GitHub host, and a self-hosted
   // one's own favicon when its address is public.
   const markDomain = $derived(current.kind === 'github' ? 'github.com' : publicIconDomain(hostname))
@@ -266,6 +293,7 @@
     <span class={HOST_COLS.state}>
       <RowStatus status={testing ? 'idle' : conn.status} title={testing ? undefined : connTitle}>{testing ? 'Testing' : conn.word}</RowStatus>
     </span>
+    {#if fix}<SettingsRowAction label={`${fix} ${current.name}`} onclick={openFix}>{fix}</SettingsRowAction>{/if}
     <SettingsRowMenu label={`Actions for ${current.name}`} items={menu} />
   </SettingsRow>
   {#if tested}
@@ -291,6 +319,12 @@
   <Modal {open} onClose={() => (open = false)} title={current.name} width="max-w-lg">
     <div class="space-y-5">
       <FactsList {facts} class="p-0" />
+      {#if current.kind === 'github'}
+        <div class="flex flex-wrap items-center gap-3">
+          <Button size="sm" variant="outline" onclick={connectFromDialog}>{connectLabel}</Button>
+          <span class="min-w-0 flex-1 font-sans text-[13px] leading-5 text-muted">A GitHub App's ID, private key and installations, or an access token.</span>
+        </div>
+      {/if}
       {#if installations.length > 0}
         <section class="space-y-3 border-t border-line-subtle pt-5" data-testid="git-host-permissions">
           <div class="flex items-center gap-2">

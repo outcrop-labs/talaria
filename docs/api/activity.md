@@ -62,7 +62,8 @@ Source: [`api/crates/talaria-routes-comms/src/activity/alerts.rs`](../../api/cra
 
 Source: [`api/crates/talaria-routes-comms/src/activity/cost.rs`](../../api/crates/talaria-routes-comms/src/activity/cost.rs)
 
-> GET /api/cost. The token ledger overview (totals, per-agent, per-day).
+> GET /api/cost. The token ledger overview (totals, per-agent, per-day, and
+> the Decisions group: every decision request, by site, host and model).
 > Org-wide financials: admins + people granted the Observability view.
 
 | Method | Auth | Body | Returns | Status | Flags |
@@ -83,7 +84,9 @@ Source: [`api/crates/talaria-routes-comms/src/activity/cost_prices.rs`](../../ap
 > so a deleted endpoint's history can still be priced. Pricing is
 > read-time: every past row of the model re-prices at once, and each
 > answer says how (`repriced`). Precedence: the provider's own charge,
-> then included, then a published price, then a manual rate.
+> then included, then a published price, then a manual rate. A decision
+> host's ledger text (`decide:<host id>`) is a 400: only the charge on
+> the host's own reply prices its calls.
 
 | Method | Auth | Body | Returns | Status | Flags |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -120,7 +123,10 @@ Source: [`api/crates/talaria-routes-comms/src/activity/cost_unpriced.rs`](../../
 > up yet, the endpoint is gone) — and every admin pricing decision with
 > what it prices now, plus (`fuzzy`) every model priced by a fuzzy
 > catalog match — the entry it was priced as — which a manual rate can
-> override. Admins only: the fix is theirs to make.
+> override. A row an added decision host booked carries
+> `decisionHost` (and its name, `decisionHostLabel`) and the reason
+> `decision_host`: only the charge on the host's own reply prices it, so
+> it offers no fix. Admins only: the fix is theirs to make.
 
 | Method | Auth | Body | Returns | Status | Flags |
 | :--- | :--- | :--- | :--- | :--- | :--- |

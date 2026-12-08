@@ -604,7 +604,7 @@ pub async fn register_all(state: &AppState, run: Arc<RunDeps>, rt: RealtimeDeps,
                 // (`RELEVANT_MEANS` / `NOT_RELEVANT_MEANS`), because a
                 // comparison between two differently-worded questions
                 // measures the wording.
-                let ask = talaria_decide::Ask::new(subject).q(
+                let ask = talaria_decide::Ask::new(subject).site(SITE_TICKET).q(
                     "relevant",
                     talaria_decide::Question::noul_meaning(
                         talaria_harness_defs::defs::ticket_relevance::RELEVANCE_QUESTION,
@@ -631,16 +631,17 @@ pub async fn register_all(state: &AppState, run: Arc<RunDeps>, rt: RealtimeDeps,
                 // the fail-open default already said.
                 let gate = talaria_decide::gate_of(&state.pg, SITE_TICKET).await;
                 let def = talaria_decide::sites::def_of(SITE_TICKET);
-                let judged = if gate.on {
+                let measured = if gate.on {
                     let http = talaria_retrieval_http::real_http();
-                    talaria_decide::decide(&state, &http, &ask)
+                    talaria_decide::measure(&state, &http, &ask)
                         .await
                         .and_then(|mut m| m.remove("relevant"))
                 } else {
-                    None
+                    talaria_decide::Measured::NotAsked
                 };
                 if let Some(def) = def
-                    && let Some(j) = talaria_decide::sites::acts_on(def, &gate, judged.clone())
+                    && let Some(j) =
+                        talaria_decide::sites::acts_on(def, &gate, measured.clone().answer())
                     && let Some(p) = j.answer.probability()
                 {
                     // No baseline: the harness did not run, so there is no
@@ -685,26 +686,26 @@ pub async fn register_all(state: &AppState, run: Arc<RunDeps>, rt: RealtimeDeps,
                     baseline: relevant.to_string(),
                     agrees: talaria_decide::shadow::noul_agrees,
                 };
-                match judged {
-                    // The site is switched on and the port answered, but below
-                    // its floor — so the harness ran and we have a real
-                    // baseline for an answer already paid for. Recording it is
-                    // what makes the uncertain middle visible: a floor lowered
-                    // from here is lowered against these rows.
-                    Some(_) => {
-                        talaria_decide::shadow::record(&state.pg, &cmp, judged.as_ref()).await;
+                match measured {
+                    // The site is switched on and the port was asked. Either
+                    // it answered below its floor — so the harness ran and we
+                    // have a real baseline for an answer already paid for,
+                    // which is what makes the uncertain middle visible: a
+                    // floor lowered from here is lowered against these rows —
+                    // or it said nothing, and the silence belongs in the
+                    // denominator. Asking again would not change either.
+                    talaria_decide::Measured::Asked(_) => {
+                        talaria_decide::shadow::record_measured(&state.pg, &cmp, &measured).await;
                     }
-                    // Nothing asked yet (the common case: the site is off), or
-                    // asked and silent. `compare` asks detached and costs this
-                    // turn nothing.
-                    None if !gate.on => {
+                    // Nothing asked yet (the common case: the site is off).
+                    // `compare` asks detached and costs this turn nothing —
+                    // and records nothing either while the port is off.
+                    talaria_decide::Measured::NotAsked if !gate.on => {
                         talaria_decide::shadow::compare(&state, cmp, ask);
                     }
-                    // Asked and the port said nothing. The silence belongs in
-                    // the denominator, and asking again would not change it.
-                    None => {
-                        talaria_decide::shadow::record(&state.pg, &cmp, None).await;
-                    }
+                    // Switched on with the port off: there was no question,
+                    // so there is no silence to record.
+                    talaria_decide::Measured::NotAsked => {}
                 }
                 relevant
             })
@@ -859,9 +860,13 @@ pub async fn register_all(state: &AppState, run: Arc<RunDeps>, rt: RealtimeDeps,
     // rebuilt daily). Optional like the MCP mirror: its absence is a slower
     // first marketplace open, which nudges its own sync.
     talaria_skills_marketplace::register_skills_index_refresh_job(state.pg.clone());
-    talaria_mcp::pkg::register_pkg_reconcile_job(state.pg.clone());
+    talaria_mcp::pkg::register_pkg_reconcile_job(state.pg.clone(), sb.clone());
     talaria_mcp::calls::register_mcp_calls_prune_job(state.pg.clone());
     talaria_mcp::health::register_mcp_health_job(state.pg.clone(), sb.clone(), rt.clone());
+    // Installed package servers asked where they come from whether a newer
+    // release is out (six-hourly, leased): admins told once per release, the
+    // servers set to update automatically updated (talaria-mcp `upkeep`).
+    talaria_mcp::upkeep::register_mcp_upkeep_job(state.pg.clone(), sb.clone(), rt.clone());
     talaria_update_job::register_update_check_job(Arc::new(talaria_update_job::UpdateDeps {
         state: state.clone(),
     }));
@@ -1112,6 +1117,10 @@ mod tests {
         assert!(
             names.contains(&JobName::McpHealth),
             "mcp-health fell out of the job table — a revoked key or a dead MCP host would read healthy forever"
+        );
+        assert!(
+            names.contains(&JobName::McpUpkeepCheck),
+            "mcp-upkeep-check fell out of the job table — installed MCP servers would never hear of a newer release"
         );
         assert!(
             names.contains(&JobName::McpCallsPrune),

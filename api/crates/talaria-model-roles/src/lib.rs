@@ -32,7 +32,7 @@ pub struct RoleSpec {
 
 /// The role catalog, in the admin panel's row order. Labels and hints are
 /// the product copy.
-pub const MODEL_ROLES: [RoleSpec; 11] = [
+pub const MODEL_ROLES: [RoleSpec; 9] = [
     RoleSpec {
         role: "research-recon",
         label: "Research · Recon",
@@ -120,20 +120,10 @@ pub const MODEL_ROLES: [RoleSpec; 11] = [
         // about the wrong thing on every assignment.
         requires: &[],
     },
-    RoleSpec {
-        role: "embedding",
-        label: "Embeddings",
-        hint: "RAG embeddings run NATIVE on the self-hosted TEI service (TALARIA_EMBED_MODEL in compose; swap = reindex). This slot takes over if gateway-served embedding models ever land.",
-        wired: false,
-        requires: &[],
-    },
-    RoleSpec {
-        role: "reranker",
-        label: "Reranker",
-        hint: "Rerank providers (self-hosted TEI, Voyage, Together, NVIDIA, Pinecone, ) are configured in Admin → Retrieval: provider APIs, not gateway models.",
-        wired: false,
-        requires: &[],
-    },
+    // No embedding or reranker slot: those models are not gateway chat
+    // models, and both are shown and set on Models › Retrieval models. A
+    // stored `model_roles.embedding` / `.reranker` key from before is
+    // harmless — nothing reads it.
 ];
 
 const KEY: &str = "model_roles";
@@ -349,15 +339,22 @@ mod tests {
 
     #[test]
     fn the_role_catalog_is_the_product_copy() {
-        assert_eq!(MODEL_ROLES.len(), 11);
+        assert_eq!(MODEL_ROLES.len(), 9);
         assert_eq!(MODEL_ROLES[0].role, "research-recon");
         assert_eq!(MODEL_ROLES[3].label, "Utility");
         assert!(MODEL_ROLES[3].requires.is_empty());
         assert_eq!(MODEL_ROLES[4].requires, &["code", "tools"]);
         assert_eq!(MODEL_ROLES[7].role, "vision");
         assert!(MODEL_ROLES[7].wired);
+        // The one reserved slot left is the last.
+        assert_eq!(MODEL_ROLES[8].role, "image-generation");
         assert!(!MODEL_ROLES[8].wired);
-        assert_eq!(MODEL_ROLES[10].role, "reranker");
+        // Embeddings and the reranker are Retrieval models, not roles.
+        assert!(
+            MODEL_ROLES
+                .iter()
+                .all(|r| r.role != "embedding" && r.role != "reranker")
+        );
     }
 
     #[test]

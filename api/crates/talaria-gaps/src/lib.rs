@@ -294,7 +294,9 @@ pub async fn aligned_signature(
 
     let ask = talaria_decide::Ask::new(serde_json::json!({
         "new_report": { "kind": kind, "missing": missing },
-    })).q(
+    }))
+    .site("gap-align")
+    .q(
         "same",
         talaria_decide::Question::choice(
             "Which of the listed gaps is THE SAME underlying problem as `new_report`? Two reports are the same problem when fixing one would fix the other — not merely when they are about the same system or the same board.",

@@ -12,14 +12,14 @@
   import { postJson } from '@/lib/fetch-json'
   import { slide } from '@/lib/motion'
   import { toastError } from '@/lib/toast.svelte'
-  import { PRIMITIVE_LABEL, siteFacts, type DecideData, type LedgerRow, type Site, type SiteShadow } from './admin-decide'
+  import { PRIMITIVE_LABEL, siteFacts, type DecideData, type LedgerRow, type Site, type SiteShadow } from './decision'
 
   // One place a decision model is asked something: what it does, the
   // threshold it acts at, and what its own traffic measured.
   let {
     site: s,
     shadow: m,
-    configured,
+    picked,
     speechRooms,
     floorSaved,
     onFloor,
@@ -27,7 +27,9 @@
   }: {
     site: Site
     shadow: SiteShadow | undefined
-    configured: boolean
+    /** A decision model is picked (it may still be failing: its sites
+     *  record their silences). */
+    picked: boolean
     speechRooms: DecideData['speechRooms']
     /** The threshold saves when its field is left, and a save just landed. */
     floorSaved: boolean
@@ -139,7 +141,7 @@
         <div class="mt-3">
           {#if m.judgments > m.calibrated}
             <!-- Counted over the rows that carried a SINGLE judgment. A derived
-                 row — the tool keep-set, the brief's reorder — has no one
+                 row — the brief's reorder, the retrieval rerank — has no one
                  probability behind it, so it is not counted as missing one. -->
             <NoticeRow status="warn" class="px-0 py-1.5">
               {(m.judgments - m.calibrated).toLocaleString()} of {m.judgments.toLocaleString()} answers carried no confidence.
@@ -223,7 +225,7 @@
              says where its numbers are instead. -->
         <p class={cn(text, 'mt-2')}>Measured as {s.measuredAt}.</p>
       {:else}
-        <p class={cn(text, 'mt-2')}>No comparisons recorded yet{configured ? '' : ', because no decision model is set up'}.</p>
+        <p class={cn(text, 'mt-2')}>No comparisons recorded yet{picked ? '' : ', because no decision model is picked'}.</p>
       {/if}
     </div>
     {/if}

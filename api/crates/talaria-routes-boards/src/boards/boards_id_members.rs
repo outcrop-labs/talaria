@@ -1,8 +1,10 @@
-// /api/boards/{id}/members. GET → the member list. POST { email, role } →
-// share; DELETE { userId |
-// email } → unshare. Agents allowed on the board may READ membership (they
-// would mutate it blind otherwise); the writes stay identity-proxied — a
-// personal assistant acts as its owner alongside signed-in humans.
+// /api/boards/{id}/members. GET → the member list: the direct rows (who can
+// be unshared), or with ?audience=1 everyone who can see the board, the owning
+// team's members too — who a ticket @mention reaches. POST { email, role } →
+// share; DELETE { userId | email } → unshare. Agents allowed on the board
+// may READ membership (they would mutate it blind otherwise); the writes stay
+// identity-proxied — a personal assistant acts as its owner alongside
+// signed-in humans.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -12,8 +14,8 @@ use serde_json::json;
 use talaria_agent_auth::agent_caller;
 use talaria_audit::{AuditEntry, log_audit};
 use talaria_boards::{
-    ShareOutcome, board_allows_agent, board_role, can_edit, list_members, share_board,
-    unshare_board,
+    ShareOutcome, board_allows_agent, board_role, can_edit, list_audience, list_members,
+    share_board, unshare_board,
 };
 use talaria_body::{email_member, enum_member, optional_uuid_member, parse};
 use talaria_error::{house_error, internal, object_or_400};
@@ -24,10 +26,12 @@ pub async fn get(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    uri: axum::http::Uri,
 ) -> Result<Response, Response> {
+    let audience = wants_audience(&uri);
     let caller = match agent_caller(&state.pg, &headers).await {
         Ok(Some(c)) => c,
-        Ok(None) => return get_as_user(&state, &headers, &id).await,
+        Ok(None) => return get_as_user(&state, &headers, &id, audience).await,
         Err(resp) => return Err(resp),
     };
     if let Some(gate) = talaria_params::uuid_gate("boards", "GET members", &id) {
@@ -44,17 +48,42 @@ pub async fn get(
     if !allowed {
         return Ok(house_error(StatusCode::FORBIDDEN, "forbidden"));
     }
-    let members = match list_members(&state.pg, &id).await {
+    let members = match roster(&state, &id, audience).await {
         Ok(v) => v,
         Err(e) => return Ok(internal("[boards] member list failed", e)),
     };
     Ok(Json(json!({ "members": members })).into_response())
 }
 
+/// `?audience=1`, exactly: the whole audience instead of the direct rows.
+fn wants_audience(uri: &axum::http::Uri) -> bool {
+    uri.query()
+        .and_then(|q| {
+            url::form_urlencoded::parse(q.as_bytes())
+                .find(|(k, _)| k == "audience")
+                .map(|(_, v)| v.into_owned())
+        })
+        .as_deref()
+        == Some("1")
+}
+
+async fn roster(
+    state: &AppState,
+    id: &str,
+    audience: bool,
+) -> Result<Vec<talaria_boards::BoardMember>, sqlx::Error> {
+    if audience {
+        list_audience(&state.pg, id).await
+    } else {
+        list_members(&state.pg, id).await
+    }
+}
+
 async fn get_as_user(
     state: &AppState,
     headers: &HeaderMap,
     id: &str,
+    audience: bool,
 ) -> Result<Response, Response> {
     let user = match require_user(state, headers).await {
         Ok(u) => u,
@@ -68,7 +97,7 @@ async fn get_as_user(
         Ok(None) => return Ok(house_error(StatusCode::FORBIDDEN, "forbidden")),
         Err(e) => return Ok(internal("[boards] role read on members failed", e)),
     }
-    let members = match list_members(&state.pg, id).await {
+    let members = match roster(state, id, audience).await {
         Ok(v) => v,
         Err(e) => return Ok(internal("[boards] member list failed", e)),
     };

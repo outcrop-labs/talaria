@@ -4,6 +4,7 @@
 // vitest can pin the matrix.
 
 import { isInternalServer, type ServerOrigin } from './mcp-servers'
+import { runActive, runDetail, runLabel, type UpkeepRunRow } from './mcp-upkeep'
 
 export interface ProbeRow {
   /** `reconnect` is the health pass's: the org OAuth account WAS connected
@@ -35,12 +36,16 @@ export interface StatusInput {
   oauthMeta: { dcr: boolean; clientSet: boolean; dcrRejected: string | null } | null
   probe: ProbeRow | null
   tools: Array<{ name: string }>
+  /** Package servers: the api's update/rebuild/roll back state. */
+  upkeep?: { run?: UpkeepRunRow | null } | null
 }
 
 export type StatusKind =
   | 'disabled'
   | 'app-off'
   | 'pulling'
+  | 'updating'
+  | 'building'
   | 'image-failed'
   | 'needs-oauth-app'
   | 'reconnect'
@@ -72,6 +77,13 @@ const chip = (
   action: ServerStatus['action'] = null,
 ): ServerStatus => ({ kind, label, tone, detail, action })
 
+/** The pull's (or a repository build's) own failure, from the stored package
+ *  document — the reason the card shows when discovery never ran. */
+function pullError(pkg: unknown): string | null {
+  const err = (pkg as { pull?: { error?: unknown } } | null)?.pull?.error
+  return typeof err === 'string' && err ? err : null
+}
+
 /** The verdict, most blocking first: lifecycle, then the auth it cannot do
  *  without, then what the last discovery found, then the good news. */
 export function serverStatus(s: StatusInput): ServerStatus {
@@ -79,8 +91,20 @@ export function serverStatus(s: StatusInput): ServerStatus {
   // The admin left it on, but its app cannot serve: no agent carries it, and
   // the grants wait for the app.
   if (s.appOff) return chip('app-off', 'App is off', 'muted', s.appOff)
+  // An update, rebuild or roll back the api is running: the server is about
+  // to change under the card, and the phase says how far along it is.
+  const run = s.upkeep?.run
+  if (runActive(run)) return chip('updating', runLabel(run), 'muted', runDetail(run))
   if (s.pkgStatus === 'pulling') return chip('pulling', 'Starting', 'muted')
-  if (s.pkgStatus === 'error') return chip('image-failed', 'Could not start', 'danger', s.probe?.detail ?? null)
+  // A repository install's image, building on this instance from source:
+  // minutes rather than a pull's seconds, and the api discovers the tools
+  // when it is done.
+  if (s.pkgStatus === 'building') {
+    return chip('building', 'Building', 'muted', 'Building the image from the repository on this instance. Tools appear when it is done.')
+  }
+  // The build's or pull's own failure first: a discovery verdict from before
+  // it failed ("3 tool(s)") says nothing about why the image is missing.
+  if (s.pkgStatus === 'error') return chip('image-failed', 'Could not start', 'danger', pullError(s.package) ?? s.probe?.detail ?? null)
   const internal = s.builtin || !!s.appSlug
   if (s.oauthEnabled && s.authMode === 'org' && !s.orgConnected) {
     // Connected once, refused since. The word and the colour are the ones a

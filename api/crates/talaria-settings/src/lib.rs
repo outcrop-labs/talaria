@@ -41,9 +41,13 @@ pub async fn try_get_setting(
 // that go around `set_setting` (approvals, gaps, and secret_health's
 // setting-leaf clear write raw UPDATEs), and a key one of those touches
 // must NEVER read through this window — a blanket caching of `get_setting`
-// would serve those keys stale. secret_health's leaf clear can in principle
-// name any key; for the opted-in keys that door is the one residual writer,
-// and the TTL is its bound.
+// would serve those keys stale. The writers that DO serve an opted-in key:
+// `set_setting`, `set_setting_if_changed` and `update_setting_locked`, which
+// drop the key themselves; secret_health's leaf clear, which can name any key
+// and drops it through `forget_hot`; and secret rotation's re-seal, which
+// drops nothing and needs nothing dropped — it rewrites a ciphertext to
+// another ciphertext of the same plaintext, and the old one still opens for
+// the 15s the window can serve it.
 
 const HOT_TTL: Duration = Duration::from_secs(15);
 
@@ -99,6 +103,82 @@ pub async fn set_setting(
     // is this function (the law above), so one drop covers them all.
     hot_cache().lock().expect("hot settings cache").remove(key);
     Ok(())
+}
+
+/// Drop one key's serve window, for a writer that goes around the functions
+/// here (secret_health's leaf clear): the next hot read goes to the row.
+pub fn forget_hot(key: &str) {
+    hot_cache().lock().expect("hot settings cache").remove(key);
+}
+
+/// WHY AN UPDATE THAT FAILED, kept apart: the fold refusing (its own sentence,
+/// for the caller to answer with) is not the database failing.
+#[derive(Debug)]
+pub enum UpdateError {
+    /// The fold said no; nothing was written.
+    Refused(String),
+    Db(sqlx::Error),
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UpdateError::Refused(why) => f.write_str(why),
+            UpdateError::Db(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<sqlx::Error> for UpdateError {
+    fn from(e: sqlx::Error) -> Self {
+        UpdateError::Db(e)
+    }
+}
+
+/// READ, FOLD AND WRITE ONE SETTING UNDER ITS ROW LOCK, so two edits made at
+/// once (two tabs, a route and a background task) cannot each read the same
+/// row and the second write lose the first. The row is created from `default`
+/// when absent, locked `for update`, handed to `fold`, and written back with
+/// whatever the fold left in it — all in one transaction. A fold that answers
+/// `Err` writes nothing and its sentence comes back as `Refused`. The key's
+/// hot window is dropped after the commit, like every writer here.
+///
+/// The pattern secret rotation already uses for the rows it re-seals; this is
+/// the same thing for a caller that is not rotating.
+pub async fn update_setting_locked<T>(
+    pg: &PgPool,
+    key: &str,
+    default: serde_json::Value,
+    fold: impl FnOnce(&mut serde_json::Value) -> Result<T, String>,
+) -> Result<T, UpdateError> {
+    let mut tx = pg.begin().await?;
+    sqlx::query(
+        "insert into app_settings (key, value) values ($1, $2) on conflict (key) do nothing",
+    )
+    .bind(key)
+    .bind(&default)
+    .execute(tx.as_mut())
+    .await?;
+    let mut value: serde_json::Value =
+        sqlx::query_scalar("select value from app_settings where key = $1 for update")
+            .bind(key)
+            .fetch_one(tx.as_mut())
+            .await?;
+    let out = match fold(&mut value) {
+        Ok(out) => out,
+        Err(why) => {
+            // Dropping the transaction rolls the default's insert back too.
+            return Err(UpdateError::Refused(why));
+        }
+    };
+    sqlx::query("update app_settings set value = $2, updated_at = now() where key = $1")
+        .bind(key)
+        .bind(&value)
+        .execute(tx.as_mut())
+        .await?;
+    tx.commit().await?;
+    forget_hot(key);
+    Ok(out)
 }
 
 /// [`set_setting`] for a writer that saves the same value over and over (a

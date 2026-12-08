@@ -7,7 +7,7 @@
 > The **Returns** column is the first success-shaped `json!({…})` literal and is heuristic —
 > `…` means the shape is not a literal in source.
 
-17 routes.
+23 routes.
 
 | Route | Method | Auth |
 | :--- | :--- | :--- |
@@ -24,6 +24,7 @@
 | [`/api/mcp/library/featured`](#apimcplibraryfeatured) | GET | `admin` |
 | [`/api/mcp/library/featured`](#apimcplibraryfeatured) | PUT | `admin` |
 | [`/api/mcp/library/liveness`](#apimcplibraryliveness) | POST | `admin` |
+| [`/api/mcp/library/repo`](#apimcplibraryrepo) | POST | `admin` |
 | [`/api/mcp/library/sync`](#apimcplibrarysync) | POST | `session` + `perm:agents.manage` |
 | [`/api/mcp/oauth/callback`](#apimcpoauthcallback) | GET | `session` + `perm:agents.manage` |
 | [`/api/mcp/oauth/start`](#apimcpoauthstart) | GET | `session` + `perm:agents.manage` |
@@ -32,6 +33,11 @@
 | [`/api/mcp/servers/{id}`](#apimcpserversid) | PUT | `session` + `perm:agents.manage` |
 | [`/api/mcp/servers/{id}`](#apimcpserversid) | DELETE | `session` + `perm:agents.manage` |
 | [`/api/mcp/servers/{id}/oauth`](#apimcpserversidoauth) | DELETE | `admin` |
+| [`/api/mcp/servers/{id}/rebuild`](#apimcpserversidrebuild) | POST | `admin` |
+| [`/api/mcp/servers/{id}/rollback`](#apimcpserversidrollback) | POST | `admin` |
+| [`/api/mcp/servers/{id}/update`](#apimcpserversidupdate) | POST | `admin` |
+| [`/api/mcp/servers/{id}/update/check`](#apimcpserversidupdatecheck) | POST | `admin` |
+| [`/api/mcp/servers/{id}/update/preview`](#apimcpserversidupdatepreview) | POST | `admin` |
 | [`/api/mcp/test`](#apimcptest) | POST | `admin` |
 
 ## `/api/mcp`
@@ -177,6 +183,27 @@ Source: [`api/crates/talaria-routes-fleet/src/mcp/mcp_library.rs`](../../api/cra
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | POST | `admin` | — | `{ok, running, catalog}` | 200 | — |
 
+## `/api/mcp/library/repo`
+
+Source: [`api/crates/talaria-routes-fleet/src/mcp/mcp_library_repo.rs`](../../api/crates/talaria-routes-fleet/src/mcp/mcp_library_repo.rs)
+
+> /api/mcp/library/repo.
+> POST → admin: read a repository link and answer the shelf entry that
+> installs it (`talaria_mcp_source`). `url` is a repository (or a folder in
+> one — `…/tree/<ref>/<folder>`), as a browser, a README or `owner/repo`
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| POST | `admin` | [body](#post-apimcplibraryrepo-body) | `{repo, entry, alternatives, installed}` | 200, 400 | audit |
+
+### POST `/api/mcp/library/repo` body
+
+| field | schema | notes |
+| :--- | :--- | :--- |
+| `url` | `string trimmed(1, 500)` |  |
+| `ref` | `string?(200)` |  |
+
 ## `/api/mcp/library/sync`
 
 Source: [`api/crates/talaria-routes-fleet/src/mcp/mcp_library.rs`](../../api/crates/talaria-routes-fleet/src/mcp/mcp_library.rs)
@@ -253,13 +280,13 @@ Source: [`api/crates/talaria-routes-fleet/src/mcp/mcp_servers_id.rs`](../../api/
 
 > /api/mcp/servers/{id}.
 > One registry server: PUT patches config / credentials (`mergeHeaders`: set
-> keys, null removes, the rest kept) / assignment / user access / team access
-> / tool refresh / OAuth client (`oauthClient` with optional `scopes`) /
+> keys, null removes, the rest kept) / a package's sealed `env` and
+> `argValues` (the same merge) and `autoUpdate` (admin) / assignment / user
 > …
 
 | Method | Auth | Body | Returns | Status | Flags |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| PUT | `session` + `perm:agents.manage` | [body](#put-apimcpserversid-body) | `…` | 200, 400, 404, 502 | audit |
+| PUT | `session` + `perm:agents.manage` | [body](#put-apimcpserversid-body) | `…` | 200, 400, 403, 404, 502 | audit |
 | DELETE | `session` + `perm:agents.manage` | — | `{ok}` | 200, 400, 404 | audit |
 
 ### PUT `/api/mcp/servers/{id}` body
@@ -282,6 +309,9 @@ Source: [`api/crates/talaria-routes-fleet/src/mcp/mcp_servers_id.rs`](../../api/
 | `userAccess` | `user_access` |  |
 | `teamAccess` | `team_access` |  |
 | `oauthClient` | `oauth_client` |  |
+| `env` | `merge_headers` |  |
+| `argValues` | `arg_fills` |  |
+| `autoUpdate` | `bool?` |  |
 
 ## `/api/mcp/servers/{id}/oauth`
 
@@ -296,6 +326,76 @@ Source: [`api/crates/talaria-routes-fleet/src/mcp/mcp_servers_id_oauth.rs`](../.
 | Method | Auth | Body | Returns | Status | Flags |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | DELETE | `admin` | — | `{ok, disconnected}` | 200, 404, 409 | audit |
+
+## `/api/mcp/servers/{id}/rebuild`
+
+Source: [`api/crates/talaria-routes-fleet/src/mcp/mcp_servers_upkeep.rs`](../../api/crates/talaria-routes-fleet/src/mcp/mcp_servers_upkeep.rs)
+
+> /api/mcp/servers/{id}/update, …/update/check, …/update/preview,
+> …/rebuild, …/rollback — keeping an installed package server current
+> (talaria-mcp `upkeep`).
+>
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| POST | `admin` | — | `{upkeep}` | 200, 202, 400, 404, 409 | audit |
+
+## `/api/mcp/servers/{id}/rollback`
+
+Source: [`api/crates/talaria-routes-fleet/src/mcp/mcp_servers_upkeep.rs`](../../api/crates/talaria-routes-fleet/src/mcp/mcp_servers_upkeep.rs)
+
+> /api/mcp/servers/{id}/update, …/update/check, …/update/preview,
+> …/rebuild, …/rollback — keeping an installed package server current
+> (talaria-mcp `upkeep`).
+>
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| POST | `admin` | — | `{upkeep}` | 200, 202, 400, 404, 409 | audit |
+
+## `/api/mcp/servers/{id}/update`
+
+Source: [`api/crates/talaria-routes-fleet/src/mcp/mcp_servers_upkeep.rs`](../../api/crates/talaria-routes-fleet/src/mcp/mcp_servers_upkeep.rs)
+
+> /api/mcp/servers/{id}/update, …/update/check, …/update/preview,
+> …/rebuild, …/rollback — keeping an installed package server current
+> (talaria-mcp `upkeep`).
+>
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| POST | `admin` | — | `{upkeep}` | 200, 202, 400, 404, 409 | audit |
+
+## `/api/mcp/servers/{id}/update/check`
+
+Source: [`api/crates/talaria-routes-fleet/src/mcp/mcp_servers_upkeep.rs`](../../api/crates/talaria-routes-fleet/src/mcp/mcp_servers_upkeep.rs)
+
+> /api/mcp/servers/{id}/update, …/update/check, …/update/preview,
+> …/rebuild, …/rollback — keeping an installed package server current
+> (talaria-mcp `upkeep`).
+>
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| POST | `admin` | — | `{upkeep}` | 200, 400, 404 | — |
+
+## `/api/mcp/servers/{id}/update/preview`
+
+Source: [`api/crates/talaria-routes-fleet/src/mcp/mcp_servers_upkeep.rs`](../../api/crates/talaria-routes-fleet/src/mcp/mcp_servers_upkeep.rs)
+
+> /api/mcp/servers/{id}/update, …/update/check, …/update/preview,
+> …/rebuild, …/rollback — keeping an installed package server current
+> (talaria-mcp `upkeep`).
+>
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| POST | `admin` | — | `…` | 200, 400, 404 | — |
 
 ## `/api/mcp/test`
 

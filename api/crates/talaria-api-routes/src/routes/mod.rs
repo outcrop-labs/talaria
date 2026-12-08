@@ -1291,16 +1291,47 @@ pub fn router(state: AppState) -> Router {
                 .put(talaria_routes_admin::admin::admin_model_roles::put)
                 .fallback(|| async { method_not_allowed("GET, PUT") }),
         )
-        // The decision-model port's one config row: the provider catalog with
-        // its capability sheet, the sealed key, and the Test button that puts
-        // one real question through whatever is configured. `off` by default,
-        // so an instance that never visits this panel is unaffected.
+        // The decision-model port's one config row: the presets hosts are
+        // made from, the hosts, the pick and the census of where it decides.
+        // Off by default, so an instance that never visits Models › Decision
+        // models is unaffected.
         .route(
             "/api/admin/decide",
             get(talaria_routes_admin::admin::admin_decide::get)
                 .put(talaria_routes_admin::admin::admin_decide::put)
                 .post(talaria_routes_admin::admin::admin_decide::post)
                 .fallback(|| async { method_not_allowed("GET, POST, PUT") }),
+        )
+        // The hosts the decision model is picked from: each made from a
+        // preset, each with its own sealed or borrowed key, a live catalog,
+        // and a Test the server owns.
+        .route(
+            "/api/admin/decide/hosts",
+            post(talaria_routes_admin::admin::admin_decide_hosts::post)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
+        .route(
+            "/api/admin/decide/hosts/{id}",
+            put(talaria_routes_admin::admin::admin_decide_hosts_id::put)
+                .delete(talaria_routes_admin::admin::admin_decide_hosts_id::delete)
+                .fallback(|| async { method_not_allowed("DELETE, PUT") }),
+        )
+        .route(
+            "/api/admin/decide/hosts/{id}/models",
+            get(talaria_routes_admin::admin::admin_decide_hosts_id_models::get)
+                .fallback(|| async { method_not_allowed("GET") }),
+        )
+        .route(
+            "/api/admin/decide/hosts/{id}/test",
+            post(talaria_routes_admin::admin::admin_decide_hosts_id_test::post)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
+        // Which endpoints on Language models may lend a decision host their
+        // key, by the preset's borrow rule — ids and names, never a key.
+        .route(
+            "/api/admin/decide/lenders",
+            get(talaria_routes_admin::admin::admin_decide_lenders::get)
+                .fallback(|| async { method_not_allowed("GET") }),
         )
         // The retrieval console — the route that kicks the rag-backfill and
         // rag-reindex runs and reads their projections.
@@ -1310,6 +1341,13 @@ pub fn router(state: AppState) -> Router {
                 .put(talaria_routes_admin::admin::admin_rag::put)
                 .post(talaria_routes_admin::admin::admin_rag::post)
                 .fallback(|| async { method_not_allowed("GET, POST, PUT") }),
+        )
+        // Models › Retrieval models: the reranker and the served embedding
+        // model, read without the vector-store probes the console above makes.
+        .route(
+            "/api/admin/rag/rerank",
+            get(talaria_routes_admin::admin::admin_rag_rerank::get)
+                .fallback(|| async { method_not_allowed("GET") }),
         )
         // The rag family proper: the collection registry (list/create, then
         // one collection's bindings/delete) and the search the MCP
@@ -1504,6 +1542,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/uploads/{id}",
             get(talaria_routes_knowledge::files::uploads_id::get).fallback(|| async { method_not_allowed("GET") }),
+        )
+        .route(
+            "/api/uploads/{id}/text",
+            get(talaria_routes_knowledge::files::uploads_id_text::get)
+                .fallback(|| async { method_not_allowed("GET") }),
         )
         .route(
             "/api/rag/collections/{id}",
@@ -1835,6 +1878,33 @@ pub fn router(state: AppState) -> Router {
             delete(talaria_routes_fleet::mcp::mcp_servers_id_oauth::delete)
                 .fallback(|| async { method_not_allowed("DELETE") }),
         )
+        // A package server's upkeep (admin): check for a newer release,
+        // preview an update, and the runs — update, rebuild, roll back.
+        .route(
+            "/api/mcp/servers/{id}/update",
+            post(talaria_routes_fleet::mcp::mcp_servers_upkeep::update)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
+        .route(
+            "/api/mcp/servers/{id}/update/check",
+            post(talaria_routes_fleet::mcp::mcp_servers_upkeep::check)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
+        .route(
+            "/api/mcp/servers/{id}/update/preview",
+            post(talaria_routes_fleet::mcp::mcp_servers_upkeep::preview)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
+        .route(
+            "/api/mcp/servers/{id}/rebuild",
+            post(talaria_routes_fleet::mcp::mcp_servers_upkeep::rebuild)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
+        .route(
+            "/api/mcp/servers/{id}/rollback",
+            post(talaria_routes_fleet::mcp::mcp_servers_upkeep::rollback)
+                .fallback(|| async { method_not_allowed("POST") }),
+        )
         .route(
             "/api/me/mcp",
             get(talaria_routes_integrations::account::me_mcp::get)
@@ -1858,6 +1928,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/mcp/library/liveness",
             post(talaria_routes_fleet::mcp::mcp_library::liveness).fallback(|| async { method_not_allowed("POST") }),
+        )
+        .route(
+            "/api/mcp/library/repo",
+            post(talaria_routes_fleet::mcp::mcp_library_repo::post).fallback(|| async { method_not_allowed("POST") }),
         )
         .route(
             "/api/mcp/library/featured",

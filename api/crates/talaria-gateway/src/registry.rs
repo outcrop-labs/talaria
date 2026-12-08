@@ -201,19 +201,26 @@ pub async fn list_endpoints_wire(pg: &PgPool) -> Result<Vec<serde_json::Value>, 
         Option<String>,
         Option<f64>,
         Option<f64>,
+        Option<String>,
+        Option<String>,
     );
+    // A catalog hit records how it matched (`match_kind`: null or 'exact' for
+    // the model's own id, 'alias' / 'segment' for a stripped one) and what it
+    // matched. The priced view ranks a manual rate between the two, so the
+    // provider dialog needs both to say which one prices a model's calls.
     let prices: Vec<PriceRow> = sqlx::query_as(
         "select endpoint_id::text, model, variant, price_in_per_mtok::float8, \
              price_out_per_mtok::float8, source, \
              to_char(fetched_at at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'), \
-             price_cache_write_per_mtok::float8, price_cache_read_per_mtok::float8 \
+             price_cache_write_per_mtok::float8, price_cache_read_per_mtok::float8, \
+             matched_id, match_kind \
              from provider_prices",
     )
     .fetch_all(pg)
     .await?;
     // An admin's pricing decisions, keyed by the ledger's endpoint TEXT —
-    // shown on the endpoint they name, read-only here (the cost page's
-    // unpriced panel is where they are set).
+    // listed on the endpoint they name, whose dialog on Models › Language
+    // models sets them (PUT/DELETE /api/cost/prices; this read only lists).
     type OverrideRow = (
         String,
         String,
@@ -264,6 +271,8 @@ pub async fn list_endpoints_wire(pg: &PgPool) -> Result<Vec<serde_json::Value>, 
                             "cacheRead": p.8,
                             "source": p.5,
                             "fetchedAt": p.6,
+                            "matchedId": p.9,
+                            "matchKind": p.10,
                         })
                     })
                     .collect();
@@ -313,7 +322,8 @@ pub struct EndpointPatch {
     pub model_efforts: Option<serde_json::Value>,
     pub request_defaults: Option<serde_json::Value>,
     /// Raw provider API key: a non-empty string seals + stores it; '' or null
-    /// clears it; None (absent) leaves the stored key untouched. Never
+    /// clears it and stamps the removal (`key_removed_at`), so no env key is
+    /// sealed back in; None (absent) leaves the stored key untouched. Never
     /// round-tripped to clients.
     pub api_key: Option<String>,
 }
@@ -329,16 +339,24 @@ pub async fn update_endpoint(
 ) -> Result<(), sqlx::Error> {
     if let Some(api_key) = &patch.api_key {
         // '' and null both clear; anything else seals the trimmed value.
-        let cipher = if api_key.trim().is_empty() {
+        let removed = api_key.trim().is_empty();
+        let cipher = if removed {
             None
         } else {
             sb.seal(api_key.trim()).ok()
         };
+        // A clear is an admin removing the key on purpose, so it is stamped:
+        // `migrate_env_keys_to_cipher` skips a stamped row instead of sealing
+        // the env key back into it on the next list read. A saved key lifts
+        // the stamp.
         sqlx::query(
-            "update llm_endpoints set api_key_cipher = $2, updated_at = now() where id = $1::uuid",
+            "update llm_endpoints set api_key_cipher = $2, \
+             key_removed_at = case when $3 then now() end, \
+             updated_at = now() where id = $1::uuid",
         )
         .bind(id)
         .bind(cipher)
+        .bind(removed)
         .execute(pg)
         .await?;
         crate::provider::invalidate_endpoint_key(Some(id));
@@ -608,5 +626,76 @@ mod tests {
         for (cursor, len, want) in [(0usize, 3usize, 0usize), (1, 3, 1), (3, 3, 0), (7, 3, 1)] {
             assert_eq!(cursor % len, want);
         }
+    }
+}
+
+// The endpoints list against a migrated database — `#[ignore]`d, run by CI's
+// live job (`cargo test -p talaria-gateway --lib -- --ignored registry::live_db`).
+#[cfg(test)]
+mod live_db {
+    use super::*;
+
+    async fn pg() -> PgPool {
+        let url = std::env::var("DATABASE_URL")
+            .expect("set DATABASE_URL (source ui/.env) to run the ignored live tests");
+        PgPool::connect(&url).await.expect("connect")
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a migrated Postgres (DATABASE_URL)"]
+    async fn published_prices_say_how_their_catalog_entry_matched() {
+        let pg = pg().await;
+        let name = format!("registry-live-{}", uuid::Uuid::new_v4());
+        let (id,): (String,) = sqlx::query_as(
+            "insert into llm_endpoints (name, provider, class, models) \
+             values ($1, 'openai', 'cloud', '[\"gpt-4o\"]'::jsonb) returning id::text",
+        )
+        .bind(&name)
+        .fetch_one(&pg)
+        .await
+        .expect("endpoint");
+        // The model's own id, as a provider's listing records it (no match
+        // kind), and a snapshot priced through its alias, as the oracle's
+        // catalog lookup records it.
+        sqlx::query(
+            "insert into provider_prices (endpoint_id, provider, model, variant, \
+               price_in_per_mtok, price_out_per_mtok, source, matched_id, match_kind) \
+             values ($1::uuid, 'openai', 'gpt-4o', '', 2.5, 10, 'openai', null, null), \
+                    ($1::uuid, 'openai', 'gpt-4o-2024-11-20', '', 2.5, 10, 'openrouter.catalog', \
+                     'openai/gpt-4o', 'alias')",
+        )
+        .bind(&id)
+        .execute(&pg)
+        .await
+        .expect("published prices");
+        let listed = list_endpoints_wire(&pg).await.expect("the list");
+        sqlx::query("delete from llm_endpoints where id = $1::uuid")
+            .bind(&id)
+            .execute(&pg)
+            .await
+            .unwrap();
+        let ep = listed
+            .iter()
+            .find(|e| e["name"] == name.as_str())
+            .expect("the endpoint is listed");
+        let price = |model: &str| {
+            ep["providerPrices"]
+                .as_array()
+                .expect("providerPrices")
+                .iter()
+                .find(|p| p["model"] == model)
+                .cloned()
+                .unwrap_or_else(|| panic!("{model} is listed"))
+        };
+        let exact = price("gpt-4o");
+        assert_eq!(
+            (&exact["matchKind"], &exact["matchedId"]),
+            (&serde_json::Value::Null, &serde_json::Value::Null)
+        );
+        let fuzzy = price("gpt-4o-2024-11-20");
+        assert_eq!(
+            (fuzzy["matchKind"].as_str(), fuzzy["matchedId"].as_str()),
+            (Some("alias"), Some("openai/gpt-4o"))
+        );
     }
 }

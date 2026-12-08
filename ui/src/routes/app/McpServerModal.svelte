@@ -19,6 +19,7 @@
   import { useUsers } from '@/lib/users'
   import McpAccessRow from './McpAccessRow.svelte'
   import McpAddPickerButton from './McpAddPickerButton.svelte'
+  import McpUpkeepRows from './McpUpkeepRows.svelte'
   import {
     ALL_TOOLS,
     NO_ACCESS,
@@ -45,9 +46,15 @@
     onClose,
     onRemove,
     fix,
+    onUpdate,
+    onConfigure,
   }: {
     server: McpServerRow
     onClose: () => void
+    /** Package servers: open the update dialog / the settings dialog (the
+     *  row closes this one first). */
+    onUpdate?: () => void
+    onConfigure?: () => void
     /** What the server's state asks of a person, under its own name ("Set
      *  credentials"). The row shows no button for it, so it is offered here. */
     fix?: { name: string; title?: string; run: () => void }
@@ -138,6 +145,9 @@
       {#if domain}
         <dt class={quiet}>Address</dt>
         <dd class={cn(fact, 'truncate font-mono text-xs text-muted')}>{domain}</dd>
+      {/if}
+      {#if s.package && s.upkeep && onUpdate && onConfigure}
+        <McpUpkeepRows server={s} admin={session.data?.role === 'admin'} {onUpdate} {onConfigure} />
       {/if}
       {#if probed && s.enabled}
         <dt class={quiet}>Last check</dt>

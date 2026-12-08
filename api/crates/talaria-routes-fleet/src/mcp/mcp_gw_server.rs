@@ -1312,14 +1312,20 @@ pub async fn post(
         .and_then(talaria_api_facades::mcp::pkg::PkgSpec::of)
     {
         if spec.transport == "http" {
-            let url =
-                match talaria_api_facades::mcp::pkg::ensure_http(&sb, &eff.server, &spec).await {
-                    Ok(u) => u,
-                    Err(e) => {
-                        note(&call, Outcome::UpstreamError, 502, Some(&e));
-                        return Ok(house_error(StatusCode::BAD_GATEWAY, &e));
-                    }
-                };
+            let url = match talaria_api_facades::mcp::pkg::ensure_http(
+                &state.pg,
+                &sb,
+                &eff.server,
+                &spec,
+            )
+            .await
+            {
+                Ok(u) => u,
+                Err(e) => {
+                    note(&call, Outcome::UpstreamError, 502, Some(&e));
+                    return Ok(house_error(StatusCode::BAD_GATEWAY, &e));
+                }
+            };
             eff.server = talaria_api_facades::mcp::registry::McpServer {
                 url,
                 ..eff.server.clone()
@@ -1805,11 +1811,17 @@ pub async fn get(
         .and_then(talaria_api_facades::mcp::pkg::PkgSpec::of)
     {
         if spec.transport == "http" {
-            let url =
-                match talaria_api_facades::mcp::pkg::ensure_http(&sb, &eff.server, &spec).await {
-                    Ok(u) => u,
-                    Err(e) => return Ok(house_error(StatusCode::BAD_GATEWAY, &e)),
-                };
+            let url = match talaria_api_facades::mcp::pkg::ensure_http(
+                &state.pg,
+                &sb,
+                &eff.server,
+                &spec,
+            )
+            .await
+            {
+                Ok(u) => u,
+                Err(e) => return Ok(house_error(StatusCode::BAD_GATEWAY, &e)),
+            };
             eff.server = talaria_api_facades::mcp::registry::McpServer {
                 url,
                 ..eff.server.clone()

@@ -1,0 +1,26 @@
+{
+    "model": "openai/gpt-6-luna-decisions",
+    "input": "The package arrived with a broken screen. I want my money back.",
+    "questions": [
+      {
+        "type": "predicate",
+        "name": "damaged",
+        "instructions": "Does the customer report a damaged item?"
+      },
+      {
+        "type": "choice",
+        "name": "queue",
+        "instructions": "Which team should handle this ticket?",
+        "choices": [
+          { "value": "billing", "description": "Refunds and payments" },
+          { "value": "shipping", "description": "Delivery and damaged items" }
+        ]
+      },
+      {
+        "type": "score",
+        "name": "urgency",
+        "instructions": "How urgent is this ticket?",
+        "levels": [{ "label": "low" }, { "label": "medium" }, { "label": "high" }]
+      }
+    ]
+  }

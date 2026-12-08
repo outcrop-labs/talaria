@@ -7,7 +7,7 @@
 > The **Returns** column is the first success-shaped `json!({…})` literal and is heuristic —
 > `…` means the shape is not a literal in source.
 
-19 routes.
+20 routes.
 
 | Route | Method | Auth |
 | :--- | :--- | :--- |
@@ -38,6 +38,7 @@
 | [`/api/artifacts/public/{slug}/download`](#apiartifactspublicslugdownload) | GET | `public` |
 | [`/api/uploads`](#apiuploads) | POST | `session` + `perm:files.upload` |
 | [`/api/uploads/{id}`](#apiuploadsid) | GET | `dual` |
+| [`/api/uploads/{id}/text`](#apiuploadsidtext) | GET | `dual` |
 
 ## `/api/agent-media/{model}`
 
@@ -388,4 +389,18 @@ Source: [`api/crates/talaria-routes-knowledge/src/files/uploads_id.rs`](../../ap
 | Method | Auth | Body | Returns | Status | Flags |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | GET | `dual` | — | `…` | — | — |
+
+## `/api/uploads/{id}/text`
+
+Source: [`api/crates/talaria-routes-knowledge/src/files/uploads_id_text.rs`](../../api/crates/talaria-routes-knowledge/src/files/uploads_id_text.rs)
+
+> /api/uploads/{id}/text.
+> GET ?offset= → one page of an attachment's text: a text file decoded, an
+> Office file's extracted words. The read behind a clipped preview — a chat
+> turn inlines only a file's opening, and its marker sends the agent here
+> …
+
+| Method | Auth | Body | Returns | Status | Flags |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| GET | `dual` | — | `…` | 200, 400, 415, 422 | — |
 

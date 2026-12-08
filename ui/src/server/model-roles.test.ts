@@ -98,7 +98,7 @@ describe('roleModelGaps', () => {
     serves('tiny', ['pl-main'])
     for (const cap of ['search', 'tools', 'code', 'vision'] as Capability[]) await knows('pl-main', 'tiny', cap, false)
     expect(await roleModelGaps('utility', 'tiny')).toEqual([])
-    expect(await roleModelGaps('embedding', 'tiny')).toEqual([])
+    expect(await roleModelGaps('image-generation', 'tiny')).toEqual([])
   })
 
   it('reports every missing capability a role asked for', async () => {

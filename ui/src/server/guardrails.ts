@@ -793,8 +793,10 @@ const STRUCTURAL: StructuralRule[] = RULES.filter((r): r is StructuralRule => !r
 
 const ruleEnabled = (config: GuardConfig, rule: Rule) => config.checks[rule.id] ?? rule.defaultOn
 
-/** Metadata for the admin UI (which rules exist, defaults). */
-export const guardRuleMeta = () => RULES.map((r) => ({ id: r.id, label: r.label, severity: r.severity, defaultOn: r.defaultOn }))
+/** Metadata for the admin UI (which rules exist, defaults, which the decision
+ *  model judges) — the mirror of guard.rs `guard_rule_meta`, which serves it. */
+export const guardRuleMeta = () =>
+  RULES.map((r) => ({ id: r.id, label: r.label, severity: r.severity, defaultOn: r.defaultOn, semantic: r.semantic === true }))
 
 /** The semantic rules `config` has on — for a harness, the config its
  *  `guard.rules` narrowed. What a run hands the api to judge; empty means

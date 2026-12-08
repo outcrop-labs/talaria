@@ -1,6 +1,8 @@
 // /api/mcp/servers/{id}.
 // One registry server: PUT patches config / credentials (`mergeHeaders`: set
-// keys, null removes, the rest kept) / assignment / user access / team access
+// keys, null removes, the rest kept) / a package's sealed `env` and
+// `argValues` (the same merge) and `autoUpdate` (admin) / assignment / user
+// access / team access
 // / tool refresh / OAuth client (`oauthClient` with optional `scopes`) /
 // `redetectAuth` (re-run OAuth discovery against the live server) in one
 // idempotent surface; DELETE unregisters (assignments, user access, and
@@ -151,6 +153,62 @@ pub async fn put(
                 target_label: Some(&server.name),
                 before: None,
                 after: None,
+            },
+        )
+        .await;
+    }
+
+    // A package server's sealed env and run-argument fills, and whether it
+    // updates on its own (talaria-mcp `upkeep::configure`): an admin's, like
+    // the install. A changed credential restarts the server here, and on
+    // every other api at its next call.
+    if patch.env.is_some() || patch.arg_values.is_some() || patch.auto_update.is_some() {
+        if user.role != "admin" {
+            return Ok(house_error(
+                StatusCode::FORBIDDEN,
+                "a package server's credentials and updates are an admin's to change",
+            ));
+        }
+        if !server.is_package() {
+            return Ok(house_error(
+                StatusCode::BAD_REQUEST,
+                "env, argValues and autoUpdate belong to package servers; a hosted server's credentials are its headers",
+            ));
+        }
+        let change = talaria_api_facades::mcp::upkeep::Configure {
+            env: patch.env.clone(),
+            args: patch.arg_values.clone(),
+            auto_update: patch.auto_update,
+        };
+        if let Err(e) =
+            talaria_api_facades::mcp::upkeep::configure(&state.pg, &sb, &server, &change).await
+        {
+            return Ok(house_error(StatusCode::BAD_REQUEST, &e));
+        }
+        // Names and indexes only, never a value — and which way each went.
+        let names = |m: &Option<Map<String, Value>>, set: bool| -> Vec<Value> {
+            m.iter()
+                .flatten()
+                .filter(|(_, v)| v.is_string() == set)
+                .map(|(k, _)| Value::String(k.clone()))
+                .collect()
+        };
+        log_audit(
+            &state.pg,
+            AuditEntry {
+                actor: &actor,
+                action: "mcp.package_configure",
+                target_type: "mcp-server",
+                target_id: Some(&server.id),
+                target_label: Some(&server.name),
+                before: None,
+                after: Some(json!({
+                    "envSet": names(&patch.env, true),
+                    "envRemoved": names(&patch.env, false),
+                    "argsSet": names(&patch.arg_values, true),
+                    "argsRemoved": names(&patch.arg_values, false),
+                    "autoUpdate": patch.auto_update,
+                })),
             },
         )
         .await;
@@ -581,6 +639,12 @@ struct Patch {
     user_access: Option<UserAccessPatch>,
     team_access: Option<TeamAccessPatch>,
     oauth_client: Option<OauthClientPatch>,
+    /// A package server's env: a string sets the name, null removes it.
+    env: Option<Map<String, Value>>,
+    /// A package server's run-argument fills by declaration index, the
+    /// same way.
+    arg_values: Option<Map<String, Value>>,
+    auto_update: Option<bool>,
 }
 
 /// `z.record(z.string(), z.string().max(2000)).optional()`.
@@ -787,6 +851,9 @@ fn parse_patch(obj: &Map<String, Value>) -> Result<Patch, String> {
     let user_access = user_access_member(obj, "userAccess")?;
     let team_access = team_access_member(obj, "teamAccess")?;
     let oauth_client = oauth_client_member(obj, "oauthClient")?;
+    let env = merge_headers_member(obj, "env")?;
+    let arg_values = arg_fills_member(obj, "argValues")?;
+    let auto_update = optional_boolean_member(obj, "autoUpdate")?;
     Ok(Patch {
         label,
         description,
@@ -804,7 +871,38 @@ fn parse_patch(obj: &Map<String, Value>) -> Result<Patch, String> {
         user_access,
         team_access,
         oauth_client,
+        env,
+        arg_values,
+        auto_update,
     })
+}
+
+/// `z.record(z.string().regex(/^\d+$/), z.string().max(2000).nullable())` —
+/// run-argument fills by declaration index: a string sets, null removes.
+fn arg_fills_member(
+    obj: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<Map<String, Value>>, String> {
+    let Some(v) = obj.get(key) else {
+        return Ok(None);
+    };
+    let Value::Object(m) = v else {
+        return Err(talaria_body::record_msg(zod_type_name(v)));
+    };
+    if m.len() > 32 {
+        return Err("Too big: expected record to have <=32 entries".into());
+    }
+    for (k, v) in m {
+        k.parse::<usize>()
+            .map_err(|_| "Invalid input: expected a numeric run-arg index".to_string())?;
+        match v {
+            Value::Null => {}
+            Value::String(s) if talaria_body::utf16_len(s) <= 2000 => {}
+            Value::String(_) => return Err(talaria_body::too_big_msg(2000)),
+            other => return Err(string_msg(zod_type_name(other))),
+        }
+    }
+    Ok(Some(m.clone()))
 }
 
 /// `z.string().min(1).max(200).optional()` — the unassign member.
