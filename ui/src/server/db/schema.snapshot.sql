@@ -1093,7 +1093,8 @@ CREATE TABLE public.llm_endpoints (
     api_key_cipher text,
     model_efforts jsonb DEFAULT '{}'::jsonb NOT NULL,
     anthropic_base text,
-    archived_prices jsonb
+    archived_prices jsonb,
+    key_removed_at timestamp with time zone
 );
 CREATE TABLE public.mcp_library_entries (
     registry_name text NOT NULL,
@@ -1802,7 +1803,8 @@ CREATE TABLE public.usage_events (
     cost_variant text,
     cost_fetched_at timestamp with time zone,
     generation_id text,
-    affinity_key text
+    affinity_key text,
+    latency_ms integer
 );
 CREATE TABLE public.user_agent_access (
     user_id uuid NOT NULL,

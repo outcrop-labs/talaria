@@ -1,8 +1,9 @@
 // Model Roles — which model handles each CLASS of activity. Customers tailor
 // their stack in depth: the search model behind research, the utility model
 // behind background chores (catalog blurbs, chat distills), the image reader
-// behind agents that cannot see, and — as those surfaces land — image
-// generation, embeddings, and reranking.
+// behind agents that cannot see, and — as that surface lands — image
+// generation. Embeddings and reranking are not roles: they are not gateway
+// chat models, and Models › Retrieval models shows and sets them.
 //
 // Resolution contract: an assignment only wins while it still ROUTES on the
 // gateway; otherwise callers fall back to their own heuristics (env default →
@@ -34,8 +35,6 @@ export type ModelRole =
   | 'code-heavy'
   | 'vision'
   | 'image-generation'
-  | 'embedding'
-  | 'reranker'
 
 export const MODEL_ROLES: Array<{
   role: ModelRole
@@ -131,22 +130,6 @@ export const MODEL_ROLES: Array<{
     // has no member for image OUTPUT (`vision` is image understanding, the
     // opposite direction), and borrowing it would warn about the wrong thing on
     // every assignment. Fill this in when the union gains the member.
-    requires: [],
-  },
-  {
-    role: 'embedding',
-    label: 'Embeddings',
-    hint: 'RAG embeddings run NATIVE on the self-hosted TEI service (TALARIA_EMBED_MODEL in compose; swap = reindex). This slot takes over if gateway-served embedding models ever land.',
-    wired: false,
-    // Same honesty: embedding and reranking are not chat capabilities and the
-    // union does not describe them. Today both run outside the gateway anyway.
-    requires: [],
-  },
-  {
-    role: 'reranker',
-    label: 'Reranker',
-    hint: 'Rerank providers (self-hosted TEI, Voyage, Together, NVIDIA, Pinecone, ) are configured in Admin → Retrieval: provider APIs, not gateway models.',
-    wired: false,
     requires: [],
   },
 ]

@@ -247,6 +247,20 @@ export function useBoardMembers(boardId: MaybeGetter<string | null>) {
   })
 }
 
+/** Everyone who can see the board — its direct members and the owning team's
+ *  (`?audience=1`): who a ticket @mention reaches, so who its pickers offer.
+ *  Keyed under 'board-members', so a share or unshare refreshes it too. */
+export function useBoardAudience(boardId: MaybeGetter<string | null>) {
+  return createQuery(() => {
+    const id = resolve(boardId)
+    return {
+      queryKey: ['board-members', id, 'audience'],
+      enabled: !!id,
+      queryFn: (): Promise<BoardMember[]> => getList<BoardMember>(`/api/boards/${id}/members?audience=1`, 'members'),
+    }
+  })
+}
+
 export interface TaskUsage {
   promptTokens: number
   completionTokens: number

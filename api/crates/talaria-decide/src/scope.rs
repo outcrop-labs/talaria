@@ -38,27 +38,30 @@
 use talaria_retrieval_http::HttpFetch;
 use talaria_state::AppState;
 
-use crate::{Ask, Judgment, Question, ask_one, sites};
+use crate::{Ask, Judgment, Measured, Question, measure_one, sites};
 
 /// The census id this site records under.
 pub const SITE: &str = "research-scope";
 
 /// Judge whether an ask can be researched as typed.
 ///
-/// Answers the judgment rather than a boolean, because the caller records it
-/// against its own answer and the comparison is the whole point today.
+/// Answers the measurement rather than a boolean, because the caller records
+/// it against its own answer and the comparison is the whole point today —
+/// and `NotAsked` (an empty ask, or the port off) is what tells the caller
+/// there is no row to write.
 pub async fn judge_crisp(
     state: &AppState,
     http: &HttpFetch,
     question: &str,
     mode: &str,
-) -> Option<Judgment> {
+) -> Measured<Judgment> {
     if question.trim().is_empty() {
-        return None;
+        return Measured::NotAsked;
     }
-    ask_one(
+    measure_one(
         state,
         http,
+        SITE,
         serde_json::json!({
             "ask": question,
             // MODE-RELATIVE, and this is the field that makes the question
@@ -86,7 +89,9 @@ pub fn baseline_of(crisp: bool) -> String {
 /// both halves ready to record. Separate from `judge_crisp` so a caller that
 /// already holds an `Ask` is not forced to rebuild it.
 pub fn ask_for(question: &str, mode: &str) -> Ask {
-    Ask::new(serde_json::json!({ "ask": question, "depth": mode })).q(
+    Ask::new(serde_json::json!({ "ask": question, "depth": mode }))
+        .site(SITE)
+        .q(
         "crisp",
         Question::noul_meaning(
             "Can the `ask` below be researched as written at the stated `depth`, without someone clarifying it first?",
@@ -129,7 +134,7 @@ pub async fn crisp_override(
     if !sites::gate_of(&state.pg, SITE).await.on {
         return false;
     }
-    let judged = judge_crisp(state, http, question, mode).await;
+    let judged = judge_crisp(state, http, question, mode).await.answer();
     overrides(sites::acted(&state.pg, SITE, judged).await)
 }
 

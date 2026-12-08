@@ -22,7 +22,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use talaria_api::state::AppState;
 
-use crate::support::{call_json, live_app_state};
+use crate::support::{call_json, live_app_state, migration_holding};
 
 const IN_APP: &str = r#"{"mention":"in_app","dm":"in_app","approval_pending":"in_app","judge_escalation":"in_app","agent_blocked":"in_app","gap_reported":"in_app","work_complete":"in_app","workchain_turn":"in_app","workchain_paused":"in_app","digest":"off"}"#;
 
@@ -956,24 +956,6 @@ async fn the_routes_write_only_the_callers_own_setting() {
     assert_eq!(cleared["boards"]["source"], "builtin");
 }
 
-/// The statement of ui/src/server/db/pg.ts's MIGRATIONS array that holds
-/// `needle`, verbatim: the text every database runs at boot. A statement
-/// carries no backtick (check-invariants.mjs refuses one), so the backticks
-/// either side of the needle are its own.
-fn migration_holding(needle: &str) -> String {
-    const PG_TS: &str = include_str!("../../../ui/src/server/db/pg.ts");
-    let start = PG_TS
-        .find("const MIGRATIONS: string[] = [")
-        .expect("pg.ts has its MIGRATIONS array");
-    let at = start
-        + PG_TS[start..]
-            .find(needle)
-            .unwrap_or_else(|| panic!("no migration holds {needle:?}"));
-    let open = PG_TS[..at].rfind('`').expect("its opening backtick") + 1;
-    let close = at + PG_TS[at..].find('`').expect("its closing backtick");
-    PG_TS[open..close].to_string()
-}
-
 // THE DAILY BOARD DIGEST WAS WITHDRAWN before it reached a release, and a
 // testing build that served it may have stored a digest cadence — on a
 // board's row, or on the default for every board. Held for a digest nothing
@@ -1182,10 +1164,10 @@ async fn a_setting_survives_leaving_and_rejoining() {
 }
 
 // A team's members see its boards with no member row of their own: they can
-// set a board and the board's whole audience includes them. No ticket
-// mention door has them on its roster, so a comment that @mentions one is no
-// reason to leave them out of the comment's fan-out: they hear it on their
-// board row, never nothing.
+// set a board and the board's whole audience includes them. Every ticket
+// mention door reads that audience, so a comment that @mentions one files
+// their mention row, and the comment is not counted on their board row on
+// top of it.
 #[tokio::test]
 #[ignore = "needs a live dev database and redis (ui/.env)"]
 async fn a_team_member_sets_and_obeys_a_board_setting() {
@@ -1248,19 +1230,153 @@ async fn a_team_member_sets_and_obeys_a_board_setting() {
     )
     .await;
     assert!(eventually!(
-        on_board(&state, &dee, &b)
-            .await
-            .first()
-            .is_some_and(|r| r.count == 2)
+        kinds(&on_board(&state, &dee, &b).await) == ["board-activity", "mention"]
     ));
     settle().await;
     let rows = on_board(&state, &dee, &b).await;
     assert_eq!(
         kinds(&rows),
-        ["board-activity"],
-        "no mention row (no door has a team-leg member on its roster), and the comment counted"
+        ["board-activity", "mention"],
+        "the mention lands: the team is on the comment door's roster"
     );
-    assert!(rows[0].body.contains("commented"), "{:?}", rows[0]);
+    assert_eq!(
+        rows[0].count, 1,
+        "the comment is not counted on top of the mention: {:?}",
+        rows[0]
+    );
+}
+
+// A team board's ticket room offers, and tells, the whole team. The board's
+// creator always has a direct row, and the room's roster once joined the two
+// legs so that a direct row hid every team member: the @ menu offered nobody
+// but the creator, and an @mention typed by hand reached no one. The members
+// route keeps its direct rows (who can be unshared) and serves the audience
+// on ?audience=1, which the ticket's own pickers read.
+#[tokio::test]
+#[ignore = "needs a live dev database and redis (ui/.env)"]
+async fn a_team_boards_room_offers_and_tells_the_team() {
+    let state = live_app_state().await;
+    let (ada, _, ada_c, _) = mint(&state, "Ada", "admin").await;
+    let (dee, _, dee_c, dee_tok) = mint(&state, "Dee", "member").await;
+    let team: String = sqlx::query_scalar(
+        "insert into teams (name, created_by) values ($1, $2::uuid) returning id::text",
+    )
+    .bind(format!("bn room team {}", &ada[..8]))
+    .bind(&ada)
+    .fetch_one(&state.pg)
+    .await
+    .unwrap();
+    for (user, role) in [(&ada, "owner"), (&dee, "member")] {
+        sqlx::query(
+            "insert into team_members (team_id, user_id, role) values ($1::uuid, $2::uuid, $3)",
+        )
+        .bind(&team)
+        .bind(user)
+        .bind(role)
+        .execute(&state.pg)
+        .await
+        .unwrap();
+    }
+    let b = id_of(
+        &ok(
+            &state,
+            "POST",
+            "/api/boards",
+            &ada_c,
+            json!({ "name": "bn room board", "teamId": team }),
+        )
+        .await,
+        "board",
+    );
+    let ids = |v: &Value, key: &str| -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = v[key]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|m| {
+                (
+                    m["userId"].as_str().unwrap_or_default().to_string(),
+                    m["role"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let mut both = vec![
+        (ada.clone(), "owner".to_string()),
+        (dee.clone(), "editor".to_string()),
+    ];
+    both.sort();
+    let direct = ok(
+        &state,
+        "GET",
+        &format!("/api/boards/{b}/members"),
+        &ada_c,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        ids(&direct, "members"),
+        [(ada.clone(), "owner".to_string())],
+        "the direct rows alone: only they can be unshared"
+    );
+    let audience = ok(
+        &state,
+        "GET",
+        &format!("/api/boards/{b}/members?audience=1"),
+        &dee_c,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        ids(&audience, "members"),
+        both,
+        "the team member, once, as an editor"
+    );
+    let t = ticket(&state, &b, &ada_c, json!({ "title": "Room for the team" })).await;
+    let room = ok(
+        &state,
+        "POST",
+        &format!("/api/tasks/{t}/channel"),
+        &ada_c,
+        Value::Null,
+    )
+    .await["channelId"]
+        .as_str()
+        .expect("a room")
+        .to_string();
+    let detail = ok(
+        &state,
+        "GET",
+        &format!("/api/channels/{room}"),
+        &ada_c,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        ids(&detail, "members"),
+        both,
+        "the room's roster is the board's audience"
+    );
+    ok(
+        &state,
+        "POST",
+        &format!("/api/channels/{room}/messages"),
+        &ada_c,
+        json!({ "content": format!("@{dee_tok} can you take this?") }),
+    )
+    .await;
+    assert!(
+        eventually!(
+            on_board(&state, &dee, &b)
+                .await
+                .iter()
+                .any(|r| r.kind == "mention")
+        ),
+        "the room's @mention reaches the team member: {:?}",
+        kinds(&on_board(&state, &dee, &b).await)
+    );
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]

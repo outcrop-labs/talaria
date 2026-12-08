@@ -77,7 +77,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each models as m (m.llmModel ?? '?')}
+            {#each models as m (`${m.llmModel ?? ''}\u0000${m.endpointClass ?? ''}`)}
               {@const series = SERIES[m.endpointClass ?? 'other']}
               <tr class={table.tr}>
                 <td class={cn(table.td, !m.llmModel && 'text-muted')}>

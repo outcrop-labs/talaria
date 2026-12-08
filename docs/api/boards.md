@@ -236,10 +236,10 @@ Source: [`api/crates/talaria-routes-boards/src/boards/boards_id_labels.rs`](../.
 
 Source: [`api/crates/talaria-routes-boards/src/boards/boards_id_members.rs`](../../api/crates/talaria-routes-boards/src/boards/boards_id_members.rs)
 
-> /api/boards/{id}/members. GET → the member list. POST { email, role } →
-> share; DELETE { userId |
-> email } → unshare. Agents allowed on the board may READ membership (they
-> would mutate it blind otherwise); the writes stay identity-proxied — a
+> /api/boards/{id}/members. GET → the member list: the direct rows (who can
+> be unshared), or with ?audience=1 everyone who can see the board, the owning
+> team's members too — who a ticket @mention reaches. POST { email, role } →
+> share; DELETE { userId | email } → unshare. Agents allowed on the board
 > …
 
 | Method | Auth | Body | Returns | Status | Flags |

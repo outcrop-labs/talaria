@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use talaria_agent_auth::{AgentSubject, agent_caller};
-use talaria_boards::{board_allows_agent, board_role, can_edit, invalid_assignee, list_members};
+use talaria_boards::{board_allows_agent, board_role, can_edit, invalid_assignee, list_audience};
 use talaria_body::{
     NumKind, nullish_datetime_member, nullish_enum_member, nullish_member, optional_boolean_member,
     optional_enum_member, optional_max_string_member, optional_number_member,
@@ -553,11 +553,12 @@ struct AddedMentions {
 }
 
 impl AddedMentions {
-    /// Detached: the people the edit newly @mentions, among the board's
-    /// members, are told — the row about the ticket, from the editor.
+    /// Detached: the people the edit newly @mentions, among everyone who
+    /// can see the board (`list_audience`, both legs), are told — the row
+    /// about the ticket, from the editor.
     fn spawn(self, where_: String) {
         tokio::spawn(async move {
-            let Ok(members) = list_members(&self.notify.pg, &self.board_id).await else {
+            let Ok(members) = list_audience(&self.notify.pg, &self.board_id).await else {
                 return;
             };
             let members: Vec<Mentionee> = members

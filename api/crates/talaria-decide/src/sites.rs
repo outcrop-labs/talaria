@@ -242,7 +242,12 @@ pub const DECIDE_SITES: &[SiteDef] = &[
         primitive: "noul",
         acts: "Files a guard finding with the model's own calibrated probability as its confidence — the field min_confidence has been comparing against developer-typed constants since it shipped. It cannot annotate or redact: the pass runs after the completion has gone back to the caller.",
         default_on: false,
-        switch_lives_at: Some("the per-rule toggles on Guardrails, plus that panel's mode ladder"),
+        // Named by page: the census sits on Models › Decision models, and the
+        // toggles stayed on Agent policy. Each Guardrails row the decision
+        // model judges links back here.
+        switch_lives_at: Some(
+            "the Guardrails rows marked \"Judged by the decision model\" on Agent policy › Oversight, plus that section's mode",
+        ),
         measured_at: Some(
             "guard_findings, grouped by check type on Guardrails - a finding IS the output here, so there is no second answer to compare it against",
         ),
@@ -256,7 +261,12 @@ pub const DECIDE_SITES: &[SiteDef] = &[
         primitive: "score",
         acts: "Reorders retrieval candidates by judged relevance to the query, as the ninth provider in the rerank registry. A failure falls back to vector order and never breaks search. Records one comparison per search: did the reorder change what comes first?",
         default_on: false,
-        switch_lives_at: Some("the reranker provider picker on Retrieval — choose \"decide\""),
+        // Named by page and by the option's own words: the reranker moved to
+        // Models › Retrieval models, and its Provider picker lists this
+        // provider by its label, not its id.
+        switch_lives_at: Some(
+            "the reranker's Provider picker on Models › Retrieval models, set to \"The configured decision model\"",
+        ),
         measured_at: None,
         default_floor: 0.0,
         reads: FLOOR_LEAN,
@@ -413,7 +423,7 @@ pub async fn set_site(
     let def = def_of(site).ok_or_else(|| format!("unknown site \"{site}\""))?;
     if def.switch_lives_at.is_some() {
         return Err(format!(
-            "\"{}\" is switched {} — setting it here would be a second spelling of the same switch.",
+            "\"{}\" is switched from {} — setting it here would be a second spelling of the same switch.",
             def.label,
             def.switch_lives_at.unwrap_or_default()
         ));

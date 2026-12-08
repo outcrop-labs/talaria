@@ -155,6 +155,11 @@ pub fn group(n: i64) -> String {
     out
 }
 
+/// Where an admin sets the budgets: the Models page's Access & limits tab
+/// (`ui/src/routes/app/models.ts`, id `access`), whose LLM budgets section
+/// holds them. A ui test reads this const and holds it to that tab's label.
+pub const BUDGETS_AT: &str = "Models → Access & limits";
+
 /// The sentence a denial carries, pointing its reader at the surface
 /// whoever-hit-it can actually act on.
 pub fn budget_message(d: &BudgetDenial) -> String {
@@ -172,9 +177,9 @@ pub fn budget_message(d: &BudgetDenial) -> String {
         format!("\"{}\"", d.subject.clone().unwrap_or_default())
     };
     let fix = if d.via == "key" {
-        "the key's owner can raise or remove the cap (Settings → API keys)."
+        "the key's owner can raise or remove the cap (Settings → API keys).".to_string()
     } else {
-        "an admin can raise the limit (Admin → Security → LLM budgets)."
+        format!("an admin can raise the limit ({BUDGETS_AT}).")
     };
     let when = d
         .resets_at
@@ -248,6 +253,10 @@ async fn cached_spend(
 /// The circuit breaker. Returns a denial when `caller` (or the org) is over
 /// budget, else None. Called BEFORE the upstream request — a refusal must
 /// cost nothing.
+///
+/// A DECISION CALL IS NEVER HERE: the decision port calls its host directly,
+/// and the spend this sums (`spend_since`) leaves decision rows out, so a
+/// decision call neither meets a budget nor uses one up.
 pub async fn check_budget(
     pg: &PgPool,
     caller: &str,
@@ -261,6 +270,18 @@ pub async fn check_budget(
         )
         .await,
     );
+    check_budget_under(pg, &policy, caller, key_caps).await
+}
+
+/// `check_budget` under a policy already read — the whole enforcement, so a
+/// test can hold it to an exact policy without writing the instance's one
+/// budget row.
+pub async fn check_budget_under(
+    pg: &PgPool,
+    policy: &BudgetPolicy,
+    caller: &str,
+    key_caps: BudgetLimits,
+) -> Option<BudgetDenial> {
     let admin = policy.caller_limits(caller);
     let caps = merge_caps(&key_caps, &admin);
     let org = policy.org.unwrap_or_default();
@@ -440,7 +461,7 @@ mod tests {
             budget_message(&agent),
             "\"engineer-engineering\" has reached its LLM budget: $2.50 of $2.00 in the last 24h. \
              Requests resume as spend ages out of the window (around 2026-10-28 14:21 UTC, if \
-             nothing more is spent), or an admin can raise the limit (Admin → Security → LLM budgets)."
+             nothing more is spent), or an admin can raise the limit (Models → Access & limits)."
         );
     }
 

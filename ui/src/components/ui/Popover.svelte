@@ -1,6 +1,6 @@
 <script lang="ts">
   import { anchorMoved, type AnchorSpot } from '@/lib/dropdown-position'
-  import { outsidePointer } from '@/lib/outside-click'
+  import { escapeClosesPanel, outsidePointer } from '@/lib/outside-click'
   import type { Snippet } from 'svelte'
   import { cn } from '@/lib/cn'
   import { portal } from '@/lib/portal'
@@ -118,10 +118,6 @@
     if (outsidePointer(e, ref, panelEl)) close()
   }
 
-  function onDocKeydown(e: KeyboardEvent) {
-    if (open && e.key === 'Escape') close()
-  }
-
   // A scroll inside the panel (a scrolling option list) is not the page
   // moving — ignored. Any other scroll either follows (recompute from the
   // trigger's live rect) or closes, matching the context menu's rule.
@@ -133,8 +129,8 @@
   }
 </script>
 
-<svelte:window onresize={onResize} />
-<svelte:document onmousedown={onDocMousedown} onkeydown={onDocKeydown} onscrollcapture={onDocScroll} />
+<svelte:window onresize={onResize} onkeydowncapture={(e) => escapeClosesPanel(e, open, close)} />
+<svelte:document onmousedown={onDocMousedown} onscrollcapture={onDocScroll} />
 
 <div bind:this={ref} class="relative">
   <!-- The trigger click is the popover's — never the row/card underneath. -->

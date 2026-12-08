@@ -1,5 +1,6 @@
 // Token-ledger client.
 import { createQuery } from '@tanstack/svelte-query'
+import type { Decisions } from '@/components/observability/decisions'
 import { getJson } from '@/lib/fetch-json'
 
 export interface CostTotals {
@@ -20,6 +21,10 @@ export interface CostOverview {
     estimatedShare: number
     split: { local: number; cloud: number; other: number }
     unpricedCloudTokens: number
+    /** Of `unpricedCloudTokens`, those a decision host booked: only the
+     *  charge on the host's own reply prices them, so no fix is offered and
+     *  the unpriced alert leaves them out. Absent from an api that predates it. */
+    unpricedDecisionTokens?: number
     /** Cloud tokens an admin marked included in a plan: priced at $0, and
      *  labelled wherever spend is shown — never a silent zero. */
     includedCloudTokens?: number
@@ -43,6 +48,9 @@ export interface CostOverview {
     CostTotals & { agentModel: string; lastUsed: string | null; cost: number; localShare: number | null; includedTokens?: number }
   >
   perDay: Array<CostTotals & { day: string; local: number; cloud: number }>
+  /** Every decision request, by site, host and model — kept out of
+   *  `perAgent` and counted in every total. Absent from an api that predates it. */
+  decisions?: Decisions
 }
 
 export function useCost() {

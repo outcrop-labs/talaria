@@ -36,6 +36,7 @@
     unwatchTask,
     updateTask,
     useBoardAgents,
+    useBoardAudience,
     useBoardLabels,
     useBoardMembers,
     useBoardTasks,
@@ -159,16 +160,18 @@
   // same line it was created. `listQuery` hands back the rows AND the sentence.
   const tasksList = listQuery(useBoardTasks(() => board.id), { title: 'Could not load this board’s tickets', variant: 'inline' })
   const boardTasks = $derived(tasksList.rows)
-  // @mention board members in the description — the people the server notifies
-  // (tasks comment/description paths). Tokens mirror the server's.
   const membersList = listQuery(useBoardMembers(() => board.id), { title: 'Could not load who’s on this board', variant: 'inline' })
   const boardMembers = $derived(membersList.rows)
+  // @mention anyone who can see the board in the description — the audience
+  // the server notifies (tasks comment/description paths), the owning team's
+  // members included. Tokens mirror the server's.
+  const audienceList = listQuery(useBoardAudience(() => board.id), { title: 'Could not load who can be mentioned', variant: 'inline' })
   const labelsList = listQuery(useBoardLabels(() => board.id), { title: 'Could not load this board’s labels', variant: 'inline' })
   const boardLabels = $derived(labelsList.rows)
   const statusesList = listQuery(useBoardStatuses(() => board.id), { title: 'Could not load this board’s columns', variant: 'inline' })
   const boardStatuses = $derived(statusesList.rows)
   const mentionables = $derived(
-    boardMembers
+    audienceList.rows
       .map((m) => ({ insert: userMentionInsert(m), label: m.name ?? m.email ?? m.userId, sub: m.email ?? undefined }))
       .filter((m) => m.insert),
   )
@@ -694,6 +697,7 @@
               }}
             />
           {/key}
+          {#if audienceList.notice}<QueryError {...audienceList.notice} />{/if}
         </div>
 
         <!-- Tabs fill whatever the description does not. The room itself is

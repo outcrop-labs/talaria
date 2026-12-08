@@ -606,6 +606,43 @@ pub async fn list_members(pg: &PgPool, board_id: &str) -> Result<Vec<BoardMember
         .collect())
 }
 
+/// Everyone who can see a board, as member rows: `board_audience`'s two legs —
+/// a `board_members` row, or membership of the team that owns it — each person
+/// once, at their strongest role on `board_role`'s mapping (a team owner is an
+/// owner, any other team member an editor). The roster a ticket @mention
+/// resolves against, and the people its pickers offer: a creator always has a
+/// direct row, so the direct rows alone left a team board's teammates with no
+/// way to be named.
+pub async fn list_audience(pg: &PgPool, board_id: &str) -> Result<Vec<BoardMember>, sqlx::Error> {
+    let rows: Vec<(String, Option<String>, Option<String>, String)> = sqlx::query_as(
+        "select user_id, email, name, role from ( \
+            select distinct on (a.user_id) a.user_id::text as user_id, u.email, u.name, a.role \
+            from ( \
+              select user_id, role from board_members where board_id = $1::uuid \
+              union all \
+              select tm.user_id, case when tm.role = 'owner' then 'owner' else 'editor' end \
+              from boards b join team_members tm on tm.team_id = b.team_id \
+              where b.id = $1::uuid \
+            ) a join users u on u.id = a.user_id \
+            order by a.user_id, case a.role when 'owner' then 3 when 'editor' then 2 \
+                                            when 'viewer' then 1 else 0 end desc \
+         ) audience \
+         order by (role = 'owner') desc, email asc",
+    )
+    .bind(board_id)
+    .fetch_all(pg)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(user_id, email, name, role)| BoardMember {
+            user_id,
+            email,
+            name,
+            role,
+        })
+        .collect())
+}
+
 /// The two-way answer: the row landed, or the human-readable
 /// refusal the wire carries as `{ok:false, error}` (never a throw — a teammate
 /// who has not signed in yet is an expected answer, not a failure).

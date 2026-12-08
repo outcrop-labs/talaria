@@ -510,10 +510,10 @@ Source: [`api/crates/talaria-routes-fleet/src/fleet/fleet_endpoints.rs`](../../a
 
 Source: [`api/crates/talaria-routes-fleet/src/fleet/fleet_endpoints_id.rs`](../../api/crates/talaria-routes-fleet/src/fleet/fleet_endpoints_id.rs)
 
-> /api/fleet/endpoints/{id}. PUT → edit an endpoint (class, pricing, model
-> catalog). Removing catalog models that agents use returns 409 with the
-> blast radius; retry with force:true to cascade (agents get new versions
-> with the tier stripped). DELETE → remove the endpoint, same double-opt-in
+> /api/fleet/endpoints/{id}. PUT → edit an endpoint (class, key, pricing,
+> model catalog): a non-empty apiKey replaces the sealed key, removeKey:true
+> clears it, and an empty or absent apiKey keeps it. Removing catalog models
+> that agents use returns 409 with the blast radius; retry with force:true
 > …
 
 | Method | Auth | Body | Returns | Status | Flags |
@@ -530,6 +530,7 @@ Source: [`api/crates/talaria-routes-fleet/src/fleet/fleet_endpoints_id.rs`](../.
 | `priceOutPerMtok` | `nullish_nonneg` |  |
 | `models` | `string[]?(1, 120, 100)` |  |
 | `apiKey` | `string? nullable(400)` |  |
+| `removeKey` | `bool?` | true clears the sealed key, and no env key is sealed back in on a list read; calls still fall back to the key env, as for an endpoint never given a key. Absent or false keeps it. |
 | `force` | `bool?` |  |
 
 ## `/api/fleet/endpoints/{id}/available`

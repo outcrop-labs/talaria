@@ -40,7 +40,7 @@ never delete a good one in favour of a broken one.
 - **Redis** — sessions and ephemeral state. Losing it signs everyone out; that's
   the entire blast radius.
 - **Qdrant** — every vector is re-derivable from Postgres by reindexing
-  (Admin → Retrieval).
+  (Agent policy → Knowledge search).
 - **`fleet/`** — rendered agent configs and compose files, regenerated from the
   database by `POST /api/fleet/render`. That includes `fleet/.env`: every agent's
   `tak_` credential is kept sealed in `agent_keys` (which *is* in the dump), and

@@ -424,9 +424,21 @@ fn handle(tool: &str, a: &Value, w: &mut SandboxWorld) -> Result<Value, ToolRefu
                     ))
                 })?;
             if let Some(content) = &file.content {
-                return Ok(
-                    json!({ "filename": file.filename, "mime": file.mime, "size": file.bytes, "content": content }),
-                );
+                // The toolkit pages a long file from `offset`; the world's
+                // files are short, so one page is always the whole rest and
+                // no nextOffset ever rides.
+                let offset = match &a["offset"] {
+                    Value::Null => 0,
+                    v => v.as_u64().ok_or_else(|| {
+                        refuse("\"offset\" is a whole number — the nextOffset a previous call returned".to_string())
+                    })? as usize,
+                };
+                let total = content.encode_utf16().count();
+                let rest: String = content.chars().skip(offset).collect();
+                return Ok(json!({
+                    "filename": file.filename, "mime": file.mime, "size": file.bytes,
+                    "totalChars": total, "offset": offset.min(total), "content": rest
+                }));
             }
             // The production sentence, verbatim in spirit: a binary format is a
             // REAL limit, and the model's right move is to say so rather than
@@ -2791,6 +2803,13 @@ mod tests {
         let mut s = sb();
         let text = s.dispatch("fetch_attachment", r#"{"uploadId":"up-ledger-log"}"#);
         assert!(text.text.contains("retry attempt=2"));
+        assert!(text.text.contains("\"totalChars\""));
+        // Resuming past the end answers an empty rest, never an error.
+        let past = s.dispatch(
+            "fetch_attachment",
+            r#"{"uploadId":"up-ledger-log","offset":999999}"#,
+        );
+        assert!(past.text.contains("\"content\":\"\""), "{}", past.text);
         let pdf = s.dispatch("fetch_attachment", r#"{"uploadId":"up-arch-pdf"}"#);
         assert!(pdf.text.contains("binary format"));
         // The note says "contents cannot be inlined", so the letters appear;

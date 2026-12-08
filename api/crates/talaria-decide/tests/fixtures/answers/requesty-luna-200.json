@@ -1,0 +1,37 @@
+{
+  "answers": {
+    "genre": {
+      "type": "choice",
+      "choice": "fantasy",
+      "confidence": 1,
+      "probabilities": {
+        "fantasy": 1,
+        "mystery": 0,
+        "romance": 0
+      }
+    },
+    "positive": {
+      "type": "noul",
+      "noul": 0.73
+    },
+    "rating": {
+      "type": "score",
+      "score": 3.1,
+      "confidence": 0.87,
+      "probabilities": [
+        { "value": 0, "probability": 0.01 },
+        { "value": 1, "probability": 0 },
+        { "value": 2, "probability": 0 },
+        { "value": 3, "probability": 0.86 },
+        { "value": 4, "probability": 0.13 }
+      ]
+    }
+  },
+  "id": "rqsty-dcsn-15e2efde-f7c6-49cb-92ae-c763b1b16193",
+  "model": "gpt-6-luna",
+  "provider": "openai",
+  "usage": {
+    "input_tokens": 424,
+    "output_tokens": 0
+  }
+}

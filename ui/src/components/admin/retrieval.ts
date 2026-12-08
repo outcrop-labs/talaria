@@ -1,5 +1,6 @@
-// Shared types + queries for the Retrieval admin panel
-// (RetrievalPanel/CollectionRow/RerankSection.svelte).
+// Shared types + queries for Agent policy › Knowledge search
+// (RetrievalPanel/CollectionRow.svelte). The reranker is set on Models ›
+// Retrieval models (components/models/retrieval/), which shares its types.
 import { createQuery } from '@tanstack/svelte-query'
 import { getJson, getList } from '@/lib/fetch-json'
 
@@ -24,6 +25,11 @@ export interface RerankProviderMeta {
   liveCatalog: boolean
   fallbackModels: string[]
 }
+/** The reranker: the providers it can use and what is set. */
+export interface RerankAdmin {
+  providers: RerankProviderMeta[]
+  config: { provider: string; url?: string; model?: string; hasKey: boolean; candidates?: number }
+}
 /** One collection as the vector store holds it. */
 export interface IndexedCollection {
   id: string
@@ -45,7 +51,8 @@ export interface RagAdmin {
     needsReindex: boolean
   } | null
   reindex: { state: 'idle' | 'running' | 'done' | 'error'; phase?: 'rebuilding' | 'backfilling'; error?: string }
-  rerank: { providers: RerankProviderMeta[]; config: { provider: string; url?: string; model?: string; hasKey: boolean; candidates?: number } }
+  /** Set on Models › Retrieval models; Knowledge search names it there. */
+  rerank: RerankAdmin
   spaces: Array<{ id: string; name: string; collectionId: string | null }>
 }
 

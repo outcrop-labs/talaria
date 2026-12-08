@@ -5361,6 +5361,48 @@ alter table tasks drop column if exists conversation_id`,
   `create statistics if not exists mcp_library_entries_url_stats
      on (entry->>'url') from mcp_library_entries`,
   `analyze mcp_library_entries`,
+  // ── Decision models: the silences an off port wrote go (2026-12-03) ──────
+  // Until this release every site that measures the decision port wrote a
+  // silence row to decide_shadow on an install that never switched the port
+  // on: one per research round, one per ticket message. The census then read
+  // "Comparing, silent on N of N" where nothing had been asked. This release
+  // writes no row while the port is off (talaria-decide's port_off); this
+  // statement removes the rows already written, once, so the census of an
+  // off install reads Off.
+  //
+  // ONLY WHILE THE STORED CHOICE IS OFF: no decide_config row, provider
+  // "off", or a provider this release does not know (an unparseable row
+  // reads that way too). A silence the off port wrote and one a chosen model
+  // left look the same, so an install with a model chosen keeps every row:
+  // there the silences are its census. A silence is a comparison (baseline
+  // set) with no port answer and no provider. Answered comparisons, the
+  // decisions a site acted on and derived rows all carry an answer, and are
+  // untouched. Roll-safe: the previous release reads fewer rows. It wrote
+  // these rows, so rolled back to, or serving beside this one during the
+  // roll, it writes them again, and this statement does not run twice.
+  `delete from decide_shadow
+    where port_answer is null and provider = '' and baseline <> ''
+      and not exists (
+        select 1 from app_settings
+         where key = 'decide_config'
+           and value ->> 'provider' in ('jev', 'tei', 'gateway', 'custom'))`,
+  // When an admin removed an endpoint's stored key (Remove key on Models,
+  // Language models). Every read of the endpoint list seals the provider's
+  // env key into each row that has no key (migrate_env_keys_to_cipher in
+  // talaria-gateway), and that sealed a removed key straight back in. The
+  // sealing skips a row with this stamp; saving a key clears it.
+  `alter table llm_endpoints add column if not exists key_removed_at timestamptz`,
+  // ── Decision calls reach the token ledger (2026-12-04) ──────────────────
+  // Every HTTP request the decision port makes is booked in usage_events now
+  // (source 'decision', agent_model `decide:<site>`, endpoint `decide:<host
+  // id>` or the Language-models endpoint a pick on Your language models
+  // called — talaria-decide meter.rs), so the comment on decide_shadow's
+  // token columns above ("they never reach usage_events") is history: those
+  // columns stay the census's per-judgment figure, and the dollars are here.
+  // No LLM budget counts a decision row (talaria-gateway usage.rs,
+  // spend_since). This is the request's own time, which a decision row
+  // carries; NULL on every other row.
+  `alter table usage_events add column if not exists latency_ms integer`,
 ]
 
 // One row per APPLIED statement, keyed by its index in MIGRATIONS. The checksum
