@@ -17,16 +17,7 @@
 
 Your workday right now isn't a workflow. It's a scavenger hunt with a subscription fee.
 
-Talaria is a multiplayer workspace where the whole workday is at your fingertips, and agents are coworkers. Everyone collaborate across the entire platform, sharing deep, historical context. Agents get smarter as your team works together to build whatever it is you're passionate about.
-
-| Surface | What it is |
-| :--- | :--- |
-| **Chat** | One central chat between coworkers and agents. Agents get context from conversations and can work across Talaria and connected tools. |
-| **Boards** | Project management with agentic workflows and human-in-the-loop built in. Workchains allow programmatic task orchestration across any project. |
-| **Knowledge** | Your company wiki in one place. Knowledge accessible by humans and agents, contextualized across Talaria. |
-| **Plans** | Think out loud beside an agent and coworkers while an agents plan alongside you. When it's ready, your agents can build tickets and organize your project. |
-| **Research** | Ask real questions, get a real answers with sources. A Perplexity grade research harness, multiplayer by default. |
-| **Files** | The stuff work produces: sheets, docs, sites, files. Versioned and shareable, with a first class Google Drive integration. |
+Talaria is a multiplayer workspace where the whole workday is at your fingertips, and agents are coworkers. Everyone collaborates across the entire platform, sharing deep, historical context. Agents get smarter as your team works together to build whatever it is you're passionate about.
 
 ## Agents as coworkers
 
